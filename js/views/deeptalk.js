@@ -313,6 +313,7 @@ export async function render(root) {
       }
       const lookupStatus = preview?.storyLookupStatus;
       const details = preview?.storyLookupDetails;
+      const routing = preview?.storyRouting;
       if (lookupStatus) {
         const labels = { sent: '已把上方跑团资料交给聊天模型', off: '跑团自动联想已关闭',
           skipped: '本轮未触发跑团检索', manual: '本轮带了手选资料，已跳过自动联想', sensitive: '本轮触及敏感聊天主题，已跳过自动联想',
@@ -324,8 +325,15 @@ export async function render(root) {
           invalid_card: '选段结果无法读取，已带上本机唯一命中的角色卡',
           filtered: '候选被本轮的资料筛选规则排除', changed: '候选资料在发送前已更新，请重发',
           no_helper: '有候选资料，但尚未配置辅助选段模型', candidates: '本机预查已完成，尚未调用模型',
-          locating_on_send: '发送后，小助手会先定位故事，再从该故事选取资料。' };
+          locating_on_send: '发送后会先查原文，必要时再调用小助手定书。' };
+        const routingLabels = { locked: '已锁定', ambiguous: '返回多个候选', no_match: '未找到故事', failed: '请求失败',
+          invalid: '返回格式无法读取', timeout: '超时', skipped: '已跳过', no_helper: '未配置小助手', not_needed: '本轮无需调用' };
+        const seconds = ms => `${(ms / 1000).toFixed(1)} 秒`;
         const notes = [labels[lookupStatus],
+          Number.isInteger(routing?.rawMatches) && `原文限定词候选 ${routing.rawMatches} 本`,
+          routing?.total > 0 && `故事索引已生成 ${routing.ready}/${routing.total}`,
+          routing && `语义定书 · ${routingLabels[routing.semanticStatus]}${Number.isFinite(routing.semanticMs) ? ' · ' + seconds(routing.semanticMs) : ''}`,
+          Number.isFinite(routing?.scanMs) && `本机查原文 ${seconds(routing.scanMs)}`,
           details && `${details.scope === 'all' ? '全部故事' : '仅所选故事'} · 范围内 ${details.searched}/${details.total} 个故事`,
           details?.scanned != null && details.scanned < details.searched && `已扫描 ${details.scanned}/${details.searched} 个故事`,
           details?.outsideCardCount && lookupStatus !== 'outside_scope' && `范围外也有 ${details.outsideCardCount} 个故事含同名或同别名角色卡`,
@@ -333,7 +341,7 @@ export async function render(root) {
           preview.storyClarification?.join('、'), preview.storyMayExpand && '发送后，小助手可尝试用相关词补查。',
           Number.isFinite(preview.storyRecallMs) && `本轮检索 ${(preview.storyRecallMs / 1000).toFixed(1)} 秒`,
           preview.storyRoute && `锁定故事《${preview.storyRoute.title}》 · ${{ title: '明确书名', entity: '本机直接命中',
-            continuation: '上文承接', semantic: '语义命中' }[preview.storyRoute.method] || '跑团检索'}`,
+            continuation: '上文承接', semantic: '语义命中', qualifier: '原文限定词命中' }[preview.storyRoute.method] || '跑团检索'}`,
           preview.appVersion && `${text ? '当前版本' : '该回复使用的版本'} ${preview.appVersion}`];
         panel.body.append(...notes.filter(Boolean).map(note => el('p', { class: 'deeptalk-subtle' }, note)));
         if (['off', 'outside_scope', 'empty_scope', 'no_helper'].includes(lookupStatus))
@@ -373,7 +381,8 @@ export async function render(root) {
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
-          running.message = stage === 'locating' ? '正在定位故事…' : stage === 'extended' ? '正在继续查找旧剧情或相关存档…'
+          running.message = stage === 'locating' ? '正在定位故事…' : stage === 'originals' ? '正在从存档原文查找限定词…'
+            : stage === 'extended' ? '正在继续查找旧剧情或相关存档…'
             : stage === 'long' ? '正在翻找记忆…' : '正在查找相关资料…';
           sync();
         },

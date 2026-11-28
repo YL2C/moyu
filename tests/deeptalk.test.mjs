@@ -1081,3 +1081,78 @@ test('索引增量更新按故事去重，手动补充保留，索引进入加�
   assert.equal(matchesVaultScope(row, 'chat'), false);
   assert.match(new TextDecoder().decode(row.bytes), /巡夜人/u);
 });
+
+test('同名主角按原文限定词定书，索引遗漏时仍引用世界设定与章节，原文撞车时继续要求澄清', async t => {
+  const unique = { id: 'qualifier-world', title: '冬日记录', protagonist: { name: '林舟', note: '一位普通住户。' },
+    world: '主角属于阿斯伯格谱系（ASD）。他按固定时间出门。' };
+  const chapter = { id: 'qualifier-chapter', title: '新城旧事', protagonist: { name: '林舟', note: '一位普通住户。' },
+    headId: 'qualifier-scene' };
+  const others = Array.from({ length: 21 }, (_, i) => ({ id: 'qualifier-other-' + i, title: '测试档案' + i,
+    protagonist: { name: '林舟', note: '一位普通住户。' }, world: '林舟正在找工作。' }));
+  const scope = [unique, chapter, ...others];
+  await db.putMany('stories', scope);
+  await db.put('nodes', { id: chapter.headId, storyId: chapter.id, role: 'assistant', status: 'done',
+    text: '# 落脚\n\n林舟毕业以后留在新城找工作，准备与旧同事合租。' });
+  // A complete generated index can omit the only clue. Neither test may depend on a digest containing it.
+  for (const story of scope) {
+    await db.kvSet(STORY_INDEX_PREFIX + story.id, { schema: 1, state: 'ready', text: story.title + ' · 林舟。' });
+  }
+  await saveDeepTalkSettings({ connectionId: 'standard', memoryConnectionId: 'archivist', autoStoryRecall: true,
+    autoTopics: false, storyRecallScope: 'selected', storyRecallIds: scope.map(story => story.id) });
+  const calls = [];
+  const scanned = new Set();
+  const byStory = db.byStory;
+  t.mock.method(db, 'byStory', id => { scanned.add(id); return byStory(id); });
+  let choose = false;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    let content = '测试回复';
+    if (body.model === 'example-archivist') {
+      assert.match(body.messages[0].content, /为跑团检索定位唯一故事/u);
+      const choices = JSON.parse(body.messages.at(-1).content).stories;
+      assert.equal(choices.length, 2);
+      assert.ok(choices.every(choice => choice[2]?.[0]?.[1].includes('阿斯伯格谱系')));
+      const known = choices.find(([, card]) => card.startsWith(unique.title))[0];
+      content = choose ? JSON.stringify({ story: String(known) }) : '{"story":0,"alternatives":[1,2]}';
+    }
+    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
+  });
+  async function reply(text) {
+    calls.length = 0;
+    await db.kvSet('deeptalk.v1.thread', []);
+    return selectedReply(await generateDeepTalk({ text }));
+  }
+  const exact = await reply('有阿斯伯格的林舟');
+  assert.equal(calls.length, 1);
+  assert.equal(scanned.size, 23);
+  assert.equal(exact.storyLookupDetails.scanned, 23);
+  assert.equal(exact.storyRouting.ready, 23);
+  assert.equal(exact.storyRouting.semanticStatus, 'not_needed');
+  assert.equal(exact.storyRoute?.storyId, unique.id);
+  assert.match(exact.refs.find(ref => ref.story)?.title, /世界设定/u);
+  assert.match(calls[0].messages.at(-1).content, /阿斯伯格谱系（ASD）/u);
+  assert.doesNotMatch(calls[0].messages[0].content, /阿斯伯格谱系/u);
+
+  for (const text of ['正在找工作合租的林舟', '合租的林舟']) {
+    const recent = await reply(text);
+    assert.equal(calls.length, 1);
+    assert.equal(recent.storyRouting.semanticStatus, 'not_needed');
+    assert.equal(recent.storyRoute?.storyId, chapter.id);
+    assert.match(recent.refs.find(ref => ref.story)?.title, /第1章/u);
+    assert.match(calls[0].messages.at(-1).content, /准备与旧同事合租/u);
+  }
+
+  await db.updateStory(others[0].id, prior => ({ ...prior, world: unique.world }));
+  const tie = await reply('有阿斯伯格的林舟');
+  assert.equal(tie.storyLookupStatus, 'ambiguous');
+  assert.equal(tie.storyRoute, undefined);
+  assert.ok(!tie.refs.some(ref => ref.story));
+
+  choose = true;
+  const decided = await reply('有阿斯伯格的林舟');
+  assert.equal(calls.length, 2);
+  assert.equal(decided.storyRoute?.method, 'semantic');
+  assert.equal(decided.storyRoute?.storyId, unique.id);
+  assert.match(calls[1].messages.at(-1).content, /阿斯伯格谱系/u);
+});

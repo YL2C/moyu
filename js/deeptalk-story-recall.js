@@ -5,6 +5,7 @@ import { extraBlocks } from './fanwai.js';
 import { protagonistState, PROTAGONIST_FIELDS } from './protagonist.js';
 import { getModules, getGlobalMemo } from './state.js';
 import { getPacks } from './tavern.js';
+import { hasStoryQualifiers } from './deeptalk-story-index.js';
 import { applyCardState, latestCheckpoint, splitNames, worldEntries, worldEntryTriggers } from './prompt.js';
 
 const SOFT_LIMIT = 600;
@@ -149,7 +150,7 @@ function addCharacterCards(index, story, path = [], memory) {
     ]);
   }
 
-  index.names = [...new Set([protagonist?.name, ...castOf(story).flatMap(splitNames)].map(normalize).filter(name => name.length >= 2))];
+  index.names = [...new Set([...(protagonist ? splitNames(protagonist) : []), ...castOf(story).flatMap(splitNames)].map(normalize).filter(name => name.length >= 2))];
 }
 
 async function indexStory(story, nodes, extras, discussions, shared, signal, yieldScan) {
@@ -297,7 +298,7 @@ function queryPattern(text, limit) {
   return terms.length ? new RegExp(terms.join('|'), 'gu') : null;
 }
 
-function makeQuery(text, recent, variants = [], routed = false) {
+function makeQuery(text, recent, variants = [], routed = false, qualifierTerms = []) {
   const input = text.normalize('NFKC');
   const current = normalize(input);
   const followUp = FOLLOW_UP.test(input);
@@ -332,7 +333,7 @@ function makeQuery(text, recent, variants = [], routed = false) {
     (/其他分支|旧分支|原分支|改写前/u.test(input) ? 'chapter' : undefined);
   const versionMatch = input.match(/第\s*([0-9一二两三四五六七八九十百千]+)\s*版|版本\s*(\d+)/u);
   const version = versionMatch ? chapterNumber(versionMatch[1] || versionMatch[2]) : 0;
-  return { current, last, identity, focus, keyword, routed,
+  return { current, last, identity, focus, keyword, routed, qualifierTerms,
     plot: !identity && /剧情|发生|当时|后来|怎么|为什么|场面|那[一段场次]/u.test(input), keywordExplicit: !!keyword && !!(lookupTerm || subject),
     keywordVariants: variants.map(normalize).filter(term => term.length >= 2 && term !== keyword && !GENERAL_WORDS.test(term)),
     source, version, historical: !!version || HISTORY_QUERY.test(input),
@@ -430,6 +431,7 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
     if (chapters.length && !exactChapter && !requestedType) continue;
     if (kind === 'extra' && query.version && version !== query.version) continue;
     const heading = score(search);
+    const qualify = query.qualifierTerms.length > 0 && !historical && (!source || requestedType) && !['overview', 'option', 'danmu', 'ooc', 'discussion'].includes(kind);
     const role = person && (current.includes(person) || last.includes(person));
     const titleEvidence = titleMatch >= 7 || heading.value >= 7;
     let best;
@@ -438,10 +440,11 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
       const linked = aliases.some(term => passage.search.includes(term));
       const literal = !!keyword && (passage.search.includes(keyword) || search.includes(keyword));
       const related = keywordVariants.find(term => passage.search.includes(term) || search.includes(term));
+      const qualifiers = qualify ? query.qualifierTerms.filter(term => passage.search.includes(term) || search.includes(term)) : [];
       const evidence = heading.value + hit.value;
       const requestedTerms = requestedType && (titled || previouslyTitled ||
         (query.historical && hit.terms.some(term => term.length >= 4)));
-      if (!direct && !mentioned.length && !linked && !literal && !related && !exactChapter && !requestedTerms &&
+      if (!direct && !mentioned.length && !linked && !literal && !related && !qualifiers.length && !exactChapter && !requestedTerms &&
           evidence < (titled || previouslyTitled || roles.length || (requestedType && explicit) ? 4 : titleEvidence ? 9 : 14)) continue;
       const priority = (exactChapter ? 75 : 0) + (direct ? (requestedType || (!wording && (identity || setting)) ? 100 : wording ? 10 : 45) : 0) +
         (linked ? 18 : 0) + (literal ? 32 : related ? 24 : 0) + (mentioned.length ? 17 : 0) + (role ? 9 : 0) +
@@ -449,8 +452,8 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
         (wording && !source && kind === 'chapter' ? 58 : 0) + (historical ? (query.historical ? 35 : -30) : 0) +
         (kind === 'correction' && !source && !wording ? 12 : 0) +
         (['option', 'danmu', 'discussion', 'ooc'].includes(kind) && !requestedType ? -14 : 0);
-      const total = evidence + heading.value + priority;
-      if (!best || total > best.total) best = { total, raw: passage.raw, literal,
+      const total = evidence + heading.value + priority + qualifiers.length * 35 + (hasStoryQualifiers(qualifiers) ? 55 : 0);
+      if (!best || total > best.total) best = { total, raw: passage.raw, literal, qualifiers,
         terms: [...heading.terms, ...hit.terms, ...(literal ? [keyword] : related ? [related] : [])], linked, related };
     }
     if (!best) continue;
@@ -459,7 +462,7 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
     rank.push({ key: 'story/' + JSON.stringify([storyId, entry.id]), storyId, stamp,
       title: index.title.slice(0, MAX_STORY_TITLE) + ' · ' + label,
       label: ('跑团／' + index.title.slice(0, 36) + '／' + label).replace(/[\r\n]/g, ' '),
-      hint: clue, text: best.raw, snippetTerms: [...best.terms, ...aliases], kind, mentioned, exactEntity, canPin,
+      hint: clue, text: best.raw, snippetTerms: [...best.qualifiers, ...best.terms, ...aliases], qualifiers: best.qualifiers, evidenceKind: person ? 'character' : kind, kind, mentioned, exactEntity, canPin,
       directCard: !!person && exactEntity && !historical, routedEntity,
       literal: best.literal, related: best.related,
       reliable: exactEntity || best.literal || !!best.related ||
@@ -483,12 +486,13 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
     if (row !== first && !diverse.has(row.kind)) diverse.set(row.kind, row);
   }
   const candidates = first ? [...new Set([first, ...diverse.values(), ...eligible])].slice(0, MAX_CANDIDATES) : [];
-  return { storyId, title: index.title, titled, previouslyTitled, roles, candidates, pin, cards: index.cards,
+  return { storyId, title: index.title, titled, previouslyTitled, roles, currentRoles: index.names.some(name => current.includes(name)),
+    candidates, pin, cards: index.cards, qualifiedRows: rank.filter(row => row.qualifiers.length),
     directCards: rank.filter(row => row.directCard), routedEntities: rank.filter(row => row.routedEntity) };
 }
 
-export async function findChatStoryReferences({ text, recent, settings, signal, variants = [], routed = false, onProgress = () => {} }) {
-  const query = makeQuery(text, recent, variants, routed);
+export async function findChatStoryReferences({ text, recent, settings, signal, variants = [], routed = false, qualifierTerms = [], onProgress = () => {} }) {
+  const query = makeQuery(text, recent, variants, routed, qualifierTerms);
   if (query.current.length < 2) return { rows: [] };
   const selected = settings.storyRecallScope === 'selected' ? new Set(list(settings.storyRecallIds)) : null;
   const catalog = await db.storyLookupCatalog();
@@ -565,17 +569,33 @@ export async function findChatStoryReferences({ text, recent, settings, signal, 
 }
 
 function storySearchResult(matches, query, text, details) {
-  const result = value => ({ ...value, details: { ...details } });
+  const result = value => ({ ...value, details: { ...details }, qualifierCandidates });
   const named = matches.filter(match => match.titled);
   const previous = matches.filter(match => match.previouslyTitled);
   const currentMatch = matches.some(match => match.pin || match.candidates.some(row => row.exactEntity || row.literal));
   const scoped = (named.length ? named : previous.length && !currentMatch && !query.keyword ? previous : matches)
     .filter(match => match.candidates.length);
   const attach = (row, match) => {
-    const { snippetTerms, ...candidate } = row;
+    const { snippetTerms, qualifiers: _qualifiers, evidenceKind: _evidenceKind, ...candidate } = row;
     return { ...candidate, snippet: matchingSnippet(row.text, snippetTerms),
       cards: row.kind === 'setting' ? [] : cardChoices(match.cards, query, row.text), pinned: row === match.pin };
   };
+  const originalMatches = query.qualifierTerms.length ? matches.filter(match => match.currentRoles && match.qualifiedRows.length)
+    .map(match => {
+      const terms = [...new Set(match.qualifiedRows.flatMap(row => row.qualifiers))];
+      const [first, ...rest] = [...match.qualifiedRows].sort((a, b) => b.qualifiers.length - a.qualifiers.length ||
+        Number(a.evidenceKind === 'character') - Number(b.evidenceKind === 'character') || b.rank - a.rank);
+      const extra = rest.find(row => row.qualifiers.some(term => !first.qualifiers.includes(term))) ||
+        rest.find(row => row.evidenceKind !== first.evidenceKind && row.evidenceKind !== 'character');
+      return { storyId: match.storyId, title: match.title, method: 'qualifier', strong: hasStoryQualifiers(terms),
+        rows: [first, extra].filter(Boolean).map(row => ({ ...attach(row, match), pinned: true })) };
+    }) : [];
+  const strong = originalMatches.filter(match => match.strong);
+  const qualifierCandidates = strong.length ? strong : originalMatches;
+  if (qualifierCandidates.length === 1 && details.scanned === details.searched && !details.partial) {
+    const [{ rows, storyId, title, method }] = qualifierCandidates;
+    return result({ rows, qualifierStory: { storyId, title, method } });
+  }
   if (query.routed && scoped.length === 1 && scoped[0].routedEntities.length === 1) {
     const row = attach(scoped[0].routedEntities[0], scoped[0]);
     return result({ rows: [{ ...row, pinned: true }] });
