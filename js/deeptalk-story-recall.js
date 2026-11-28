@@ -297,7 +297,7 @@ function queryPattern(text, limit) {
   return terms.length ? new RegExp(terms.join('|'), 'gu') : null;
 }
 
-function makeQuery(text, recent, variants = []) {
+function makeQuery(text, recent, variants = [], routed = false) {
   const input = text.normalize('NFKC');
   const current = normalize(input);
   const followUp = FOLLOW_UP.test(input);
@@ -332,7 +332,8 @@ function makeQuery(text, recent, variants = []) {
     (/其他分支|旧分支|原分支|改写前/u.test(input) ? 'chapter' : undefined);
   const versionMatch = input.match(/第\s*([0-9一二两三四五六七八九十百千]+)\s*版|版本\s*(\d+)/u);
   const version = versionMatch ? chapterNumber(versionMatch[1] || versionMatch[2]) : 0;
-  return { current, last, identity, focus, keyword, keywordExplicit: !!keyword && !!(lookupTerm || subject),
+  return { current, last, identity, focus, keyword, routed,
+    plot: !identity && /剧情|发生|当时|后来|怎么|为什么|场面|那[一段场次]/u.test(input), keywordExplicit: !!keyword && !!(lookupTerm || subject),
     keywordVariants: variants.map(normalize).filter(term => term.length >= 2 && term !== keyword && !GENERAL_WORDS.test(term)),
     source, version, historical: !!version || HISTORY_QUERY.test(input),
     explicit: identity || !!chapters.length || !!source || HISTORY_QUERY.test(input) || LOOKUP.test(input),
@@ -419,6 +420,9 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
     const namedEntity = ['setting', 'module'].includes(kind) && (entity || !!person || !!name);
     const exactAlias = [focus, keyword].some(term => term && !actualNames.has(term) && triggers.includes(term));
     const exactEntity = namedEntity && (direct || exactAlias);
+    const routedEntity = query.routed && namedEntity && kind === 'setting' && !historical && !query.historical && !wording && !source &&
+      !query.plot &&
+      (exactEntity || keywordVariants.some(term => term === name || triggers.includes(term)));
     const canPin = exactEntity && (focus === name || exactAlias || identity || query.keywordExplicit) &&
       !query.historical && !wording && !historical && (!source || source === 'module');
     const exactChapter = chapter > 0 && chapters.includes(chapter);
@@ -456,7 +460,7 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
       title: index.title.slice(0, MAX_STORY_TITLE) + ' · ' + label,
       label: ('跑团／' + index.title.slice(0, 36) + '／' + label).replace(/[\r\n]/g, ' '),
       hint: clue, text: best.raw, snippetTerms: [...best.terms, ...aliases], kind, mentioned, exactEntity, canPin,
-      directCard: !!person && exactEntity && !historical,
+      directCard: !!person && exactEntity && !historical, routedEntity,
       literal: best.literal, related: best.related,
       reliable: exactEntity || best.literal || !!best.related ||
         (explicit && (exactChapter || best.terms.some(term => term.length >= 4)) && (titled || best.total >= 35)),
@@ -480,11 +484,11 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
   }
   const candidates = first ? [...new Set([first, ...diverse.values(), ...eligible])].slice(0, MAX_CANDIDATES) : [];
   return { storyId, title: index.title, titled, previouslyTitled, roles, candidates, pin, cards: index.cards,
-    directCards: rank.filter(row => row.directCard) };
+    directCards: rank.filter(row => row.directCard), routedEntities: rank.filter(row => row.routedEntity) };
 }
 
-export async function findChatStoryReferences({ text, recent, settings, signal, variants = [], onProgress = () => {} }) {
-  const query = makeQuery(text, recent, variants);
+export async function findChatStoryReferences({ text, recent, settings, signal, variants = [], routed = false, onProgress = () => {} }) {
+  const query = makeQuery(text, recent, variants, routed);
   if (query.current.length < 2) return { rows: [] };
   const selected = settings.storyRecallScope === 'selected' ? new Set(list(settings.storyRecallIds)) : null;
   const catalog = await db.storyLookupCatalog();
@@ -572,6 +576,10 @@ function storySearchResult(matches, query, text, details) {
     return { ...candidate, snippet: matchingSnippet(row.text, snippetTerms),
       cards: row.kind === 'setting' ? [] : cardChoices(match.cards, query, row.text), pinned: row === match.pin };
   };
+  if (query.routed && scoped.length === 1 && scoped[0].routedEntities.length === 1) {
+    const row = attach(scoped[0].routedEntities[0], scoped[0]);
+    return result({ rows: [{ ...row, pinned: true }] });
+  }
   if (named.length > 1 && /比较|对比|分别|有啥区别|有什么区别/u.test(text)) {
     const balanced = scoped.slice(0, 3).flatMap(match => match.candidates.slice(0, 3).map(row => attach(row, match)));
     return result({ rows: balanced });

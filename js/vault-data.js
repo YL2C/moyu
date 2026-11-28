@@ -1,11 +1,12 @@
 import { MIGRATION_STORES, readMigrationDatabase } from './db.js';
 import { localEntries, portableChapter, portableValue, restoreMigration } from './migration.js';
 import { jsonBytes, readJson, toBase64 } from './vault-crypto.js';
+import { STORY_INDEX_PREFIX } from './deeptalk-story-index.js';
 
 const MATERIALS = 'deeptalk.v1.materials';
 const scopeOf = (store, key) => {
   if (['stories', 'nodes', 'extras'].includes(store) ||
-      store === 'kv' && (key.startsWith('disc.') || key.startsWith('background.discussion.'))) return 'story';
+      store === 'kv' && (key.startsWith('disc.') || key.startsWith('background.discussion.') || key.startsWith(STORY_INDEX_PREFIX))) return 'story';
   if (store === 'kv' && key.startsWith('deeptalk.v1.')) return 'chat';
   return 'shared';
 };
@@ -20,7 +21,9 @@ export async function captureVaultRecords() {
   const stores = await readMigrationDatabase();
   const rows = [];
   const settings = new Map(stores.kv);
+  const stories = new Set(stores.stories.map(story => story.id));
   for (const [key, original] of stores.kv) {
+    if (key.startsWith(STORY_INDEX_PREFIX) && !stories.has(key.slice(STORY_INDEX_PREFIX.length))) continue;
     const value = withoutCredentials(key, portableValue(key, original, settings));
     if (key === MATERIALS && value && typeof value === 'object' && !Array.isArray(value)) {
       rows.push({ store: 'kv', key, bytes: jsonBytes({ type: 'material-index' }) });

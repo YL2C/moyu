@@ -9,6 +9,8 @@ import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
 import { TOPIC_RECALL_KIND, canSelectTopic, readStoryKeywordVariants, readTopicChoices, storyKeywordExpansionInput,
   topicSelectionInput } from './deeptalk-topics.js';
 import { chatStoryReferences, findChatStoryReferences, packChatStoryReferences } from './deeptalk-story-recall.js';
+import { maintainStoryIndexes, planStoryRoute, readStoryIndexes, readStoryRoute, storyRouteInput,
+  STORY_INDEX_KIND, STORY_ROUTE_KIND } from './deeptalk-story-index.js';
 
 const PREFIX = 'deeptalk.v1.';
 const SETTINGS_KEY = PREFIX + 'settings';
@@ -25,7 +27,8 @@ const RESUME_KIND = '接回日常回复';
 const CHAT_LABEL = '聊天回复';
 const REPEAT_LABEL = '重写 / 重试';
 const MEMORY_LABEL = '整理记忆';
-const AUXILIARY_LABELS = { [MEMORY_KIND]: MEMORY_LABEL, [TOPIC_RECALL_KIND]: TOPIC_RECALL_KIND };
+const AUXILIARY_LABELS = { [MEMORY_KIND]: MEMORY_LABEL, [TOPIC_RECALL_KIND]: TOPIC_RECALL_KIND,
+  [STORY_INDEX_KIND]: STORY_INDEX_KIND, [STORY_ROUTE_KIND]: STORY_ROUTE_KIND };
 const REQUEST_LABELS = {
   [CHAT_KIND]: CHAT_LABEL, [REWRITE_KIND]: '重写回复', [RETRY_KIND]: '重试回复',
   [RESUME_KIND]: '接回回复', ...AUXILIARY_LABELS,
@@ -47,11 +50,15 @@ export const selectedReply = turn => turn?.replies.find(reply => reply.id === tu
 export const usedStoryRecall = turn => selectedReply(turn)?.refs?.some(ref => ref.story === true);
 
 export async function saveDeepTalkSettings(patch) {
-  return db.kvUpdate([SETTINGS_KEY], stored => {
+  const result = await db.kvUpdate([SETTINGS_KEY], stored => {
     const before = { ...defaultSettings, ...stored[SETTINGS_KEY] };
     const settings = { ...before, ...patch, efforts: { ...before.efforts, ...patch.efforts } };
     return { values: { [SETTINGS_KEY]: settings }, result: settings };
   });
+  if (['autoStoryRecall', 'memoryConnectionId', 'storyRecallScope', 'storyRecallIds'].some(key => key in patch)) {
+    try { window.dispatchEvent(new Event('moyu:story-index-refresh')); } catch {}
+  }
+  return result;
 }
 
 export async function saveDeepTalkMaterials(documents) {
@@ -150,7 +157,7 @@ function addReceipt(bucket, receipt) {
 
 function summarizeSpend(receipts, requests) {
   const total = spendBucket();
-  const byKind = { [CHAT_LABEL]: spendBucket(), [REPEAT_LABEL]: spendBucket(), [MEMORY_LABEL]: spendBucket(), [TOPIC_RECALL_KIND]: spendBucket() };
+  const byKind = Object.fromEntries([CHAT_LABEL, REPEAT_LABEL, ...Object.values(AUXILIARY_LABELS)].map(kind => [kind, spendBucket()]));
   for (const receipt of receipts) {
     addReceipt(total, receipt);
     addReceipt(byKind[receipt.group], receipt);
@@ -288,22 +295,44 @@ async function recordDeepTalkUsage(conn, result, context, replyId, elapsed, kind
   return { usage, cost, elapsed, reasoningTokens: result.usage?.completion_tokens_details?.reasoning_tokens ?? null };
 }
 
-async function askTopicAssistant(connection, context, signal) {
+async function askTopicAssistant(connection, context, signal, { kind = TOPIC_RECALL_KIND, maxTokens = 128 } = {}) {
   if (signal.aborted) return { status: 'skipped' };
   const requestId = uid();
   const started = Date.now();
   let response;
   try {
     response = await streamWithRetry({ ...connection, stream: false }, { ...context,
-      signal, maxTokens: 128, reasoningEffort: supportsReasoningEffort(connection) ? 'low' : undefined,
+      signal, maxTokens, reasoningEffort: supportsReasoningEffort(connection) ? 'low' : undefined,
       retainErrorUsage: true,
-    }, { retries: 0, requestKind: TOPIC_RECALL_KIND });
+    }, { retries: 0, requestKind: kind });
   } catch (error) {
     response = { failed: true, usage: error.usage };
   }
-  await recordDeepTalkUsage(connection, response, context, requestId, Date.now() - started, TOPIC_RECALL_KIND);
+  await recordDeepTalkUsage(connection, response, context, requestId, Date.now() - started, kind);
   if (response.failed) return { status: 'failed' };
   return response.text && !response.flagged && !response.truncated ? { text: response.text } : { status: 'invalid' };
+}
+
+export function startStoryIndexMaintenance(isBusy) {
+  maintainStoryIndexes({
+    isBusy,
+    getSettings: async () => {
+      const settings = await deepTalkSettings();
+      const connections = settings.autoStoryRecall ? await deepTalkConnections() : [];
+      return { enabled: settings.autoStoryRecall, connection: connections.find(conn => conn.id === settings.memoryConnectionId),
+        allowed: settings.storyRecallScope === 'selected' ? new Set(settings.storyRecallIds || []) : null };
+    },
+    generate: async (connection, context) => {
+      const controller = new AbortController();
+      let timer;
+      const deadline = new Promise(resolve => { timer = setTimeout(() => { controller.abort('timeout'); resolve({}); }, 20_000); });
+      try {
+        const answer = await Promise.race([askTopicAssistant(connection, context, controller.signal,
+          { kind: STORY_INDEX_KIND, maxTokens: 340 }), deadline]);
+        return answer.text;
+      } finally { clearTimeout(timer); }
+    },
+  });
 }
 
 async function selectTopics(connection, { context, keys }, signal) {
@@ -329,7 +358,7 @@ function emptyStoryLookupStatus(lookup) {
   return 'no_match';
 }
 
-async function recallDeepTalkMaterials({ prompt, recent, settings, selector, materials, memory, signal, onSearching }) {
+async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal, onSearching }) {
   const started = Date.now();
   const controller = new AbortController();
   const limit = controller.signal;
@@ -350,11 +379,16 @@ async function recallDeepTalkMaterials({ prompt, recent, settings, selector, mat
   let snapshot;
   let selection;
   let choices = [];
+  let storyRoute;
+  let locating = false;
+  let semanticUsed = false;
+  let storyScope = settings;
   const blocked = new Set((memory.mutedContexts || []).filter(item => item.context === recallContextKey(prompt)).flatMap(item => item.keys));
   const available = found => found.rows.filter(row => !blocked.has(row.key));
   const lookupStories = async variants => {
     snapshot = undefined;
-    const found = await wait(() => findChatStoryReferences({ text: prompt, recent, settings, signal: limit, variants,
+    const found = await wait(() => findChatStoryReferences({ text: prompt, recent, settings: storyScope, signal: limit, variants,
+      routed: storyRoute?.method === 'semantic',
       onProgress: progress => { if (!limit.aborted) ({ snapshot, extended } = progress); },
     }).catch(() => ({ rows: [], failed: true })));
     lookup = found || snapshot?.() || lookup;
@@ -362,7 +396,7 @@ async function recallDeepTalkMaterials({ prompt, recent, settings, selector, mat
   const makeSelection = rows => topicSelectionInput({ text: prompt, materials: settings.autoTopics ? materials : {}, recent, storyRows: rows });
   const finish = (storyLookupStatus, automaticStories = [], automaticTopic = '') => ({
     storyLookupStatus, automaticStories, automaticTopic, storyClarification: lookup.clarify,
-    storyLookupDetails: lookup.details, storyRecallMs: Date.now() - started,
+    storyLookupDetails: lookup.details, storyRoute, storyRecallMs: Date.now() - started,
   });
   function timedResult() {
     const rows = available(lookup);
@@ -377,12 +411,12 @@ async function recallDeepTalkMaterials({ prompt, recent, settings, selector, mat
   }
 
   const timers = [
-    setTimeout(() => onSearching('long'), RECALL_NOTICE),
+    setTimeout(() => onSearching(locating ? 'locating' : 'long'), RECALL_NOTICE),
     setTimeout(() => { if (enough || (!extended && usefulFallback)) stop('timeout'); }, RECALL_TARGET),
     setTimeout(() => {
       const local = extended && !enough ? snapshot?.() : null;
       if (!extended || enough || (local && available(local).some(row => row.pinned || row.key === local.fallback))) stop('timeout');
-      else onSearching('extended');
+      else onSearching(locating ? 'locating' : 'extended');
     }, RECALL_SOFT_LIMIT),
     setTimeout(() => stop('timeout'), RECALL_HARD_LIMIT),
   ];
@@ -391,10 +425,45 @@ async function recallDeepTalkMaterials({ prompt, recent, settings, selector, mat
     if (signal?.aborted) return finish('skipped');
     if (settings.autoStoryRecall) {
       onSearching('start');
-      await lookupStories();
+      const indexes = await wait(() => readStoryIndexes(settings).catch(() => [])) || [];
+      const plan = planStoryRoute(prompt, indexes, anchor);
+      let story = plan.story;
+      let method = plan.method;
+      let terms = plan.terms;
+      const candidates = indexes.filter(index => index.storyId !== plan.exclude);
+      const prior = indexes.some(index => index.storyId === anchor?.storyId) ? anchor : null;
+      if (plan.exclude) storyScope = { ...settings, storyRecallScope: 'selected', storyRecallIds: candidates.map(index => index.storyId) };
+      if (!limit.aborted && selector && plan.semantic && candidates.length && indexes.length > 1) {
+        locating = true;
+        extended = true;
+        semanticUsed = true;
+        onSearching('locating');
+        const answer = await wait(() => askTopicAssistant(selector, storyRouteInput(prompt, recentTurns, prior, candidates), limit,
+          { kind: STORY_ROUTE_KIND, maxTokens: 320 }).catch(() => ({})));
+        locating = false;
+        const decision = readStoryRoute(answer?.text, candidates);
+        if (decision) {
+          if (!decision.story && decision.alternatives.length) {
+            lookup = { rows: [], clarify: decision.alternatives.map(item => item.title) };
+            return finish('ambiguous');
+          }
+          if (!decision.story && !plan.allowLocalFallback) plan.daily = true;
+          story = decision.story;
+          method = 'semantic';
+          terms = decision.terms;
+        }
+      }
+      if (story) {
+        storyRoute = { storyId: story.storyId, title: story.title, method };
+        storyScope = { ...settings, storyRecallScope: 'selected', storyRecallIds: [story.storyId] };
+      }
+      if (!limit.aborted && !plan.daily) {
+        if (semanticUsed) onSearching('start');
+        await lookupStories(terms);
+      } else if (plan.daily && !settings.autoTopics) return finish('skipped');
     }
     let expansionStatus;
-    if (selector && lookup.expansionKeyword && !lookup.details?.outsideCardCount && !limit.aborted) {
+    if (!semanticUsed && selector && lookup.expansionKeyword && !lookup.details?.outsideCardCount && !limit.aborted) {
       extended = true;
       const answer = await wait(() => askTopicAssistant(selector, storyKeywordExpansionInput(lookup.expansionKeyword), limit)
         .catch(() => ({ status: 'failed' })));
@@ -462,7 +531,14 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let recall = { storyLookupStatus: settings.autoStoryRecall ? skipped || 'skipped' : 'off' };
     if (!pending && !skipped && !signal?.aborted && (settings.autoStoryRecall || selector)) {
       const recent = previous && !previous.excludeContext && !previous.sensitiveTopics?.length ? previous.text : '';
-      recall = await recallDeepTalkMaterials({ prompt, recent, settings, selector, materials, memory, signal, onSearching });
+      const recentTurns = history.slice(-3).flatMap(turn => {
+        const reply = selectedReply(turn);
+        return turn.excludeContext || turn.sensitiveTopics?.length || reply?.status !== 'done' ? []
+          : [{ user: turn.text, assistant: reply.text }];
+      });
+      const last = recent ? selectedReply(previous) : null;
+      const anchor = last?.status === 'done' ? last.storyRoute : null;
+      recall = await recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal, onSearching });
     }
     let { storyLookupStatus } = recall;
     if (signal?.aborted) return null;
@@ -481,7 +557,9 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
       effort, status: 'running', text: '', at: Date.now(), inputChars: contextLength(context),
       refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus,
-      storyLookupDetails: recall.storyLookupDetails, storyRecallMs: recall.storyRecallMs, appVersion: APP_VERSION };
+      storyLookupDetails: recall.storyLookupDetails, storyRecallMs: recall.storyRecallMs,
+      storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || recall.storyRoute?.method === 'title')
+        ? recall.storyRoute : undefined, appVersion: APP_VERSION };
     const draft = pending ? null : { id: turnId || uid(), at: Date.now(), text: prompt, sensitiveTopics: context.activeSensitive };
     let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
     onStart(turn);
@@ -545,10 +623,18 @@ export async function deepTalkRequestPreview(text, manualKeys = []) {
   if (!settings.autoStoryRecall || skipped) return { ...context, appVersion: APP_VERSION,
     storyLookupStatus: settings.autoStoryRecall ? skipped : 'off' };
   const recent = previous && !previous.excludeContext && !previous.sensitiveTopics?.length ? previous.text : '';
-  const lookup = await findChatStoryReferences({ text: prompt, recent, settings }).catch(() => ({ rows: [], failed: true }));
+  const indexes = await readStoryIndexes(settings).catch(() => []);
+  const last = recent ? selectedReply(previous) : null;
+  const plan = planStoryRoute(prompt, indexes, last?.status === 'done' ? last.storyRoute : null);
+  if (plan.daily) return { ...context, appVersion: APP_VERSION, storyLookupStatus: 'skipped' };
+  if (plan.semantic && settings.memoryConnectionId && indexes.length > 1)
+    return { ...context, appVersion: APP_VERSION, storyLookupStatus: 'locating_on_send' };
+  const scope = plan.story ? { ...settings, storyRecallScope: 'selected', storyRecallIds: [plan.story.storyId] } : settings;
+  const lookup = await findChatStoryReferences({ text: prompt, recent, settings: scope, variants: plan.terms }).catch(() => ({ rows: [], failed: true }));
   const blocked = new Set((memory.mutedContexts || []).filter(item => item.context === context.contextKey).flatMap(item => item.keys));
   const rows = lookup.rows.filter(row => !blocked.has(row.key));
   return { ...context, appVersion: APP_VERSION, storyLookupDetails: lookup.details,
+    storyRoute: plan.story && { storyId: plan.story.storyId, title: plan.story.title, method: plan.method },
     storyLookupStatus: rows.length ? 'candidates' : lookup.rows.length ? 'filtered' : emptyStoryLookupStatus(lookup),
     storyPreview: rows.slice(0, 3).map(row => ({ title: row.title, pinned: row.pinned })),
     storyClarification: lookup.clarify, storyMayExpand: !!lookup.expansionKeyword && !lookup.details?.outsideCardCount };

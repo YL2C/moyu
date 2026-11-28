@@ -163,6 +163,7 @@ export async function restoreMigration({ stores, local, files }) {
   }));
   const kv = [...values].map(([key, value]) => [key, portableValue(key, value, values)]);
   await replaceMigrationDatabase({ ...stores, kv, nodes, extras });
+  try { window.dispatchEvent(new Event('moyu:story-index-refresh')); } catch {}
 
   try {
     for (const key of Object.keys(localStorage).filter(localKey)) localStorage.removeItem(key);

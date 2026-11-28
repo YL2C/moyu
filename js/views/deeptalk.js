@@ -323,7 +323,8 @@ export async function render(root) {
           failed: '本轮检索或小助手请求失败', invalid: '小助手返回的选段无法读取',
           invalid_card: '选段结果无法读取，已带上本机唯一命中的角色卡',
           filtered: '候选被本轮的资料筛选规则排除', changed: '候选资料在发送前已更新，请重发',
-          no_helper: '有候选资料，但尚未配置辅助选段模型', candidates: '本机预查已完成，尚未调用模型' };
+          no_helper: '有候选资料，但尚未配置辅助选段模型', candidates: '本机预查已完成，尚未调用模型',
+          locating_on_send: '发送后，小助手会先定位故事，再从该故事选取资料。' };
         const notes = [labels[lookupStatus],
           details && `${details.scope === 'all' ? '全部故事' : '仅所选故事'} · 范围内 ${details.searched}/${details.total} 个故事`,
           details?.scanned != null && details.scanned < details.searched && `已扫描 ${details.scanned}/${details.searched} 个故事`,
@@ -331,6 +332,8 @@ export async function render(root) {
           details?.partial && `有 ${details.partial} 个故事仅查了角色卡`,
           preview.storyClarification?.join('、'), preview.storyMayExpand && '发送后，小助手可尝试用相关词补查。',
           Number.isFinite(preview.storyRecallMs) && `本轮检索 ${(preview.storyRecallMs / 1000).toFixed(1)} 秒`,
+          preview.storyRoute && `锁定故事《${preview.storyRoute.title}》 · ${{ title: '明确书名', entity: '本机直接命中',
+            continuation: '上文承接', semantic: '语义命中' }[preview.storyRoute.method] || '跑团检索'}`,
           preview.appVersion && `${text ? '当前版本' : '该回复使用的版本'} ${preview.appVersion}`];
         panel.body.append(...notes.filter(Boolean).map(note => el('p', { class: 'deeptalk-subtle' }, note)));
         if (['off', 'outside_scope', 'empty_scope', 'no_helper'].includes(lookupStatus))
@@ -370,7 +373,7 @@ export async function render(root) {
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
-          running.message = stage === 'extended' ? '正在继续查找旧剧情或相关存档…'
+          running.message = stage === 'locating' ? '正在定位故事…' : stage === 'extended' ? '正在继续查找旧剧情或相关存档…'
             : stage === 'long' ? '正在翻找记忆…' : '正在查找相关资料…';
           sync();
         },

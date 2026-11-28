@@ -70,6 +70,13 @@ function reportWriteError(e) {
 // Local revisions for the chat search cache. They are independent of backup settings.
 const STORY_LOOKUP_RESET = 'storyLookupReset';
 const storyLookupKey = id => ['storyLookup', id];
+function storyIndexesChanged(ids) {
+  const detail = [...new Set(ids.filter(Boolean))];
+  if (!detail.length) return;
+  try { window.dispatchEvent(new CustomEvent('moyu:story-index-dirty', { detail })); } catch {}
+}
+const affectsStoryIndex = (store, value) => store === 'stories' || store === 'nodes' &&
+  value.role === 'assistant' && value.status !== 'streaming';
 function touchStoryLookup(tx, ids) {
   const revision = uid();
   for (const id of new Set(ids)) {
@@ -102,6 +109,7 @@ export const db = {
   all: (store) => run(store, 'readonly', (os) => os.getAll()),
   byStory: (storyId) => run('nodes', 'readonly', (os) => os.index('storyId').getAll(storyId)),
   storyLookupCatalog: () => readStoryLookup(),
+  storyLookupSnapshot: async id => (await readStoryLookup(id))[0],
   storyLookupStamp: async id => (await readStoryLookup(id))[0]?.stamp,
   extrasOf: (storyId) => run('extras', 'readonly', (os) => os.index('storyId').getAll(storyId)),
   async put(store, value, key) {
@@ -119,6 +127,7 @@ export const db = {
     } catch (e) { reportWriteError(e); throw e; }
     // 告诉其他还开着的页面（比如在后台继续生成的游玩页）：这条数据变了
     if (store !== 'kv') { try { window.dispatchEvent(new CustomEvent('moyu:put', { detail: { store, obj: value } })); } catch {} }
+    if (affectsStoryIndex(store, value)) storyIndexesChanged([store === 'stories' ? value.id : value.storyId]);
     return r;
   },
   async updateStory(id, update) {
@@ -144,11 +153,12 @@ export const db = {
       throw error;
     }
     try { window.dispatchEvent(new CustomEvent('moyu:put', { detail: { store: 'stories', obj: saved } })); } catch {}
+    storyIndexesChanged([id]);
     return saved;
   },
   async putMany(store, values) {
     try {
-      return await run(store, 'readwrite', (os, tx) => {
+      const result = await run(store, 'readwrite', (os, tx) => {
         for (const v of values) os.put(v);
         if (BACKUP_STORES.includes(store))
           touchStoryLookup(tx, values.map(value => store === 'stories' ? value.id : value.storyId));
@@ -156,6 +166,8 @@ export const db = {
           for (const v of new Map(values.map(value => [value.id, value])).values()) queueChange(tx, store, v.id, v);
         });
       });
+      storyIndexesChanged(values.filter(value => affectsStoryIndex(store, value)).map(value => store === 'stories' ? value.id : value.storyId));
+      return result;
     } catch (e) { reportWriteError(e); throw e; }
   },
   async del(store, key) {

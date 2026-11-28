@@ -230,7 +230,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       el('label', { class: 'deeptalk-check' }, topics, '专题自动联想'),
       el('label', { class: 'deeptalk-check' }, storyRecall, '跑团自动联想'),
       storyControls,
-      el('p', { class: 'deeptalk-subtle' }, '明确命中的角色卡可直接读取。所选 API 用于辅助选段或补充近义检索词，调用记为「专题联想」。'),
+      el('p', { class: 'deeptalk-subtle' }, '使用所选 API 更新索引、定位故事和辅助选段。定位后唯一命中的角色卡或设定会直接送给聊天模型。'),
       el('div', { class: 'deeptalk-panel-actions' },
         button('保存设置', async () => { try { await save(); toast('日常记忆设置已保存'); } catch (error) { toast(error.message); } }),
         button('整理记忆', async () => {

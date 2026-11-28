@@ -9,6 +9,7 @@ import { packToggle, importFlow } from './packs-ui.js';
 import { rulePanel, editRuleModule } from './rules-ui.js';
 import { openWordImport } from './word-import.js';
 import { undoWordImport } from '../rules.js';
+import { readStoryIndex, saveStoryIndexNotes, STORY_INDEX_LIMIT } from '../deeptalk-story-index.js';
 
 function sw(checked, onchange) {
   const input = el('input', { type: 'checkbox', onchange: () => onchange(input.checked) });
@@ -75,12 +76,48 @@ export async function render(root, { id, tab = 'setting' }) {
       el('div', { class: 'field' }, el('label', { text: '世界设定' }), world,
         el('div', { class: 'hint' }, '这里的设定每轮发送。按话题调用的内容可以放进下方的「按需设定」。')),
       drawWorldEntries(),
+      el('div', { class: 'field' }, el('button', { type: 'button', class: 'btn small', onclick: async () => {
+        clearTimeout(saveTimer);
+        await saveNow();
+        await openStoryIndex();
+      } }, '查看聊天检索索引')),
       el('div', { class: 'field' }, el('label', { text: '开场（可选）' }), opening),
       el('div', { class: 'card' },
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '弹幕', el('small', { text: '读者实况评论，显示在正文下面' })), sw(story.danmu !== false, (v) => { story.danmu = v; saveSoon(); })),
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '参考选项', el('small', { text: '每轮给 A/B/C/D 四个方向不同的行动建议' })), sw(story.options !== false, (v) => { story.options = v; saveSoon(); }))),
       el('div', { class: 'hint', text: '改动会自动保存，下一轮生效。' })
     );
+  }
+
+  async function openStoryIndex() {
+    try {
+      const index = await readStoryIndex(story);
+      const panel = sheet({ title: '聊天检索索引' });
+      const notes = el('textarea', { 'aria-label': '补充检索词', placeholder: '例如某个称号、外号或旧剧情关键词' });
+      notes.value = index.manual;
+      const help = el('div', { class: 'hint' }, `补充词优先用于定书。索引最多 ${STORY_INDEX_LIMIT} 字，留空可恢复自动索引。`);
+      panel.body.append(el('p', { class: 'hint' }, index.state === 'ready' ? '当前索引' : '当前索引 · 本机生成'),
+        el('p', { text: index.text }),
+        el('div', { class: 'field' }, el('label', {}, '补充检索词'), notes, help));
+      const save = el('button', { class: 'btn primary', onclick: async () => {
+        if (Array.from(notes.value.trim()).length > STORY_INDEX_LIMIT) {
+          toast(`补充检索词最多 ${STORY_INDEX_LIMIT} 字`);
+          return;
+        }
+        save.disabled = true;
+        try {
+          await saveStoryIndexNotes(id, notes.value);
+          panel.close();
+          toast('已保存');
+        } catch (error) {
+          toast(error.message || '无法保存索引');
+          save.disabled = false;
+        }
+      } }, '保存');
+      panel.foot.append(el('button', { class: 'btn ghost', onclick: panel.close }, '关闭'), save);
+    } catch (error) {
+      toast(error.message || '无法读取索引');
+    }
   }
 
   function drawWorldEntries() {

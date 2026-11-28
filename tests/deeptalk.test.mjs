@@ -13,6 +13,8 @@ import { deepTalkMaterials, deepTalkMemory, deepTalkRequestPreview, generateDeep
 import { organizeDeepTalk } from '../js/deeptalk-memory.js';
 import { findChatStoryReferences } from '../js/deeptalk-story-recall.js';
 import { readTopicChoices } from '../js/deeptalk-topics.js';
+import { readStoryIndex, refreshStoryIndex, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
+import { captureVaultRecords, matchesVaultScope } from '../js/vault-data.js';
 import { normalizeUsage, computeCost } from '../js/cost.js';
 
 globalThis.indexedDB = new IDBFactory();
@@ -458,7 +460,11 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
     const directory = body.messages.at(-1).content;
     const selecting = body.model === 'example-archivist';
     const number = directory.match(/^(\d+) 跑团／/m)?.[1];
-    const content = selecting ? (number ? number + (includeCards ? '+A+B' : '') : '0') : '测试聊天回复';
+    let content = selecting ? (number ? number + (includeCards ? '+A+B' : '') : '0') : '测试聊天回复';
+    if (body.messages[0].content.startsWith('为跑团检索定位唯一故事')) {
+      const candidates = JSON.parse(directory).stories.filter(([, card]) => /圣维安正史测试|星际AU测试/u.test(card));
+      content = JSON.stringify({ story: 0, alternatives: candidates.map(([id]) => id) });
+    }
     return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
   });
   const replyOf = async text => selectedReply(await generateDeepTalk({ text }));
@@ -471,7 +477,7 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   await saveDeepTalkSettings({ autoStoryRecall: true });
   const beforeClarification = calls.length;
   const ambiguous = await replyOf(chat);
-  assert.equal(calls.length - beforeClarification, 1);
+  assert.equal(calls.length - beforeClarification, 2);
   assert.match(calls.at(-1).messages.at(-1).content, /跑团检索待确认/);
   assert.match(calls.at(-1).messages.at(-1).content, /圣维安正史测试.*星际AU测试|星际AU测试.*圣维安正史测试/);
   assert.ok(!ambiguous.refs.some(ref => ref.story));
@@ -973,4 +979,105 @@ test('望舒朔原句允许自然选段，解析失败仅带唯一角色卡，�
   const ambiguous = selectedReply(await generateDeepTalk({ text }));
   assert.equal(ambiguous.storyLookupStatus, 'invalid');
   assert.ok(!ambiguous.refs.some(ref => ref.story));
+});
+
+test('语义定书后唯一角色卡直送，承接同名角色，切书和回到日常都会更新范围', async t => {
+  const first = { id: 'route-first', title: '南岚春日', headId: 'route-first-scene',
+    protagonist: { name: '兰瓷', note: '合租房间里的摄影师。' },
+    cards: [{ name: '望舒朔', initial: '掌星神使之子，负责巡查南岚。' }] };
+  const second = { id: 'route-second', title: '海岛来信',
+    protagonist: { name: '兰瓷', note: '替海岛修理旧渡船的人。' } };
+  await db.putMany('stories', [first, second]);
+  await db.put('nodes', { id: first.headId, storyId: first.id, role: 'assistant', status: 'done',
+    text: '# 合租\n\n兰瓷当时坐在窗边，想着应该把合租合同放在哪里。' });
+  await refreshStoryIndex(first.id, async () => '{"card":"南岚春日 · 民俗AU。望舒朔是掌星神使家的长子，兰瓷摄影师，南岚求职和合租。"}');
+  await db.kvSet('deeptalk.v1.thread', []);
+  await saveDeepTalkSettings({ connectionId: 'standard', memoryConnectionId: 'archivist', autoStoryRecall: true,
+    autoTopics: false, storyRecallScope: 'selected', storyRecallIds: [first.id, second.id] });
+  const calls = [];
+  const stages = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(init.body);
+    let content = '测试回复';
+    let kind = 'main';
+    if (body.model === 'example-archivist') {
+      const payload = body.messages.at(-1).content;
+      if (body.messages[0].content.startsWith('为跑团检索定位唯一故事')) {
+        kind = 'route';
+        const request = JSON.parse(payload);
+        assert.equal(request.stories.length, 2);
+        const [id, index] = request.stories.find(([, card]) => card.includes('南岚春日'));
+        assert.match(index, /掌星神使家的长子/u);
+        content = JSON.stringify({ story: id, terms: ['望舒朔'] });
+      } else {
+        kind = 'select';
+        const candidate = payload.match(/^(\d+) .*第1章 · 合租/mu)?.[1] || payload.match(/^(\d+) 跑团／/mu)?.[1];
+        content = candidate ? '选择 ' + candidate + '。' : '0';
+      }
+    }
+    calls.push({ kind, body });
+    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
+  });
+  async function reply(text) {
+    return selectedReply(await generateDeepTalk({ text, onSearching: stage => stages.push(stage) }));
+  }
+  const linked = await reply('掌星神使家的长子是谁？');
+  assert.deepEqual(calls.map(call => call.kind), ['route', 'main']);
+  assert.ok(stages.includes('locating'));
+  assert.deepEqual(linked.storyRoute, { storyId: first.id, title: first.title, method: 'semantic' });
+  assert.match(calls.at(-1).body.messages.at(-1).content, /角色卡 · 望舒朔.*巡查南岚/u);
+  assert.doesNotMatch(calls.at(-1).body.messages[0].content, /巡查南岚/u);
+
+  const follow = await reply('那兰瓷当时怎么想的？');
+  assert.deepEqual(calls.slice(2).map(call => call.kind), ['select', 'main']);
+  assert.equal(follow.storyRoute?.method, 'continuation');
+  assert.match(calls.at(-1).body.messages.at(-1).content, /合租合同/u);
+  assert.doesNotMatch(calls.at(-1).body.messages.at(-1).content, /旧渡船/u);
+
+  const switched = await reply('换到另一本的兰瓷');
+  assert.equal(switched.storyRoute?.storyId, second.id);
+  assert.match(calls.at(-1).body.messages.at(-1).content, /修理旧渡船/u);
+  assert.doesNotMatch(calls.at(-1).body.messages.at(-1).content, /合租合同/u);
+
+  const beforeDaily = calls.length;
+  const daily = await reply('我今天买了橙子');
+  assert.deepEqual(calls.slice(beforeDaily).map(call => call.kind), ['main']);
+  assert.equal(daily.storyRoute, undefined);
+  assert.ok(!daily.refs.some(ref => ref.story));
+  assert.equal(calls.at(-1).body.messages.at(-1).content, '我今天买了橙子');
+});
+
+test('索引增量更新按故事去重，手动补充保留，索引进入加密跑团备份', async () => {
+  const story = { id: 'index-increment', title: '银灯记事', cards: [
+    { name: '景凌', aliases: '照夜、夜巡', initial: '夜巡的守门人。' },
+  ], headId: 'index-chapter-1' };
+  const other = { id: 'index-other', title: '北城书页', world: '北城书页发生在海边。' };
+  await db.putMany('stories', [story, other]);
+  await db.put('nodes', { id: story.headId, storyId: story.id, role: 'assistant', text: '第一章，铃响三声。' });
+  const requests = [];
+  const generate = async ({ messages }) => {
+    requests.push(messages[0].content);
+    return JSON.stringify({ card: requests.length === 3 ? '银灯记事 · 景凌、照夜，第二章失踪。' : '银灯记事 · 景凌、照夜，夜巡。'.repeat(18) });
+  };
+  await refreshStoryIndex(story.id, generate);
+  await refreshStoryIndex(other.id, generate);
+  await saveStoryIndexNotes(story.id, '巡夜人');
+  await refreshStoryIndex(story.id, generate);
+  assert.equal(requests.length, 2);
+  assert.match(requests[0], /景凌／照夜／夜巡/u);
+  assert.ok(Array.from((await readStoryIndex(story)).text).length <= 150);
+
+  await db.put('nodes', { id: 'index-chapter-2', storyId: story.id, parentId: story.headId,
+    role: 'assistant', status: 'done', text: '第二章，灯笼失踪。' });
+  await db.updateStory(story.id, data => ({ ...data, headId: 'index-chapter-2' }));
+  await refreshStoryIndex(story.id, generate);
+  await refreshStoryIndex(other.id, generate);
+  assert.equal(requests.length, 3);
+  assert.match(requests[2], /灯笼失踪/u);
+  const index = await readStoryIndex(story);
+  assert.match(index.text, /巡夜人.*第二章失踪/u);
+  const row = (await captureVaultRecords()).find(row => row.key === STORY_INDEX_PREFIX + story.id);
+  assert.equal(matchesVaultScope(row, 'story'), true);
+  assert.equal(matchesVaultScope(row, 'chat'), false);
+  assert.match(new TextDecoder().decode(row.bytes), /巡夜人/u);
 });
