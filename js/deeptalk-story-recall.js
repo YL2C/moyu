@@ -486,7 +486,22 @@ async function matchStory(index, query, storyId, stamp, signal, yieldScan) {
     if (row !== first && !diverse.has(row.kind)) diverse.set(row.kind, row);
   }
   const candidates = first ? [...new Set([first, ...diverse.values(), ...eligible])].slice(0, MAX_CANDIDATES) : [];
-  return { storyId, title: index.title, titled, previouslyTitled, roles, currentRoles: index.names.some(name => current.includes(name)),
+  const people = new Set();
+  const askedCards = [];
+  for (const entry of index.entries) {
+    if (!entry.person || entry.historical || people.has(entry.person) ||
+        !entry.triggers.some(term => current.includes(term))) continue;
+    people.add(entry.person);
+    const passage = entry.passages.reduce((best, item) =>
+      score(item.search).value > score(best.search).value ? item : best, entry.passages[0]);
+    const label = entry.label.slice(0, 65);
+    askedCards.push({ key: 'story/' + JSON.stringify([storyId, entry.id]), storyId, stamp,
+      title: index.title.slice(0, MAX_STORY_TITLE) + ' · ' + label, label,
+      text: trimCardDetail(passage.raw, 190), snippetTerms: score(passage.search).terms,
+      kind: 'setting', score: 35, story: true, topic: true, reliable: true });
+    if (askedCards.length === 2) break;
+  }
+  return { storyId, title: index.title, titled, previouslyTitled, roles, askedCards, currentRoles: index.names.some(name => current.includes(name)),
     candidates, pin, cards: index.cards, qualifiedRows: rank.filter(row => row.qualifiers.length),
     directCards: rank.filter(row => row.directCard), routedEntities: rank.filter(row => row.routedEntity) };
 }
@@ -569,7 +584,7 @@ export async function findChatStoryReferences({ text, recent, settings, signal, 
 }
 
 function storySearchResult(matches, query, text, details) {
-  const result = value => ({ ...value, details: { ...details }, qualifierCandidates });
+  const result = value => ({ requestedCards: scoped.length === 1 ? requestedCards(scoped[0]) : [], ...value, details: { ...details }, qualifierCandidates });
   const named = matches.filter(match => match.titled);
   const previous = matches.filter(match => match.previouslyTitled);
   const currentMatch = matches.some(match => match.pin || match.candidates.some(row => row.exactEntity || row.literal));
@@ -580,6 +595,7 @@ function storySearchResult(matches, query, text, details) {
     return { ...candidate, snippet: matchingSnippet(row.text, snippetTerms),
       cards: row.kind === 'setting' ? [] : cardChoices(match.cards, query, row.text), pinned: row === match.pin };
   };
+  const requestedCards = match => match.askedCards.map(row => attach(row, match));
   const originalMatches = query.qualifierTerms.length ? matches.filter(match => match.currentRoles && match.qualifiedRows.length)
     .map(match => {
       const terms = [...new Set(match.qualifiedRows.flatMap(row => row.qualifiers))];
@@ -588,13 +604,14 @@ function storySearchResult(matches, query, text, details) {
       const extra = rest.find(row => row.qualifiers.some(term => !first.qualifiers.includes(term))) ||
         rest.find(row => row.evidenceKind !== first.evidenceKind && row.evidenceKind !== 'character');
       return { storyId: match.storyId, title: match.title, method: 'qualifier', strong: hasStoryQualifiers(terms),
-        rows: [first, extra].filter(Boolean).map(row => ({ ...attach(row, match), pinned: true })) };
+        rows: [first, extra].filter(Boolean).map(row => ({ ...attach(row, match), pinned: true })),
+        requestedCards: requestedCards(match) };
     }) : [];
   const strong = originalMatches.filter(match => match.strong);
   const qualifierCandidates = strong.length ? strong : originalMatches;
   if (qualifierCandidates.length === 1 && details.scanned === details.searched && !details.partial) {
-    const [{ rows, storyId, title, method }] = qualifierCandidates;
-    return result({ rows, qualifierStory: { storyId, title, method } });
+    const [{ rows, storyId, title, method, requestedCards }] = qualifierCandidates;
+    return result({ rows, requestedCards, qualifierStory: { storyId, title, method } });
   }
   if (query.routed && scoped.length === 1 && scoped[0].routedEntities.length === 1) {
     const row = attach(scoped[0].routedEntities[0], scoped[0]);
@@ -657,21 +674,24 @@ function cropEvidence(text, limit, query, snippet) {
   }).sort((a, b) => score(b) - score(a))[0] || '';
 }
 
-function selectedStoryRows(rows, choices) {
+function selectedStoryRows(rows, choices, requestedCards) {
   const keys = new Set(choices.map(choice => choice.key));
-  return rows.filter(row => keys.has(row.key) || row.pinned).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const hits = rows.filter(row => keys.has(row.key) || row.pinned).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const ordered = [hits[0], ...requestedCards, ...hits.slice(1)].filter(Boolean);
+  return ordered.filter((row, i) => ordered.findIndex(item => item.key === row.key) === i);
 }
 
-export async function chatStoryReferences(rows, choices, text, recent) {
-  const picked = selectedStoryRows(rows, choices);
+export async function chatStoryReferences(rows, choices, text, recent, requestedCards = []) {
+  const picked = selectedStoryRows(rows, choices, requestedCards);
   const revisions = new Map(await Promise.all([...new Set(picked.map(row => row.storyId))]
     .map(async id => [id, await db.storyLookupStamp(id)])));
-  return packChatStoryReferences(picked.filter(row => revisions.get(row.storyId) === row.stamp), choices, text, recent);
+  const current = row => revisions.get(row.storyId) === row.stamp;
+  return packChatStoryReferences(rows.filter(current), choices, text, recent, requestedCards.filter(current));
 }
 
-export function packChatStoryReferences(rows, choices, text, recent) {
+export function packChatStoryReferences(rows, choices, text, recent, requestedCards = []) {
   const keyChoices = new Map(choices.map(choice => [choice.key, choice.cards]));
-  const selected = selectedStoryRows(rows, choices);
+  const selected = selectedStoryRows(rows, choices, requestedCards);
   const query = makeQuery(text, recent);
   const usedCards = new Set();
   const relevant = [];

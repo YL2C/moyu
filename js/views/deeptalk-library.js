@@ -4,7 +4,8 @@ import { connLabel, go } from '../state.js';
 import { MATERIAL_SLOTS, MATERIAL_LABELS, TOPIC_SLOTS, MATERIAL_MAX_BYTES, RECALL_LABELS,
   parseMaterialPackage, parseTopicDocument, currentMaterial } from '../deeptalk-materials.js';
 import { deepTalkMaterials, deepTalkMemory, deepTalkSettings, deepTalkConnections, saveDeepTalkMaterials, saveMaterialEdit,
-  restoreMaterialEdition, reviseDeepTalkMemory, saveDeepTalkSettings, readDeepTalkTurn } from '../deeptalk.js';
+  restoreMaterialEdition, reviseDeepTalkMemory, saveDeepTalkSettings, readDeepTalkTurn,
+  refreshStoryIndexesNow, storyIndexMaintenanceStatus } from '../deeptalk.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
 const date = timestamp => new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
@@ -17,7 +18,8 @@ async function readPackage(file, options) {
 }
 
 export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }) {
-  const panel = sheet({ title: '资料与记忆', onClose });
+  let stopIndexWatch = () => {};
+  const panel = sheet({ title: '资料与记忆', onClose: () => { stopIndexWatch(); onClose?.(); } });
   panel.panel.classList.add('deeptalk-sheet');
   const content = el('div', { class: 'deeptalk-sheet-content' });
   const tabs = el('div', { class: 'deeptalk-sheet-tabs' });
@@ -26,6 +28,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
   let request = 0;
 
   async function draw(tab = 'materials') {
+    stopIndexWatch();
     const token = ++request;
     tabs.hidden = false;
     tabs.replaceChildren(...[['materials', '资料包'], ['memories', '聊天记忆'], ['settings', '整理设置']].map(([id, label]) =>
@@ -222,6 +225,29 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
       autoStoryRecall: storyRecall.checked,
       storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
+    const indexStatus = el('p', { class: 'deeptalk-subtle', role: 'status', 'aria-live': 'polite' });
+    let requested = false;
+    const refreshIndex = button('立即生成／刷新索引', async () => {
+      if (!storyRecall.checked || !select.value) return toast('请启用跑团自动联想并选择整理 API');
+      refreshIndex.disabled = requested = true;
+      try { await save(); refreshStoryIndexesNow(); }
+      catch (error) { refreshIndex.disabled = requested = false; toast(error.message); }
+    });
+    const showIndexStatus = () => {
+      const state = storyIndexMaintenanceStatus();
+      const phases = { waiting: '等待处理', busy: '等待当前聊天完成', running: '正在生成', done: '本批已处理',
+        no_connection: '请先选择整理 API', off: '跑团自动联想已关闭', error: '索引队列出错' };
+      indexStatus.textContent = state ? [
+        state.total > 0 && `故事索引已生成 ${state.ready}/${state.total}`, phases[state.phase],
+        state.pending > 0 && `剩余 ${state.pending} 本`,
+        state.errors?.length > 0 && `${state.errors.length} 本未完成 · ${state.errors[0]}`,
+      ].filter(Boolean).join(' · ') : '可以手动开始生成故事索引。';
+      if (['done', 'no_connection', 'off', 'error'].includes(state?.phase)) requested = false;
+      refreshIndex.disabled = requested;
+    };
+    window.addEventListener('moyu:story-index-status', showIndexStatus);
+    stopIndexWatch = () => window.removeEventListener('moyu:story-index-status', showIndexStatus);
+    showIndexStatus();
     content.replaceChildren(
       el('label', { class: 'deeptalk-field' }, '日常记忆整理 API', select),
       el('p', { class: 'deeptalk-subtle' }, '可选用与跑团相同的 API。整理请求只带日常聊天里已稳定的普通发言。'),
@@ -230,6 +256,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       el('label', { class: 'deeptalk-check' }, topics, '专题自动联想'),
       el('label', { class: 'deeptalk-check' }, storyRecall, '跑团自动联想'),
       storyControls,
+      el('div', { class: 'deeptalk-panel-actions' }, refreshIndex), indexStatus,
       el('p', { class: 'deeptalk-subtle' }, '使用所选 API 更新索引、定位故事和辅助选段。定位后唯一命中的角色卡或设定会直接送给聊天模型。'),
       el('div', { class: 'deeptalk-panel-actions' },
         button('保存设置', async () => { try { await save(); toast('日常记忆设置已保存'); } catch (error) { toast(error.message); } }),

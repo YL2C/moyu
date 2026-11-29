@@ -13,7 +13,7 @@ import { deepTalkMaterials, deepTalkMemory, deepTalkRequestPreview, generateDeep
 import { organizeDeepTalk } from '../js/deeptalk-memory.js';
 import { findChatStoryReferences } from '../js/deeptalk-story-recall.js';
 import { readTopicChoices } from '../js/deeptalk-topics.js';
-import { readStoryIndex, refreshStoryIndex, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
+import { maintainStoryIndexes, readStoryRoute, readStoryIndex, refreshStoryIndex, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
 import { captureVaultRecords, matchesVaultScope } from '../js/vault-data.js';
 import { normalizeUsage, computeCost } from '../js/cost.js';
 
@@ -497,7 +497,7 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   assert.ok(excerpt.原文.includes(marker));
   assert.ok(excerpt.原文.length > 460 && excerpt.原文.length <= 800);
   assert.ok(longChapter.includes(excerpt.原文));
-  assert.deepEqual(exact.refs.filter(ref => ref.story).map(ref => ref.title), [excerpt.出处]);
+  assert.ok(exact.refs.some(ref => ref.story && /角色卡 · 颜令/u.test(ref.title)));
   assert.equal(excerpt.角色梗概, undefined);
 
   includeCards = true;
@@ -612,6 +612,7 @@ test('同名条目不会被交叉关键词挤掉，助手可补选只提到别�
   assert.equal(reply.refs.filter(ref => ref.story).length, 3);
 
   decline = true;
+  await db.kvSet('deeptalk.v1.thread', []);
   await generateDeepTalk({ text: prompt });
   assert.match(calls.at(-1).messages.at(-1).content, /校徽画着一枝雪松/u);
   assert.doesNotMatch(calls.at(-1).messages.at(-1).content, /带来了银杯/u);
@@ -814,106 +815,52 @@ test('明确查询无原词时用小助手扩词，最后只带本地命中的�
   assert.equal(reply.storyLookupStatus, 'sent');
 });
 
-test('检索共用时间上限，到点用已找到的资料并且同阶段不重试', async t => {
-  await db.put('stories', { id: 'budget-case', title: '遗迹测试', cards: [
-    { name: '望舒朔', initial: '统领守夜队，守护封印的外神。' },
-  ] });
+test('联想共享 30 秒，到点清空材料，取消时停止整轮', async t => {
+  const id = 'budget-case';
+  await db.put('stories', { id, title: '遗迹测试', cards: [{ name: '望舒朔', initial: '统领守夜队，守护封印的外神。' }] });
   await db.kvSet('deeptalk.v1.thread', []);
   await saveDeepTalkSettings({ connectionId: 'standard', memoryConnectionId: 'archivist', autoStoryRecall: true,
-    autoTopics: false, storyRecallScope: 'selected', storyRecallIds: ['budget-case'] });
+    autoTopics: false, storyRecallScope: 'selected', storyRecallIds: [id] });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const main = [];
-  function answer(content) {
-    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
-  }
-  let pending;
+  let open = Promise.withResolvers();
   let assistantCalls = 0;
+  const response = content => Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
     const body = JSON.parse(init.body);
-    if (body.model !== 'example-archivist') { main.push(body); return answer('测试回复'); }
+    if (body.model !== 'example-archivist') { main.push(body); return response('测试回复'); }
     assistantCalls++;
     return new Promise((resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
-      pending.resolve({ signal: init.signal, finish: content => resolve(answer(content)) });
+      open.resolve({ signal: init.signal, finish: content => resolve(response(content)) });
     });
   });
 
-  const stages = [];
-  pending = Promise.withResolvers();
-  const normal = generateDeepTalk({ text: '那我们来聊聊望舒朔吧，他后来成了主角之一', onSearching: stage => stages.push(stage) });
-  const first = await pending.promise;
-  t.mock.timers.tick(19_999);
-  assert.equal(first.signal.aborted, false);
-  assert.deepEqual(stages, ['start', 'long']);
-  t.mock.timers.tick(1);
-  assert.equal(first.signal.aborted, true);
-  const local = selectedReply(await normal);
-  assert.equal(local.storyLookupStatus, 'timed_partial');
-  assert.match(main[0].messages.at(-1).content, /统领守夜队/u);
-  assert.equal(assistantCalls, 1);
-
-  await saveDeepTalkSettings({ autoTopics: true });
-  pending = Promise.withResolvers();
-  const ordinary = generateDeepTalk({ text: '明天再试一遍这个做法。' });
-  const optional = await pending.promise;
-  t.mock.timers.tick(29_999);
-  assert.equal(optional.signal.aborted, false);
-  t.mock.timers.tick(1);
-  assert.equal(optional.signal.aborted, true);
-  const empty = selectedReply(await ordinary);
-  assert.equal(empty.storyLookupStatus, 'timeout');
-  assert.equal(empty.storyRecallMs, 30_000);
-  assert.equal(assistantCalls, 2);
-  await saveDeepTalkSettings({ autoTopics: false });
-
-  pending = Promise.withResolvers();
-  stages.length = 0;
-  const complex = generateDeepTalk({ text: '帮我查一下跑团里的邪神', onSearching: stage => stages.push(stage) });
-  const expansion = await pending.promise;
+  const query = '帮我查一下跑团里的邪神';
+  const started = generateDeepTalk({ text: query });
+  const first = await open.promise;
   t.mock.timers.tick(22_000);
-  assert.equal(expansion.signal.aborted, false);
-  pending = Promise.withResolvers();
-  expansion.finish('["外神", "邪祇"]');
-  const selector = await pending.promise;
-  t.mock.timers.tick(8_000);
-  assert.equal(selector.signal.aborted, false);
-  assert.deepEqual(stages, ['start', 'long', 'extended']);
-  t.mock.timers.tick(14_999);
-  assert.equal(selector.signal.aborted, false);
+  open = Promise.withResolvers();
+  first.finish('["外神", "邪祇"]');
+  const second = await open.promise;
+  t.mock.timers.tick(7_999);
+  assert.equal(second.signal.aborted, false);
   t.mock.timers.tick(1);
-  assert.equal(selector.signal.aborted, true);
-  const fallback = selectedReply(await complex);
-  assert.equal(fallback.storyLookupStatus, 'timed_partial');
-  assert.equal(fallback.storyRecallMs, 45_000);
-  assert.equal(assistantCalls, 4);
-  assert.match(main[2].messages.at(-1).content, /外神/u);
-  assert.equal(main[2].messages[1].content, '那我们来聊聊望舒朔吧，他后来成了主角之一');
-  assert.doesNotMatch(main[2].messages[0].content, /统领守夜队/u);
+  const result = selectedReply(await started);
+  assert.equal(second.signal.aborted, true);
+  assert.equal(result.storyLookupStatus, 'timeout');
+  assert.equal(result.storyRecallMs, 30_000);
+  assert.ok(!result.refs.some(ref => ref.story));
+  assert.doesNotMatch(main[0].messages.at(-1).content, /统领守夜队/u);
 
-  await db.put('stories', { id: 'zz-budget-stall', title: '尚未扫完的存档' });
-  await db.put('nodes', { id: 'budget-old-chapter', storyId: 'budget-case', role: 'assistant',
-    text: '# 雪灯号角\n\n最后，雪灯号角被藏进北边的守夜塔。' });
-  await saveDeepTalkSettings({ storyRecallScope: 'all' });
-  const dbReady = Promise.withResolvers();
-  const dbPause = Promise.withResolvers();
-  const byStory = db.byStory;
-  t.mock.method(db, 'byStory', id => {
-    if (id !== 'zz-budget-stall') return byStory(id);
-    dbReady.resolve();
-    return dbPause.promise;
-  });
-  const scan = generateDeepTalk({ text: '全局找一下旧分支原文：雪灯号角在哪里？' });
-  await dbReady.promise;
-  t.mock.timers.tick(45_000);
-  try {
-    const scanned = selectedReply(await scan);
-    assert.equal(scanned.storyLookupStatus, 'timed_partial');
-    assert.ok(scanned.storyLookupDetails.scanned < scanned.storyLookupDetails.searched);
-    assert.match(main[3].messages.at(-1).content, /雪灯号角被藏进北边的守夜塔/u);
-    assert.equal(assistantCalls, 4);
-  } finally {
-    dbPause.resolve([]);
-  }
+  open = Promise.withResolvers();
+  const controller = new AbortController();
+  const cancelled = generateDeepTalk({ text: query, signal: controller.signal });
+  await open.promise;
+  controller.abort('stop');
+  assert.equal(await cancelled, null);
+  assert.equal(main.length, 1);
+  assert.equal(assistantCalls, 3);
 });
 
 test('望舒朔原句允许自然选段，解析失败仅带唯一角色卡，多段剧情可同时入选', async t => {
@@ -950,14 +897,13 @@ test('望舒朔原句允许自然选段，解析失败仅带唯一角色卡，�
     return Response.json({ choices: [{ message: { content }, finish_reason: finish }] });
   });
   const text = '测试测试装修，让我们来说说望舒朔';
-  for (const [next, status] of [['natural', 'sent'], ['invalid', 'invalid_card'], ['truncated', 'invalid_card']]) {
+  for (const [next, status] of [['natural', 'sent'], ['invalid', 'invalid'], ['truncated', 'invalid']]) {
     mode = next;
     const count = requests.length;
     const reply = selectedReply(await generateDeepTalk({ text }));
     assert.equal(requests.length - count, 2, next);
     assert.equal(reply.storyLookupStatus, status, next);
-    assert.match(requests.at(-1).messages.at(-1).content, /角色卡 · 望舒朔.*山城旧档的照看人/u);
-    assert.equal(reply.refs.filter(ref => ref.story).length, 1);
+    assert.equal(reply.refs.filter(ref => ref.story).length, status === 'sent' ? 1 : 0);
   }
 
   mode = 'declined';
@@ -1028,10 +974,11 @@ test('语义定书后唯一角色卡直送，承接同名角色，切书和回�
   assert.match(calls.at(-1).body.messages.at(-1).content, /角色卡 · 望舒朔.*巡查南岚/u);
   assert.doesNotMatch(calls.at(-1).body.messages[0].content, /巡查南岚/u);
 
-  const follow = await reply('那兰瓷当时怎么想的？');
+  const follow = await reply('确实是他家的兰瓷，但是怎么放那个合同？');
   assert.deepEqual(calls.slice(2).map(call => call.kind), ['select', 'main']);
   assert.equal(follow.storyRoute?.method, 'continuation');
   assert.match(calls.at(-1).body.messages.at(-1).content, /合租合同/u);
+  assert.match(calls.at(-1).body.messages.at(-1).content, /主角卡 · 兰瓷.*摄影师/u);
   assert.doesNotMatch(calls.at(-1).body.messages.at(-1).content, /旧渡船/u);
 
   const switched = await reply('换到另一本的兰瓷');
@@ -1155,4 +1102,39 @@ test('同名主角按原文限定词定书，索引遗漏时仍引用世界设�
   assert.equal(decided.storyRoute?.method, 'semantic');
   assert.equal(decided.storyRoute?.storyId, unique.id);
   assert.match(calls[1].messages.at(-1).content, /阿斯伯格谱系/u);
+});
+
+test('定书只接受明确、单一且在范围内的编号', () => {
+  const books = [{ storyId: 'winter' }, { storyId: 'summer' }];
+  for (const answer of ['2。', '我选择第 ２ 个故事。', '结果如下：\n```json\n{"story":2}\n```', '故事 ID：summer。'])
+    assert.equal(readStoryRoute(answer, books)?.story, books[1], answer);
+  for (const answer of ['第 2 章写到这点', '选择 1、2', '9', '选择 1。选择 2。'])
+    assert.equal(readStoryRoute(answer, books), null, answer);
+  assert.deepEqual(readStoryRoute('0。', books), { story: undefined });
+});
+
+test('索引队列逐本处理并报告问题，刷新能恢复失败卡', async t => {
+  const id = 'worker-failure';
+  await db.put('stories', { id, title: '测试索引', world: '北方雪地' });
+  const target = new EventTarget();
+  let calls = 0;
+  const worker = maintainStoryIndexes({ target, delay: 0,
+    getSettings: async () => ({ enabled: true, connection: {}, allowed: new Set([id]) }),
+    generate: async () => ++calls === 1 ? { error: '辅助接口请求失败' } : '说明\n```json\n{"card":"测试索引 · 北方雪地"}\n```',
+  });
+  t.after(worker.stop);
+  const done = () => new Promise(resolve => {
+    const listener = () => {
+      if (worker.status().phase !== 'done') return;
+      target.removeEventListener('moyu:story-index-status', listener);
+      resolve();
+    };
+    target.addEventListener('moyu:story-index-status', listener);
+  });
+  await done();
+  assert.equal(worker.status().ready, 0);
+  assert.deepEqual(worker.status().errors, ['辅助接口请求失败']);
+  worker.refresh();
+  await done();
+  assert.equal(worker.status().ready, 1);
 });

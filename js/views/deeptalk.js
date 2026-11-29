@@ -347,6 +347,8 @@ export async function render(root) {
         if (['off', 'outside_scope', 'empty_scope', 'no_helper'].includes(lookupStatus))
           panel.foot.append(button('检索设置', () => showLibrary('settings')));
       }
+      if (preview?.storyRouting?.rawOutput) panel.body.append(el('details', {},
+        el('summary', {}, '路由原始输出'), el('p', { class: 'deeptalk-quote' }, preview.storyRouting.rawOutput)));
       panel.foot.append(button('关闭', panel.close));
     } catch (error) { toast(error.message); }
   }
@@ -381,9 +383,7 @@ export async function render(root) {
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
-          running.message = stage === 'locating' ? '正在定位故事…' : stage === 'originals' ? '正在从存档原文查找限定词…'
-            : stage === 'extended' ? '正在继续查找旧剧情或相关存档…'
-            : stage === 'long' ? '正在翻找记忆…' : '正在查找相关资料…';
+          running.message = '正在回忆…';
           sync();
         },
         onStart: turn => {

@@ -123,7 +123,7 @@ export function supportsReasoningEffort(conn) {
   return !!conn && guessFormat(conn) === 'openai' && /^gpt-5\.6-sol(?::flex)?$/i.test(String(conn.model || '').split('/').at(-1));
 }
 
-function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort }) {
+function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort, routing }) {
   const mt = num(maxTokens) || num(conn.maxTokens) || 8000;
   const temp = num(conn.temperature);
   const msgs = tidyMessages(messages);
@@ -136,7 +136,14 @@ function buildBody(format, conn, { system, messages, stream, maxTokens, reasonin
   }
   const b = { model: conn.model, messages: system ? [{ role: 'system', content: system }, ...msgs] : msgs };
   b[usesCompletionTokens(conn.model) ? 'max_completion_tokens' : 'max_tokens'] = mt;
-  if (reasoningEffort != null && supportsReasoningEffort(conn)) {
+  if (routing) {
+    b.temperature = 0;
+    if (supportsReasoningEffort(conn)) b.reasoning_effort = 'none';
+    if (conn.format === 'vertex' && /gemini-2\.5-flash/i.test(conn.model))
+      b.extra_body = { google: { thinking_config: { thinking_budget: 0 } } };
+    else if (conn.format === 'vertex' && /gemini-3[^/]*flash/i.test(conn.model)) b.reasoning_effort = 'minimal';
+    else if (conn.format === 'vertex' && /gemini-(?:3|4)/i.test(conn.model)) b.reasoning_effort = 'low';
+  } else if (reasoningEffort != null && supportsReasoningEffort(conn)) {
     if (['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)) b.reasoning_effort = reasoningEffort;
   } else if (temp != null) b.temperature = temp;
   if (stream) {
@@ -338,13 +345,13 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, signal, onText = () => {}, onThinking = () => {}, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, signal, onText = () => {}, onThinking = () => {}, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
   const url = resumeJob ? '' : normalizeUrl(format, conn.baseUrl);
   const wantStream = conn.stream !== false;
-  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort });
+  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing });
   const ctrl = linkAbort(signal);
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
@@ -389,7 +396,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
         if (vertexCache) {
           useBody = { ...body,
             messages: tidyMessages([...(suffix ? [{ role: 'user', content: suffix }] : []), ...body.messages.slice(1)]),
-            extra_body: { google: { cached_content: vertexCache.name } },
+            extra_body: { ...body.extra_body, google: { ...body.extra_body?.google, cached_content: vertexCache.name } },
           };
           cacheMode = 'vertex-explicit';
         }
