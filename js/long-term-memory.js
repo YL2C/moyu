@@ -1,9 +1,12 @@
 import { db } from './db.js';
 import { uid } from './util.js';
+import { memoryDay } from './deeptalk-timeline.js';
+import { fitLongTermAlways } from './long-term-memory-recall.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEY, LONG_TERM_KEYS, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY,
   memoryFingerprint, memoryFingerprintTerms } from './long-term-memory-data.js';
 
 export const MEMORY_MODES = { always: '常驻', normal: '普通', manual_only: '仅手动' };
+const SETTINGS_KEY = 'deeptalk.v1.settings';
 const sourceIds = row => row.turnId ? [row.turnId] : [];
 const tagsFor = row => [row.kind === 'preference' ? '相处偏好' : row.kind === 'term' ? '术语' : '聊天记忆'];
 const sensitive = row => !!(row.sensitiveTopics?.length || row.legacy?.sensitiveTopics?.length);
@@ -92,7 +95,7 @@ export async function readLongTermMemory() {
 
 export async function changeLongTermMemory(id, action, data = {}) {
   await readLongTermMemory();
-  return db.kvUpdate(LONG_TERM_KEYS, values => {
+  return db.kvUpdate([...LONG_TERM_KEYS, SETTINGS_KEY], values => {
     const { entries, pending, tombstones } = longTermMemoryFromValues(values);
     const now = localNow();
     if (action === 'accept' || action === 'reject') {
@@ -119,7 +122,11 @@ export async function changeLongTermMemory(id, action, data = {}) {
     let patch;
     if (action === 'edit') patch = { ...editableMemory(data), user_edited: true };
     else if (action === 'lock') patch = { user_locked: !row.user_locked };
-    else if (action === 'mode' && Object.hasOwn(MEMORY_MODES, data.mode)) patch = { injection_mode: data.mode };
+    else if (action === 'mode' && Object.hasOwn(MEMORY_MODES, data.mode)) {
+      const next = { ...row, injection_mode: data.mode };
+      patch = { injection_mode: row.injection_mode === 'always' ? data.mode :
+        fitLongTermAlways(entries, next, values[SETTINGS_KEY]).injection_mode };
+    }
     else throw new Error('不支持的长期记忆操作。');
     return { values: { [LONG_TERM_KEY]: entries.map(item => item === row ? { ...row, ...patch, updated_at: now } : item) } };
   });
@@ -132,23 +139,29 @@ function editableMemory({ content, tags }) {
   return { content: text, tags: labels };
 }
 
-export function memoryForExistingPrompt(memory, state, manualKeys) {
-  const managed = new Map(state.entries.map(row => [row.id, row]));
+export async function readLongTermForRecall(memory, state) {
   const hidden = new Set([...state.pending.map(row => row.id), ...state.tombstones.map(row => row.entry_id)]);
   const old = new Map((memory.entries || []).map(row => [row.id, row]));
-  const selected = new Set(manualKeys);
-  const entries = [...old.values()].filter(row => !managed.has(row.id) && !hidden.has(row.id));
-  for (const row of managed.values()) {
+  const ids = new Set(state.entries.map(row => row.id));
+  const eligible = state.entries.filter(row => {
     const original = old.get(row.id);
-    const explicit = selected.has('memory/' + row.id);
-    // During the write trial, automatic replacements are isolated from the legacy prompt.
-    const priorPromptEntry = !explicit && row.auto_superseded && original?.status === 'active';
-    if ((row.status !== 'active' && !priorPromptEntry) || hidden.has(row.id) || original?.excludedSource ||
-        (original && ['superseded', 'deleted'].includes(original.status))) continue;
-    if (!explicit && (original?.status !== 'active' || row.injection_mode === 'manual_only' || sensitive(row))) continue;
-    entries.push({ ...row.legacy, id: row.id, status: 'active', text: row.content,
-      quote: row.legacy?.quote || row.content, at: row.legacy?.at, day: row.legacy?.day,
-      manualOnly: row.injection_mode === 'manual_only', pinned: row.injection_mode === 'always' });
-  }
-  return { ...memory, entries };
+    return row.status === 'active' && row.content?.trim() && !hidden.has(row.id) &&
+      !row.legacy?.excludedSource && !original?.excludedSource &&
+      (!original || !['superseded', 'deleted', 'ignored', 'rejected'].includes(original.status));
+  });
+  const sourceIds = [...new Set(eligible.flatMap(row => row.source_turn_ids || []))];
+  const sourceTurns = await db.kvGetMany(sourceIds.map(id => 'deeptalk.v1.turn.' + id));
+  const turns = new Map(sourceTurns.filter(Boolean).map(turn => [turn.id, turn]));
+  const longTerm = eligible.flatMap(row => {
+    const sources = (row.source_turn_ids || []).map(id => turns.get(id)).filter(Boolean);
+    if (sources.some(turn => turn.excludeContext)) return [];
+    const original = old.get(row.id);
+    const topics = [...new Set([...(original?.sensitiveTopics || []), ...(row.sensitiveTopics || []),
+      ...(row.legacy?.sensitiveTopics || []), ...sources.flatMap(turn => turn.sensitiveTopics || [])])];
+    const injection_mode = topics.length || sources.some(turn => turn.manualOnly) ? 'manual_only' : row.injection_mode;
+    const days = sources.map(turn => memoryDay(turn.at, turn.utcOffsetMinutes, 4)).filter(Boolean);
+    const sourceDays = days.length ? [...new Set(days)] : row.legacy?.day ? [row.legacy.day] : [];
+    return [{ ...row, injection_mode, sensitiveTopics: topics, sourceDays }];
+  });
+  return { ...memory, entries: [...old.values()].filter(row => !ids.has(row.id) && !hidden.has(row.id)), longTerm };
 }

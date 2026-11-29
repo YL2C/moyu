@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IDBFactory } from 'fake-indexeddb';
 import { db } from '../js/db.js';
+import { LONG_TERM_KEY, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY } from '../js/long-term-memory-data.js';
 import { generateDeepTalk, getDeepTalkSpend, readDeepTalkThread, saveDeepTalkSettings, selectedReply } from '../js/deeptalk.js';
 
 globalThis.indexedDB = new IDBFactory();
@@ -130,4 +131,34 @@ test('模型不调用时只发一次，搜索开始后停止不会发送旧聊�
   assert.equal(selectedReply(stopped).text, '');
   assert.equal(requests.length, 2);
   assert.ok(requests.every(({ messages }) => messages.every(message => message.role !== 'tool')));
+});
+
+test('search_memory 找到超额条目与旧聊天，但不回传失效、隐藏或已排除的长期记忆', async t => {
+  await setup();
+  const row = (id, content, extra = {}) => ({ id, content, tags: ['玻璃邮票'],
+    injection_mode: 'normal', status: 'active', ...extra });
+  await db.kvSet(LONG_TERM_KEY, [
+    row('long', '很长的存档正文。'.repeat(230) + '玻璃邮票采用乙七编号。'),
+    row('old', '玻璃邮票旧编号', { status: 'superseded', auto_superseded: true }),
+    row('manual', '玻璃邮票手选条目的正文', { injection_mode: 'manual_only' }),
+    row('private', '玻璃邮票敏感条目的正文', { sensitiveTopics: ['past_relationship'] }),
+    row('outside', '玻璃邮票排除来源的正文', { source_turn_ids: ['saved-1'] }),
+    row('deleted', '玻璃邮票已删除的正文'),
+  ]);
+  await db.kvSet(PENDING_MEMORY_KEY, [row('pending', '玻璃邮票待审核的正文')]);
+  await db.kvSet(MEMORY_TOMBSTONES_KEY, [{ id: 'removed', entry_id: 'deleted' }]);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return requests.length === 1 ? toolCall('玻璃邮票') : reply('找到了。');
+  });
+  const turn = await generateDeepTalk({ text: '聊聊玻璃邮票。' });
+  const payload = JSON.parse(requests[1].messages.at(-1).content);
+  assert.match(payload.excerpts, /已保存的长期动态记忆/);
+  assert.match(payload.excerpts, /玻璃邮票采用乙七编号/);
+  assert.match(payload.excerpts, /我的玻璃邮票编号是乙七/);
+  assert.doesNotMatch(JSON.stringify(requests), /旧编号|手选条目|敏感条目|排除来源|已删除的正文|待审核/);
+  assert.doesNotMatch(JSON.stringify(requests[0]), /很长的存档正文/);
+  assert.ok(payload.excerpts.length <= 800);
+  assert.deepEqual(selectedReply(turn).memorySearch, { status: 'hit', count: 1, longTermCount: 1 });
 });

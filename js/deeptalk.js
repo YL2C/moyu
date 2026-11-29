@@ -1,5 +1,6 @@
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
-import { appendOrganizerPreferences, longTermMemoryFromValues, readLongTermMemory, memoryForExistingPrompt } from './long-term-memory.js';
+import { appendOrganizerPreferences, longTermMemoryFromValues, readLongTermMemory, readLongTermForRecall } from './long-term-memory.js';
+import { findLongTermMemory, formatLongTermHits } from './long-term-memory-recall.js';
 import { LONG_TERM_KEYS, PENDING_MEMORY_KEY } from './long-term-memory-data.js';
 import { runLongTermWriter } from './long-term-writer.js';
 import { estimateWriterInput, LONG_TERM_WRITE_KIND, longTermWriteLimits } from './long-term-write-rules.js';
@@ -125,8 +126,9 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
 
 async function prepareChatWindow({ thread, history, settings, conn, at, idleAllowed, signal, ...options }) {
   const state = await readLongTermMemory().catch(() => null);
-  const memory = state ? memoryForExistingPrompt(options.memory, state, options.manualKeys) : { ...options.memory, entries: [] };
-  const context = buildDeepTalkContext({ ...options, memory, turns: history, prepareOnly: true });
+  const memory = state && await readLongTermForRecall(options.memory, state).catch(() => null);
+  const context = buildDeepTalkContext({ ...options, memory: memory || { ...options.memory, entries: [] },
+    turns: history, longTermSettings: settings, prepareOnly: true });
   const known = memorySourceIds(options.memory, { longTerm: state });
   const earlier = [];
   let pendingOutside = 0;
@@ -218,10 +220,11 @@ async function searchDeepTalkHistory(plan, { signal, beforeTurnId, activeTopics,
   for (const [i, position] of [...positions].entries()) turns[position] = current[i] || { excludeContext: true };
   hits = hits.flatMap(({ index }) =>
     findHistoryHits([turns[index]], plan, activeTopics, variants, blocked).map(hit => ({ ...hit, index })));
-  return { hits, expanded, text: formatHistoryHits(turns, hits, activeTopics, blocked, limit) };
+  const render = (budget, count = hits.length) => formatHistoryHits(turns, hits.slice(0, count), activeTopics, blocked, budget);
+  return { hits, expanded, text: render(limit), render };
 }
 
-async function searchMemoryForReply(call, { signal, beforeTurnId, activeTopics, blocked, limit }) {
+async function searchMemoryForReply(call, { memory, signal, beforeTurnId, activeTopics, blocked, limit }) {
   const controller = new AbortController();
   let stop;
   const interrupted = new Promise(resolve => { stop = resolve; });
@@ -230,12 +233,21 @@ async function searchMemoryForReply(call, { signal, beforeTurnId, activeTopics, 
   if (signal?.aborted) abort();
   const timer = setTimeout(abort, 10_000);
   try {
-    const found = await Promise.race([interrupted, searchDeepTalkHistory({
-      terms: call.queries, days: call.days, identified: call.queries,
-    }, { signal: controller.signal, beforeTurnId, activeTopics, blocked, limit })]);
+    const [found, rows] = await Promise.race([interrupted, Promise.all([
+      searchDeepTalkHistory({ terms: call.queries, days: call.days, identified: call.queries },
+        { signal: controller.signal, beforeTurnId, activeTopics, blocked, limit }).catch(() => null),
+      readLongTermMemory().then(state => readLongTermForRecall(memory, state))
+        .then(data => findLongTermMemory(data.longTerm, call, blocked)).catch(() => null),
+    ])]) || [];
     if (controller.signal.aborted) return { status: 'failed', count: 0, text: '' };
-    const text = found?.text || '';
-    return { status: text ? 'hit' : 'miss', count: text ? found.hits.length : 0, text };
+    const hasHistory = !!found?.text;
+    const stored = formatLongTermHits((rows || []).slice(0, hasHistory ? 2 : 3),
+      hasHistory ? Math.floor(limit * .5) : limit, call.queries);
+    const count = hasHistory ? Math.min(found.hits.length, 3 - stored.count) : 0;
+    const original = stored.count && hasHistory ? found.render(limit - stored.text.length - 2, count) : found?.text;
+    const text = [stored.text, original].filter(Boolean).join('\n\n');
+    return { status: text ? 'hit' : found || rows ? 'miss' : 'failed', count, text,
+      ...(stored.count > 0 && { longTermCount: stored.count }) };
   } catch { return { status: 'failed', count: 0, text: '' }; }
   finally {
     clearTimeout(timer);
@@ -830,7 +842,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     };
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
       effort, status: 'running', text: '', at: +replyTime, utcOffsetMinutes: -replyTime.getTimezoneOffset(), inputChars: contextLength(context),
-      refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus, contextWindow: context.contextWindow,
+      refs: context.used, always: context.always, longTermInput: context.longTermInput, contextKey: context.contextKey,
+      storyLookupStatus, contextWindow: context.contextWindow,
       ...(recallReport && { historyRecall: recallReport }),
       storyLookupDetails: recall.storyLookupDetails, storyRouting: recall.storyRouting, storyRecallMs: recall.storyRecallMs,
       storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || ['title', 'continuation'].includes(recall.storyRoute?.method))
@@ -840,7 +853,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
     onStart(turn);
     if (historyMiss && !toolLimit) {
-      turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [], inputChars: 0, contextWindow: null });
+      turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [],
+        longTermInput: 0, inputChars: 0, contextWindow: null });
       onText(HISTORY_MISS);
       return turn;
     }
@@ -914,10 +928,10 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
             const blocked = new Set((currentMemory?.mutedContexts || []).filter(item => item.context === context.contextKey)
               .flatMap(item => item.keys));
             const found = currentMemory ? await searchMemoryForReply(call, {
-              signal, beforeTurnId: turn.id, activeTopics: historyPlan?.definite ? sensitiveTopics(prompt) : [],
+              memory: currentMemory, signal, beforeTurnId: turn.id, activeTopics: historyPlan?.definite ? sensitiveTopics(prompt) : [],
               blocked, limit: toolLimit,
             }) : { status: 'failed', count: 0, text: '' };
-            toolReport = { status: found.status, count: found.count };
+            toolReport = { status: found.status, count: found.count, ...(found.longTermCount && { longTermCount: found.longTermCount }) };
             toolMessages = [call.message, { role: 'tool', tool_call_id: call.id, content: JSON.stringify(found.text
               ? { status: 'hit', excerpts: found.text } : { status: found.status, excerpts: '' }) }];
           }

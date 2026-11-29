@@ -1,20 +1,19 @@
 import { changeLongTermMemory, MEMORY_MODES, readLongTermMemory } from '../long-term-memory.js';
+import { alwaysUsage, formatLongTermDate, LONG_TERM_INPUT_LIMIT, longTermAlwaysLimit } from '../long-term-memory-recall.js';
 import { el, sheet, toast } from '../util.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
 const muted = text => el('p', { class: 'deeptalk-subtle' }, text);
 const actions = (...children) => el('div', { class: 'deeptalk-panel-actions' }, ...children);
-const day = value => typeof value === 'number' && Number.isFinite(new Date(value).getTime())
-  ? new Date(value).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
-  : value?.replace?.('T', ' ') || '日期未知';
 const normalized = value => String(value || '').normalize('NFKC').toLowerCase();
 
-export function longTermMemoryPanel(initial, { onCarry, onClose }) {
+export function longTermMemoryPanel(initial, { onCarry, onClose, settings }) {
   let state = initial;
   const query = el('input', { type: 'search', placeholder: '搜索正文或标签', 'aria-label': '搜索长期动态记忆' });
   const results = el('div');
   const pending = el('div');
-  const root = el('div', {}, actions(button('手动添加', () => edit()), query), results,
+  const capacity = muted('');
+  const root = el('div', {}, capacity, actions(button('手动添加', () => edit()), query), results,
     el('h3', {}, '待确认'), pending);
 
   async function change(row, action, data, control) {
@@ -50,15 +49,19 @@ export function longTermMemoryPanel(initial, { onCarry, onClose }) {
     const mode = el('select', { 'aria-label': '带入模式' }, Object.entries(MEMORY_MODES).map(([value, label]) => el('option', { value }, label)));
     mode.value = row.injection_mode || 'normal';
     mode.addEventListener('change', async () => {
-      if (!await change(row, 'mode', { mode: mode.value }, mode)) mode.value = row.injection_mode;
+      const requested = mode.value;
+      if (!await change(row, 'mode', { mode: requested }, mode)) mode.value = row.injection_mode;
+      else if (requested === 'always' && state.entries.find(item => item.id === row.id)?.injection_mode === 'normal') {
+        toast('常驻额度不足，已设为普通。可切换其他条目的带入模式，或在整理设置调整额度。');
+      }
     });
-    const review = row.type === 'organizer_preference' ? '小工偏好' : row.type === 'conflict' ? '冲突候选' : '旧版候选';
+    const review = row.type === 'organizer_preference' ? '小工偏好' : row.type === 'conflict_candidate' ? '冲突候选' : '旧版候选';
     const replacement = row.replaced_by_id && (state.entries.find(item => item.id === row.replaced_by_id)?.content || row.replaced_by_id);
     const replaced = { merged: '已合并', outdated: '已失效' }[row.superseded_reason] || '已被替代';
     const subtitle = candidate ? review : [row.status === 'superseded' ? replaced : MEMORY_MODES[row.injection_mode],
       row.user_locked ? '已锁定' : '未锁定', row.user_edited && '手动编辑'].filter(Boolean).join(' · ');
     return el('article', { class: 'deeptalk-list-item' }, el('div', { class: 'deeptalk-quote' }, row.content),
-      muted([subtitle, day(row.updated_at), ...(row.tags || [])].filter(Boolean).join(' · ')),
+      muted([subtitle, formatLongTermDate(row.updated_at ?? row.created_at), ...(row.tags || [])].filter(Boolean).join(' · ')),
       replacement && muted('替代条目 · ' + replacement), row.target_id && muted('冲突条目 · ' + row.target_id),
       candidate ? actions(button('确认保存', event => change(row, 'accept', {}, event.currentTarget)),
         button('拒绝', event => change(row, 'reject', {}, event.currentTarget)), button('来源', () => showSource(row))) :
@@ -73,6 +76,10 @@ export function longTermMemoryPanel(initial, { onCarry, onClose }) {
   }
 
   function render() {
+    const used = alwaysUsage(state.entries);
+    const cap = longTermAlwaysLimit(settings);
+    capacity.textContent = `常驻条目约 ${used} / ${cap} Token · 每轮长期记忆至多约 ${LONG_TERM_INPUT_LIMIT} Token。` +
+      '额度不足时，新设常驻条目归为普通；超额资料留在库里，可按需检索。';
     const terms = normalized(query.value).trim().split(/\s+/u).filter(Boolean);
     const matches = row => terms.every(term => [row.content, ...(row.tags || [])].some(value => normalized(value).includes(term)));
     const entries = state.entries.filter(matches).reverse();

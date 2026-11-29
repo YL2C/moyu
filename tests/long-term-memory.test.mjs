@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { db, readMigrationDatabase, replaceMigrationDatabase } from '../js/db.js';
 import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
-import { changeLongTermMemory, memoryForExistingPrompt, readLongTermMemory } from '../js/long-term-memory.js';
+import { changeLongTermMemory, readLongTermForRecall, readLongTermMemory } from '../js/long-term-memory.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY } from '../js/long-term-memory-data.js';
+import { formatLongTermDate, selectLongTermMemory } from '../js/long-term-memory-recall.js';
 
 const row = (id, patch = {}) => ({ id, text: id, quote: id + '原话', origin: 'organized', status: 'active', turnId: 'turn-' + id,
   day: '2026-11-27', at: 1795744500000, ...patch });
@@ -31,7 +32,8 @@ test('旧记忆一次迁移，完整保留原记录，候选、仅手动和删�
   }
   assert.equal(first.entries[4].status, 'superseded');
   assert.deepEqual(first.tombstones.map(item => item.entry_id), ['removed', 'ignored', undefined]);
-  assert.deepEqual(memoryForExistingPrompt(legacy, first, []).entries.map(item => item.id), ['pinned', 'normal']);
+  const initial = selectLongTermMemory((await readLongTermForRecall(legacy, first)).longTerm);
+  assert.deepEqual([...initial.always.picked, ...initial.regular.picked].map(item => item.id), ['pinned', 'normal']);
   await changeLongTermMemory('candidate', 'accept');
   await changeLongTermMemory('normal', 'edit', { content: '我后来手动补充的正文', tags: '标签一，标签二' });
   await changeLongTermMemory('normal', 'lock');
@@ -42,9 +44,46 @@ test('旧记忆一次迁移，完整保留原记录，候选、仅手动和删�
   assert.equal(confirmed.legacy.quote, 'candidate原话');
   assert.equal(after.pending.length, 0);
   assert.equal(after.entries.find(item => item.id === 'normal').user_locked, true);
-  assert.ok(!memoryForExistingPrompt(legacy, after, []).entries.some(item => ['pinned', 'candidate'].includes(item.id)));
-  assert.ok(memoryForExistingPrompt(legacy, after, ['memory/candidate']).entries.some(item => item.id === 'candidate'));
+  const visible = (await readLongTermForRecall(legacy, after)).longTerm;
+  assert.ok(!visible.some(item => item.id === 'pinned'));
+  assert.ok(!selectLongTermMemory(visible).regular.picked.some(item => item.id === 'candidate'));
+  assert.equal(selectLongTermMemory(visible, { manualKeys: ['memory/candidate'] }).manual.picked[0]?.id, 'candidate');
   assert.deepEqual(await readLongTermMemory(), after);
+});
+
+test('长期记忆上下文按完整条目、额度和更新时间分配，手选也计入总量', () => {
+  const entry = (id, mode, date, size) => ({ id, content: id + '字'.repeat(size), status: 'active',
+    injection_mode: mode, updated_at: date });
+  const rows = [entry('old-always', 'always', '2026-11-01', 885),
+    entry('overflow', 'always', '2026-11-02', 130),
+    entry('older-normal', 'normal', '2026-11-03', 301),
+    entry('newer-normal', 'normal', '2026-11-04', 450),
+    entry('manual', 'manual_only', '2026-11-05', 400)];
+  const selected = selectLongTermMemory(rows);
+  assert.deepEqual(selected.always.picked.map(row => row.id), ['old-always']);
+  assert.deepEqual(selected.regular.picked.map(row => row.id), ['newer-normal']);
+  assert.ok(selected.always.tokens <= 1000);
+  assert.ok(selected.always.tokens + selected.regular.tokens <= 1500);
+  const manual = selectLongTermMemory(rows, { manualKeys: ['memory/manual'] });
+  assert.equal(manual.manual.picked[0].id, 'manual');
+  assert.equal(manual.regular.picked[0]?.id, 'newer-normal');
+  assert.ok(manual.always.tokens + manual.regular.tokens + manual.manual.tokens <= 1500);
+  assert.equal(selectLongTermMemory(rows, { settings: { longTermAlwaysTokens: 0 } }).always.tokens, 0);
+});
+
+test('已存在的常驻条目不因尝试设新的常驻而被改动，日期统一到分钟', async () => {
+  const always = { id: 'always', content: '甲'.repeat(950), status: 'active', injection_mode: 'always' };
+  const normal = { id: 'normal', content: '乙'.repeat(90), status: 'active', injection_mode: 'normal' };
+  await db.kvSet(LEGACY_MEMORY_KEY, { entries: [] });
+  await db.kvSet(LONG_TERM_KEY, [always, normal]);
+  await changeLongTermMemory('normal', 'mode', { mode: 'always' });
+  const { entries } = await readLongTermMemory();
+  assert.deepEqual(entries[0], always);
+  assert.equal(entries[1].injection_mode, 'normal');
+  assert.equal(formatLongTermDate('2026-11-29T17:21:21.566'), '2026年11月29日 17:21');
+  assert.equal(formatLongTermDate(+new Date(2026, 0, 9, 3, 4)), '2026年1月9日 03:04');
+  assert.equal(formatLongTermDate('2026-11-29'), '2026年11月29日');
+  assert.equal(formatLongTermDate(null), '日期未知');
 });
 
 test('三条存储随聊天备份恢复，另一设备恢复时保留本机修改及删除', async () => {
