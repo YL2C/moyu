@@ -9,7 +9,7 @@ import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
 import { TOPIC_RECALL_KIND, canSelectTopic, readStoryKeywordVariants, readTopicChoices, storyKeywordExpansionInput,
   topicSelectionInput } from './deeptalk-topics.js';
 import { chatStoryReferences, findChatStoryReferences } from './deeptalk-story-recall.js';
-import { maintainStoryIndexes, planStoryRoute, readStoryIndexes, readStoryRoute, storyRouteInput,
+import { maintainStoryIndexes, planStoryRoute, readStoryIndexes, readStoryRoute, storyRouteInput, storyRouteHints,
   STORY_INDEX_KIND, STORY_ROUTE_KIND } from './deeptalk-story-index.js';
 
 const PREFIX = 'deeptalk.v1.';
@@ -424,29 +424,36 @@ async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, se
         onSearching('originals');
         await lookupStories(undefined, plan.qualifiers);
       }
+      if (!limit.aborted && plan.probeExact) await lookupStories();
+      if (lookup.failed) return finish('failed');
+      if (plan.quiet) return finish('skipped');
       const originals = (lookup.qualifierCandidates || []).map(item => ({ ...item, rows: available(item) }))
         .filter(item => item.rows.length);
       if (plan.qualifiers?.length) storyRouting.rawMatches = originals.length;
-      const shortlisted = originals.length > 0 && !lookup.details?.partial;
-      const candidates = indexes.filter(index => index.storyId !== plan.exclude &&
-        (!shortlisted || originals.some(item => item.storyId === index.storyId)));
-      let story = plan.story || lookup.qualifierStory;
-      let method = plan.method || lookup.qualifierStory?.method;
+      const candidates = indexes;
+      const pinned = plan.probeExact && !lookup.clarify && !lookup.ambiguous && available(lookup).find(row => row.pinned || (indexes.length === 1 && (row.reliable || (row.kind === 'setting' && row.mentioned?.length))));
+      const exact = pinned && indexes.find(index => index.storyId === pinned.storyId);
+      let story = plan.story || lookup.qualifierStory || exact;
+      let method = plan.method || lookup.qualifierStory?.method || (exact ? 'entity' : undefined);
       let terms = plan.terms;
       let ambiguity;
 
-      if (!limit.aborted && !story && plan.semantic && candidates.length && indexes.length > 1) {
+      if (!limit.aborted && !story && plan.semantic && candidates.length &&
+          !lookup.details?.outsideCardCount && !(indexes.length === 1 && lookup.expansionKeyword)) {
         if (!selector) storyRouting.semanticStatus = 'no_helper';
         else {
           semanticUsed = true;
           onSearching('locating');
+          const hints = await wait(() => storyRouteHints(prompt, indexes, originals, previousStory, limit));
+          if (limit.aborted) return finish(signal?.aborted ? 'skipped' : 'timeout');
           const semanticStarted = Date.now();
-          const answer = await wait(() => askTopicAssistant(selector, storyRouteInput(prompt, recentTurns, previousStory, candidates, originals), limit,
+          const answer = await wait(() => askTopicAssistant(selector, storyRouteInput(prompt, recentTurns, previousStory, indexes, hints, plan.exclude), limit,
             { kind: STORY_ROUTE_KIND, maxTokens: 30, routing: true }).catch(() => ({ status: 'failed' })));
           storyRouting.semanticMs = Date.now() - semanticStarted;
           storyRouting.rawOutput = answer?.text?.slice(0, 2000) || '';
           storyRouting.usage = answer?.usage;
-          const decision = readStoryRoute(answer?.text, candidates);
+          const parsed = readStoryRoute(answer?.text, candidates);
+          const decision = parsed?.story && parsed.story.storyId === plan.exclude ? null : parsed;
           storyRouting.semanticStatus = limit.aborted ? 'timeout' : decision?.story ? 'locked'
             : decision ? 'no_match' : answer?.status || 'invalid';
           if (decision?.story) {
@@ -472,7 +479,7 @@ async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, se
         const latest = story && originals.find(item => item.storyId === story.storyId);
         // A successful semantic choice can reuse the original excerpts already read for that story.
         if (latest) lookup = { ...lookup, rows: latest.rows, requestedCards: latest.requestedCards };
-        else if (!plan.qualifiers?.length || (story && !lookup.qualifierStory)) {
+        else if ((!plan.qualifiers?.length && !plan.probeExact) || (story && !lookup.qualifierStory && !pinned)) {
           if (semanticUsed) onSearching('start');
           await lookupStories(terms, plan.qualifiers);
         } else if (!story && originals.length) lookup = { ...lookup, rows: [] };
@@ -658,7 +665,7 @@ export async function deepTalkRequestPreview(text, manualKeys = []) {
   const indexes = await readStoryIndexes(settings).catch(() => []);
   const plan = planStoryRoute(prompt, indexes, priorStoryAnchor(previous));
   if (plan.daily) return { ...context, appVersion: APP_VERSION, storyLookupStatus: 'skipped' };
-  if (plan.semantic && settings.memoryConnectionId && indexes.length > 1)
+  if (plan.semantic && settings.memoryConnectionId && indexes.length)
     return { ...context, appVersion: APP_VERSION, storyLookupStatus: 'locating_on_send' };
   const scope = plan.story ? { ...settings, storyRecallScope: 'selected', storyRecallIds: [plan.story.storyId] } : settings;
   const lookup = await findChatStoryReferences({ text: prompt, recent, settings: scope, variants: plan.terms, qualifierTerms: plan.qualifiers }).catch(() => ({ rows: [], failed: true }));

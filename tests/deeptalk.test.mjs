@@ -13,7 +13,7 @@ import { deepTalkMaterials, deepTalkMemory, deepTalkRequestPreview, generateDeep
 import { organizeDeepTalk } from '../js/deeptalk-memory.js';
 import { findChatStoryReferences } from '../js/deeptalk-story-recall.js';
 import { readTopicChoices } from '../js/deeptalk-topics.js';
-import { maintainStoryIndexes, readStoryRoute, readStoryIndex, refreshStoryIndex, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
+import { maintainStoryIndexes, readStoryRoute, readStoryIndex, refreshStoryIndex, readStoryIndexes, planStoryRoute, storyRouteInput, storyRouteHints, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
 import { captureVaultRecords, matchesVaultScope } from '../js/vault-data.js';
 import { normalizeUsage, computeCost } from '../js/cost.js';
 
@@ -454,6 +454,7 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   const chat = '颜令在灯塔误报后当时说了什么？找银色通行证的章节原文。';
   const calls = [];
   let includeCards = false;
+  const routeDirectory = body => JSON.parse(body.messages[0].content.split('\n').at(-1));
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
     const body = JSON.parse(init.body);
     calls.push(body);
@@ -462,7 +463,7 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
     const number = directory.match(/^(\d+) 跑团／/m)?.[1];
     let content = selecting ? (number ? number + (includeCards ? '+A+B' : '') : '0') : '测试聊天回复';
     if (body.messages[0].content.startsWith('为跑团检索定位唯一故事')) {
-      const candidates = JSON.parse(directory).stories.filter(([, card]) => /圣维安正史测试|星际AU测试/u.test(card));
+      const candidates = routeDirectory(body).filter(([, card]) => /圣维安正史测试|星际AU测试/u.test(card));
       content = JSON.stringify({ story: 0, alternatives: candidates.map(([id]) => id) });
     }
     return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
@@ -593,7 +594,7 @@ test('同名条目不会被交叉关键词挤掉，助手可补选只提到别�
     const directory = body.messages.at(-1).content;
     const selection = ['按需设定 · 赫林顿', '第1章 · 晚宴延迟'].map(label => selectionNumber(directory, label)).filter(Boolean);
     return Response.json({ choices: [{ message: { content: body.model === 'example-archivist'
-      ? decline ? '0' : selection.join(',') : '测试回复' }, finish_reason: 'stop' }] });
+      ? decline || body.messages[0].content.startsWith('为跑团检索定位唯一故事') ? '0' : selection.join(',') : '测试回复' }, finish_reason: 'stop' }] });
   });
   const prompt = '好的！让我们再看看，你知道诺登海姆吗！';
   const reply = selectedReply(await generateDeepTalk({ text: prompt }));
@@ -622,9 +623,8 @@ test('同名条目不会被交叉关键词挤掉，助手可补选只提到别�
   await db.kvSet('deeptalk.v1.thread', []);
   const before = calls.length;
   const ambiguous = selectedReply(await generateDeepTalk({ text: prompt }));
-  assert.equal(calls.length - before, 1);
-  assert.equal(ambiguous.storyLookupStatus, 'ambiguous');
-  assert.match(calls.at(-1).messages.at(-1).content, /跑团检索待确认/u);
+  assert.equal(calls.length - before, 2);
+  assert.ok(!ambiguous.refs.some(ref => ref.story));
 });
 
 test('跑团检索覆盖番外版本、分支、开场、角色原话、前情、世界书与关联讨论', async () => {
@@ -950,9 +950,9 @@ test('语义定书后唯一角色卡直送，承接同名角色，切书和回�
       const payload = body.messages.at(-1).content;
       if (body.messages[0].content.startsWith('为跑团检索定位唯一故事')) {
         kind = 'route';
-        const request = JSON.parse(payload);
-        assert.equal(request.stories.length, 2);
-        const [id, index] = request.stories.find(([, card]) => card.includes('南岚春日'));
+        const request = JSON.parse(body.messages[0].content.split('\n').at(-1));
+        assert.equal(request.length, 2);
+        const [id, index] = request.find(([, card]) => card.includes('南岚春日'));
         assert.match(index, /掌星神使家的长子/u);
         content = JSON.stringify({ story: id, terms: ['望舒朔'] });
       } else {
@@ -1057,9 +1057,10 @@ test('同名主角按原文限定词定书，索引遗漏时仍引用世界设�
     let content = '测试回复';
     if (body.model === 'example-archivist') {
       assert.match(body.messages[0].content, /为跑团检索定位唯一故事/u);
-      const choices = JSON.parse(body.messages.at(-1).content).stories;
-      assert.equal(choices.length, 2);
-      assert.ok(choices.every(choice => choice[2]?.[0]?.[1].includes('阿斯伯格谱系')));
+      const choices = JSON.parse(body.messages[0].content.split('\n').at(-1));
+      const { hints } = JSON.parse(body.messages.at(-1).content);
+      assert.equal(choices.length, 23);
+      assert.equal(hints.filter(hint => hint.hits.some(hit => hit[1].includes('阿斯伯格谱系'))).length, 2);
       const known = choices.find(([, card]) => card.startsWith(unique.title))[0];
       content = choose ? JSON.stringify({ story: String(known) }) : '{"story":0,"alternatives":[1,2]}';
     }
@@ -1137,4 +1138,25 @@ test('索引队列逐本处理并报告问题，刷新能恢复失败卡', async
   worker.refresh();
   await done();
   assert.equal(worker.status().ready, 1);
+});
+
+test('路由目录固定全量，人物组合和近期章节只进入动态线索', async () => {
+  const first = { id: 'prefilter-a', title: '海城旧案', cards: [{ name: '岑青' }, { name: '林泉', aliases: '泉叔' }] };
+  const second = { id: 'prefilter-z', title: '山城新案', updatedAt: 200, cards: [{ name: '岑青' }], headId: 'prefilter-new' };
+  await db.putMany('stories', [second, first]);
+  await db.put('nodes', { id: second.headId, storyId: second.id, role: 'assistant', status: 'done',
+    text: '开头刚签好合租协议。' + '后面的细节。'.repeat(25) });
+  const indexes = await readStoryIndexes({ storyRecallScope: 'selected', storyRecallIds: [first.id, second.id] });
+  assert.equal(planStoryRoute('岑青和泉叔', indexes)?.story?.storyId, first.id);
+  assert.equal(planStoryRoute('你还记得月白少爷吗', indexes)?.semantic, true);
+  const hints = await storyRouteHints('岑青最近在哪里', indexes, []);
+  assert.equal(hints[0].story, 2);
+  assert.match(hints[0].chapters[0], /^开头刚签好合租协议/u);
+  assert.ok(hints[0].chapters[0].length <= 80);
+  const a = storyRouteInput('问题一', [], null, indexes, hints);
+  const b = storyRouteInput('问题二', [], null, indexes, []);
+  assert.equal(a.cachePrefix, b.cachePrefix);
+  assert.equal(a.system, a.cachePrefix);
+  assert.deepEqual(JSON.parse(a.system.split('\n').at(-1)).map(([i]) => i), [1, 2]);
+  assert.notEqual(a.messages[0].content, b.messages[0].content);
 });
