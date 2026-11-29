@@ -1,5 +1,6 @@
 import { db } from '../db.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
+import { estimateMemoryBackfill } from '../deeptalk-memory.js';
 import { el, sheet, pickRawFile, toast, promptText } from '../util.js';
 import { memoryDay, shortMemoryDay, timelineGroups, TIMELINE_LIMIT } from '../deeptalk-timeline.js';
 import { connLabel, go } from '../state.js';
@@ -19,7 +20,7 @@ async function readPackage(file, options) {
   return parseMaterialPackage(await file.text(), options);
 }
 
-export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }) {
+export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, initialTab }) {
   let stopIndexWatch = () => {};
   const panel = sheet({ title: '资料与记忆', onClose: () => { stopIndexWatch(); onClose?.(); } });
   panel.panel.classList.add('deeptalk-sheet');
@@ -280,6 +281,22 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
       autoStoryRecall: storyRecall.checked,
       storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
+    const backfill = button('回补整理', async () => {
+      const connectionId = select.value;
+      if (!connectionId) return toast('请先选择日常记忆整理 API。');
+      const token = request;
+      backfill.disabled = true;
+      try {
+        const plan = await estimateMemoryBackfill(connectionId);
+        if (token !== request || !backfill.isConnected || select.value !== connectionId) return;
+        if (!plan.requestCount) return toast('没有可回补的旧消息。');
+        if (!window.confirm(`可回补 ${plan.ids.length} 轮，预计最多 ${plan.requestCount} 次请求（${plan.connection.model}）。确认开始？`)) return;
+        await save();
+        panel.close();
+        await onBackfill(plan);
+      } catch (error) { toast(error.message || '无法预估回补请求'); }
+      finally { backfill.disabled = false; }
+    });
     const indexStatus = el('p', { class: 'deeptalk-subtle', role: 'status', 'aria-live': 'polite' });
     let requested = false;
     let mode = '';
@@ -331,7 +348,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
         button('整理记忆', async () => {
           try { await save(); panel.close(); await onOrganize(); }
           catch (error) { toast(error.message); }
-        })));
+        }), onBackfill && backfill));
   }
 
   void draw(initialTab);

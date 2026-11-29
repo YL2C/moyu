@@ -5,7 +5,7 @@ import { fmtMoney, fmtTokens } from '../cost.js';
 import { deepTalkSettings, deepTalkConnections, selectedReply, readDeepTalkThread, saveDeepTalkSettings, generateDeepTalk,
   chooseDeepTalkReply, rememberDeepTalkTurn, setTurnExcluded, stopPendingDeepTalk, deepTalkRequestPreview,
   deepTalkReplyTokens, deepTalkUsageSplit, getDeepTalkSpend, EFFORT_LABELS, MAX_USER_CHARS } from '../deeptalk.js';
-import { organizeDeepTalk, ORGANIZE_IDLE_GAP } from '../deeptalk-memory.js';
+import { backfillDeepTalkMemory, organizeDeepTalk, ORGANIZE_IDLE_GAP } from '../deeptalk-memory.js';
 import { openDeepTalkLibrary } from './deeptalk-library.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
@@ -120,6 +120,7 @@ export async function render(root) {
         carry.set(key, title); sync();
       },
       onOrganize: () => organize(),
+      onBackfill: plan => organize({ backfill: plan }),
       onClose: () => { drawer = null; void refresh(); },
     });
   }
@@ -369,7 +370,10 @@ export async function render(root) {
   }
 
   async function organize(options = {}) {
-    if (organizing || disposed) return;
+    if (organizing || disposed) {
+      if (organizing && options.backfill) toast('当前正在整理记忆，请等这一批结束。');
+      return;
+    }
     clearTimeout(organizeTimer);
     const controller = new AbortController();
     organizing = controller;
@@ -380,8 +384,28 @@ export async function render(root) {
       cancelOrganizing.hidden = !active;
     };
     let started = false;
+    let backfillProgress;
     if (!options.automatic && !options.resumeOnly) show('正在检查待整理的消息…', true);
     try {
+      if (options.backfill) {
+        const done = await backfillDeepTalkMemory(options.backfill, {
+          signal: controller.signal,
+          onProgress: progress => {
+            started = true;
+            backfillProgress = progress;
+            show(`正在回补第 ${progress.batch}/${progress.total} 批 · 已处理 ${progress.processed} 轮`, true);
+          },
+        });
+        const detail = [
+          done.stopped ? '回补已停止' : '回补结束',
+          `已处理 ${done.processed} 轮`,
+          `${done.requests} 次请求`,
+          done.added && `${done.added} 条记忆待确认`,
+          done.pending && `${done.pending} 轮仍待整理`,
+        ];
+        show(detail.filter(Boolean).join(' · '));
+        return;
+      }
       const finished = await organizeDeepTalk({ ...options, signal: controller.signal, onStart: () => {
         started = true;
         show('正在整理记忆…', true);
@@ -396,7 +420,10 @@ export async function render(root) {
         ];
         show(parts.filter(Boolean).join(' · '));
       } else if (!options.automatic && !options.resumeOnly) show('暂时没有可整理的发言，或其他窗口正在整理。');
-    } catch (error) { show(error.message || '整理失败，聊天原文已保留'); }
+    } catch (error) {
+      const completed = backfillProgress?.processed ? `已处理 ${backfillProgress.processed} 轮 · ` : '';
+      show(completed + (error.message || '整理失败，聊天原文已保留'));
+    }
     finally {
       if (started && !disposed) void refreshSpend?.();
       organizing = null;

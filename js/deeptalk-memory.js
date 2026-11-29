@@ -1,8 +1,8 @@
 import { streamWithRetry, supportsReasoningEffort } from './api.js';
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
 import { uid } from './util.js';
-import { memoryDay } from './deeptalk-timeline.js';
-import { deepTalkConnections, deepTalkMemory, deepTalkSettings, readDeepTalkPages, selectedReply,
+import { memoryDay, TIMELINE_VERSION } from './deeptalk-timeline.js';
+import { deepTalkConnections, deepTalkMemory, deepTalkSettings, readDeepTalkPages, readDeepTalkTurns, selectedReply,
   memorySourceIds, recordDeepTalkUsage, saveOrganizedDeepTalk, usedStoryRecall, MEMORY_KIND } from './deeptalk.js';
 
 const BATCH_SIZE = 20;
@@ -55,13 +55,23 @@ function parseResult(text, sources) {
   return { snapshot, candidates, sourcesWithResults, empty };
 }
 
-async function pendingBatch(beforeTurnId, signal) {
-  const known = memorySourceIds(await deepTalkMemory());
+function isPending(turn, known) {
+  return !known.has(turn.id) && !turn.excludeContext && !!turn.text?.trim() &&
+    !usedStoryRecall(turn) && selectedReply(turn)?.status === 'done';
+}
+
+async function pendingBatch(job, signal) {
+  const memory = await deepTalkMemory();
+  const backfill = !!job.backfillIds;
+  const known = memorySourceIds(memory, { backfill });
+  if (backfill) {
+    if (memory.timelineVersion !== TIMELINE_VERSION) throw new Error('请先完成旧记忆迁移再回补。');
+    return (await readDeepTalkTurns(job.backfillIds)).filter(turn => isPending(turn, known));
+  }
   const batch = [];
-  for await (const turns of readDeepTalkPages({ beforeTurnId, skipLast: STABLE_SKIP, signal })) {
+  for await (const turns of readDeepTalkPages({ beforeTurnId: job.beforeTurnId, skipLast: STABLE_SKIP, signal })) {
     for (const turn of turns) {
-      if (known.has(turn.id) || turn.excludeContext || !turn.text?.trim() ||
-          usedStoryRecall(turn) || selectedReply(turn)?.status !== 'done') continue;
+      if (!isPending(turn, known)) continue;
       batch.push(turn);
       if (batch.length === BATCH_SIZE) return batch;
     }
@@ -75,10 +85,13 @@ function updateJob(update) {
 }
 
 async function organizeBatch({ settings, job, owner, signal, onStart, recovery, checkpoint, checkDeadline }) {
-  const batch = await pendingBatch(job.beforeTurnId, signal);
+  const batch = await pendingBatch(job, signal);
+  if (job.backfillIds && !batch.length) return { added: 0, processed: 0, count: 0 };
   if (signal.aborted || !batch.length ||
       (job.automatic && !job.beforeTurnId && !recovery && batch.length < BATCH_SIZE)) return null;
   const conn = (await deepTalkConnections()).find(item => item.id === settings.memoryConnectionId);
+  if (job.backfillConnection && (job.backfillConnection.id !== conn?.id || job.backfillConnection.model !== conn?.model))
+    throw new Error('整理模型已变更，请重新预估回补请求数。');
   if (!conn) {
     if (job.automatic) return null;
     throw new Error('请先在「资料与记忆」选择日常记忆整理 API');
@@ -109,11 +122,11 @@ async function organizeBatch({ settings, job, owner, signal, onStart, recovery, 
   if (result.truncated || result.flagged) throw new Error('整理结果未完整返回，旧消息仍待整理。');
   const { snapshot, candidates, empty, sourcesWithResults } = parseResult(result.text, sources);
   const accepted = empty ? batch : batch.filter(turn => sourcesWithResults.has(turn.id));
-  const saved = await saveOrganizedDeepTalk(accepted, snapshot, candidates, { signal, owner });
+  const saved = await saveOrganizedDeepTalk(accepted, snapshot, candidates, { signal, owner, backfill: !!job.backfillIds });
   return { ...saved, count: batch.length };
 }
 
-async function withOrganizationJob({ automatic, beforeTurnId, resumeOnly, signal, onStart }, hasWebLock) {
+async function withOrganizationJob({ automatic, beforeTurnId, resumeOnly, backfillIds, backfillConnection, signal, onStart }, hasWebLock) {
   const owner = uid();
   const settings = await deepTalkSettings();
   const enabled = settings.autoMemory && settings.memoryConnectionId;
@@ -123,7 +136,7 @@ async function withOrganizationJob({ automatic, beforeTurnId, resumeOnly, signal
     if (!hasWebLock && current?.owner && current.expiresAt > Date.now()) {
       return { values: {}, result: resumeOnly ? { retryIn: current.expiresAt - Date.now() } : null };
     }
-    const job = {
+    const job = backfillIds ? { automatic: false, backfillIds, backfillConnection } : {
       automatic: resumeOnly ? current.pending.automatic : automatic,
       beforeTurnId: beforeTurnId || current?.pending?.beforeTurnId,
     };
@@ -160,37 +173,80 @@ async function withOrganizationJob({ automatic, beforeTurnId, resumeOnly, signal
     const result = await Promise.race([interrupted, organizeBatch({
       settings, job, owner, signal: controller.signal, onStart, recovery: !!reservation.pending, checkDeadline,
       checkpoint: async () => {
-        pending = job;
+        if (!backfillIds) pending = job;
         await updateJob(current => {
           checkDeadline();
           if (current?.owner !== owner || controller.signal.aborted) throw new Error('整理任务已停止');
-          return { values: { [CHAT_ORGANIZE_JOB]: { ...current, pending: job } } };
+          return { values: backfillIds ? {} : { [CHAT_ORGANIZE_JOB]: { ...current, pending: job } } };
         });
       },
     })]);
-    pending = result && (result.processed < result.count || (job.beforeTurnId && result.count === BATCH_SIZE)) ? job : null;
+    if (!backfillIds) pending = result &&
+      (result.processed < result.count || (job.beforeTurnId && result.count === BATCH_SIZE)) ? job : null;
     return result;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
     target?.removeEventListener('pagehide', suspend);
     target?.removeEventListener('moyu:before-migration', suspend);
-    const saved = controller.signal.reason === 'stop' ? null : pending;
+    const saved = !backfillIds && controller.signal.reason === 'stop' ? null : pending;
     await updateJob(current => ({
       values: current?.owner === owner ? { [CHAT_ORGANIZE_JOB]: saved ? { pending: saved } : null } : {},
     }));
   }
 }
 
-export async function organizeDeepTalk({ automatic = false, beforeTurnId, resumeOnly = false, signal, onStart = () => {} } = {}) {
+export async function organizeDeepTalk({ automatic = false, beforeTurnId, resumeOnly = false, backfillIds, backfillConnection,
+  signal, onStart = () => {} } = {}) {
   if (organizing) return null;
   organizing = true;
   try {
-    const options = { automatic, beforeTurnId, resumeOnly, signal, onStart };
+    const options = { automatic, beforeTurnId, resumeOnly, backfillIds, backfillConnection, signal, onStart };
     if (globalThis.navigator?.locks?.request) {
       return await navigator.locks.request('moyu-deeptalk-organize', { ifAvailable: true },
         lock => lock ? withOrganizationJob(options, true) : null);
     }
     return await withOrganizationJob(options, false);
   } finally { organizing = false; }
+}
+
+export async function estimateMemoryBackfill(connectionId) {
+  const [memory, connections] = await Promise.all([deepTalkMemory(), deepTalkConnections()]);
+  if (memory.timelineVersion !== TIMELINE_VERSION) throw new Error('请先完成旧记忆迁移再回补。');
+  const connection = connections.find(item => item.id === connectionId);
+  if (!connection) throw new Error('请先选择日常记忆整理 API。');
+  const known = memorySourceIds(memory, { backfill: true });
+  const ids = [];
+  for await (const turns of readDeepTalkPages()) {
+    for (const turn of turns) {
+      if (isPending(turn, known)) ids.push(turn.id);
+    }
+  }
+  return { ids, requestCount: Math.ceil(ids.length / BATCH_SIZE),
+    connection: { id: connection.id, model: connection.model } };
+}
+
+export async function backfillDeepTalkMemory(plan, { signal, onProgress = () => {} } = {}) {
+  const summary = { added: 0, processed: 0, pending: 0, requests: 0 };
+  for (let start = 0; start < plan.ids.length && !signal?.aborted; start += BATCH_SIZE) {
+    const batch = start / BATCH_SIZE + 1;
+    const saved = await organizeDeepTalk({
+      backfillIds: plan.ids.slice(start, start + BATCH_SIZE), backfillConnection: plan.connection, signal,
+      onStart: () => {
+        summary.requests++;
+        onProgress({ ...summary, batch, total: plan.requestCount });
+      },
+    }).catch(error => {
+      if (!signal?.aborted) throw error;
+      return null;
+    });
+    if (!saved) {
+      if (signal?.aborted) break;
+      throw new Error('另一个窗口正在整理记忆，请稍后重新预估并回补。');
+    }
+    summary.added += saved.added;
+    summary.processed += saved.processed;
+    summary.pending += saved.count - saved.processed;
+  }
+  return { ...summary, stopped: !!signal?.aborted };
 }

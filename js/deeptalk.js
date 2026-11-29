@@ -126,6 +126,7 @@ export async function* readDeepTalkPages({ beforeTurnId, skipLast = 0, signal } 
 }
 
 export async function readDeepTalkTurn(id) { return db.kvGet(turnKey(id), null); }
+export async function readDeepTalkTurns(ids) { return (await db.kvGetMany(ids.map(turnKey))).filter(Boolean); }
 
 async function searchDeepTalkHistory(plan, { signal, beforeTurnId, activeTopics, blocked, expand }) {
   const turns = [];
@@ -265,6 +266,7 @@ export async function getDeepTalkSpend(now = Date.now()) {
 function obsoleteDerivedMemory(memory, id, nextVersion) {
   if (!memory) return memory;
   return { ...memory, processed: memory.processed.filter(turnId => turnId !== id),
+    ...(memory.backfilled && { backfilled: memory.backfilled.filter(turnId => turnId !== id) }),
     snapshot: memory.snapshot.filter(item => item.turnId !== id || item.replyId === nextVersion),
     ...(memory.timeline && { timeline: memory.timeline.map(row => row.entry.turnId === id
       ? { ...row, excluded: !nextVersion || row.entry.replyId !== nextVersion } : row) }),
@@ -876,23 +878,25 @@ export async function reviseDeepTalkMemory(id, patch) {
   });
 }
 
-export function memorySourceIds(memory) {
+export function memorySourceIds(memory, { backfill = false } = {}) {
   return new Set([
-    ...(memory.processed || []),
+    ...(memory.backfilled || []),
+    ...(backfill ? [] : memory.processed || []),
     ...(memory.omitted || []).map(item => item.turnId),
     ...(memory.timeline || []).filter(row => !row.excluded).map(row => row.entry.turnId),
     ...(memory.snapshot || []).map(item => item.turnId),
-    ...(memory.entries || []).filter(entry => entry.status !== 'superseded' && !entry.excludedSource).map(entry => entry.turnId),
+    ...(memory.entries || []).filter(entry => entry.status === 'deleted' ||
+      (entry.status !== 'superseded' && !entry.excludedSource)).map(entry => entry.turnId),
   ]);
 }
 
-export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signal, owner } = {}) {
+export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signal, owner, backfill = false } = {}) {
   const keys = [MEMORY_KEY, ...new Set(batch.map(turn => turnKey(turn.id)))];
   if (owner) keys.push(CHAT_ORGANIZE_JOB);
   return db.kvUpdate(keys, stored => {
     if (signal?.aborted || (owner && stored[CHAT_ORGANIZE_JOB]?.owner !== owner)) return { values: {}, result: { added: 0, processed: 0 } };
     const memory = { entries: [], snapshot: [], processed: [], omitted: [], mutedContexts: [], ...stored[MEMORY_KEY] };
-    const known = memorySourceIds(memory);
+    const known = memorySourceIds(memory, { backfill });
     const stable = new Map(batch.flatMap(turn => {
       const current = stored[turnKey(turn.id)];
       if (!current || known.has(turn.id) || current.selectedId !== turn.selectedId || current.text !== turn.text ||
@@ -916,10 +920,11 @@ export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signa
     const latestByLabel = new Map();
     for (const row of rows) if (!latestByLabel.has(row.label)) latestByLabel.set(row.label, row);
     const next = { ...memory,
-      snapshot: rows.length ? [...latestByLabel.values()] : memory.snapshot,
+      snapshot: !backfill && rows.length ? [...latestByLabel.values()] : memory.snapshot,
       ...(memory.timeline && rows.length && { timeline: appendTimeline(memory.timeline, rows) }),
       entries: [...memory.entries, ...additions],
       processed: [...new Set([...memory.processed, ...stable.keys()])],
+      ...(backfill && { backfilled: [...new Set([...(memory.backfilled || []), ...stable.keys()])] }),
     };
     return { values: { [MEMORY_KEY]: next }, result: { added: additions.length, processed: stable.size } };
   });
