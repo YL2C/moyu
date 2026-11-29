@@ -1,6 +1,7 @@
 import { db } from '../db.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { estimateMemoryBackfill } from '../deeptalk-memory.js';
+import { chatInputBudget, chatMinRounds, MAX_CHAT_ROUNDS } from '../deeptalk-window.js';
 import { el, sheet, pickRawFile, toast, promptText } from '../util.js';
 import { memoryDay, shortMemoryDay, timelineGroups, TIMELINE_LIMIT } from '../deeptalk-timeline.js';
 import { connLabel, go } from '../state.js';
@@ -306,6 +307,10 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
   }
 
   function drawSettings(settings, connections, stories) {
+    const inputBudget = el('input', { type: 'number', min: '1000', step: '1', required: true, 'aria-label': '单轮输入目标（Token）' });
+    inputBudget.value = chatInputBudget(settings.inputTokenBudget);
+    const contextMinimum = el('input', { type: 'number', min: '1', max: String(MAX_CHAT_ROUNDS), step: '1', required: true, 'aria-label': '近期对话保底轮数' });
+    contextMinimum.value = chatMinRounds(settings.minContextRounds);
     const select = el('select', { 'aria-label': '日常记忆整理 API' },
       el('option', { value: '' }, '暂不选择'), connections.map(conn => el('option', { value: conn.id }, `${connLabel(conn)} · ${conn.model}`)));
     select.value = connections.some(conn => conn.id === settings.memoryConnectionId) ? settings.memoryConnectionId : '';
@@ -341,10 +346,13 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     scope.addEventListener('change', updateStoryControls);
     storyRecall.addEventListener('change', updateStoryControls);
     updateStoryControls();
-    const save = async () => saveDeepTalkSettings({ memoryConnectionId: select.value,
-      autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
-      autoStoryRecall: storyRecall.checked,
-      storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
+    const save = async () => {
+      if (!inputBudget.reportValidity() || !contextMinimum.reportValidity()) throw new Error('请检查输入预算和保底轮数。');
+      return saveDeepTalkSettings({ memoryConnectionId: select.value,
+        autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
+        autoStoryRecall: storyRecall.checked, inputTokenBudget: Number(inputBudget.value), minContextRounds: Number(contextMinimum.value),
+        storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
+    };
     const backfill = button('回补整理', async () => {
       const connectionId = select.value;
       if (!connectionId) return toast('请先选择日常记忆整理 API。');
@@ -398,6 +406,9 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     stopIndexWatch = () => window.removeEventListener('moyu:story-index-status', showIndexStatus);
     showIndexStatus();
     content.replaceChildren(
+      el('label', { class: 'deeptalk-field' }, '单轮输入目标（Token）', inputBudget),
+      el('label', { class: 'deeptalk-field' }, '近期对话保底轮数', contextMinimum),
+      el('p', { class: 'deeptalk-subtle' }, '最多带 30 轮完整问答。输入预算涵盖常驻资料、记忆和本轮发言。长消息优先保留保底轮次，仍受接口硬上限约束。'),
       el('label', { class: 'deeptalk-field' }, '日常记忆整理 API', select),
       el('p', { class: 'deeptalk-subtle' }, '可选用与跑团相同的 API。整理只读取符合条件的旧发言，涉及敏感记忆的条目默认为仅手动带入。'),
       ...(!connections.length ? [button('前往 API 连接设置', () => { panel.close(); go('settings/connections'); })] : []),

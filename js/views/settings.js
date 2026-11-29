@@ -515,6 +515,9 @@ export async function render(root, { section }) {
     const model = el('input', { type: 'text', placeholder: '例：claude-sonnet-4-6、deepseek-chat', list: dl.id, autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' });
     model.value = c.model || '';
     const maxT = el('input', { type: 'number', min: '256', step: '256' }); maxT.value = c.maxTokens ?? 8000;
+    const contextLimit = el('input', { type: 'number', min: '1', step: '1', placeholder: '未知可留空', 'aria-label': '日常聊天上下文硬上限' });
+    contextLimit.value = c.contextLimitTokens ?? '';
+    model.addEventListener('input', () => { if (model.value.trim() !== c.model) contextLimit.value = ''; });
     const temp = el('input', { type: 'number', min: '0', max: '2', step: '0.05', placeholder: '留空' }); temp.value = c.temperature ?? '';
     const streamSw = el('input', { type: 'checkbox' }); streamSw.checked = c.stream !== false;
     const viaRelay = el('input', { type: 'checkbox' }); viaRelay.checked = !!c.viaRelay;
@@ -579,6 +582,7 @@ export async function render(root, { section }) {
       ...c, name: name.value.trim(), format: fmt.value, baseUrl: isV() ? '' : base.value.trim(), apiKey: isV() ? saText.value.trim() : key.value.trim(),
       region: region.value.trim() || 'global',
       model: model.value.trim(), maxTokens: Number(maxT.value) || 8000, mt8000: true, temperature: temp.value === '' ? '' : Number(temp.value),
+      contextLimitTokens: contextLimit.validity.valid && contextLimit.value ? Number(contextLimit.value) : '',
       stream: streamSw.checked, viaRelay: viaRelay.checked,
       promptCache: promptCache.checked,
       priceIn: priceIn.value === '' ? '' : Number(priceIn.value),
@@ -675,6 +679,8 @@ export async function render(root, { section }) {
         el('div', { class: 'field', style: { flex: 1 } }, el('label', { text: '温度' }), temp,
           el('div', { class: 'hint', text: '留空 = 模型默认。部分新模型不接受自定义温度。' }))
       ),
+      el('div', { class: 'field' }, el('label', {}, '日常聊天上下文硬上限（可选）', contextLimit),
+        el('div', { class: 'hint' }, '只在已知这条线路的输入加输出上限时填写，单位为 Token。')),
       el('div', { class: 'section-title', text: '价格（可选，用来算花费）' }),
       el('div', { class: 'field' }, el('label', { text: '计价方式' }), pModeSeg, modeHint),
       (callBox.append(el('div', { class: 'field' }, el('label', { text: '每次多少钱' }), perCall)), callBox),

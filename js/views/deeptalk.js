@@ -5,7 +5,8 @@ import { fmtMoney, fmtTokens } from '../cost.js';
 import { deepTalkSettings, deepTalkConnections, selectedReply, readDeepTalkThread, saveDeepTalkSettings, generateDeepTalk,
   chooseDeepTalkReply, rememberDeepTalkTurn, setTurnExcluded, stopPendingDeepTalk, deepTalkRequestPreview,
   deepTalkReplyTokens, deepTalkUsageSplit, getDeepTalkSpend, EFFORT_LABELS, MAX_USER_CHARS } from '../deeptalk.js';
-import { backfillDeepTalkMemory, organizeDeepTalk, ORGANIZE_IDLE_GAP } from '../deeptalk-memory.js';
+import { backfillDeepTalkMemory, organizeDeepTalk } from '../deeptalk-memory.js';
+import { CHAT_IDLE_GAP } from '../deeptalk-window.js';
 import { openDeepTalkLibrary } from './deeptalk-library.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
@@ -196,6 +197,8 @@ export async function render(root) {
     const details = [reply?.model, reply?.effort && EFFORT_LABELS[reply.effort],
       reply?.elapsed && `${(reply.elapsed / 1000).toFixed(1)} 秒`, reply?.cost && fmtMoney(reply.cost)].filter(Boolean).join(' · ');
     const tokens = deepTalkReplyTokens(reply);
+    const overBudget = reply?.contextWindow && (reply.contextWindow.overTarget ||
+      (reply.usage?.est === false && reply.usage.input > reply.contextWindow.targetTokens));
     const user = el('div', { class: 'deeptalk-message user' },
       el('div', { class: 'deeptalk-bubble', text: turn.text }),
       el('div', { class: 'deeptalk-message-tools' }, el('span', {}, time), button('⋯', () => void turnMenu(turn), { 'aria-label': '你的消息操作' })));
@@ -204,6 +207,8 @@ export async function render(root) {
     const assistant = el('div', { class: 'deeptalk-message assistant' },
       output,
       error && el('div', { class: 'deeptalk-reply-status' }, error),
+      reply?.contextWindow?.hardLimited && el('div', { class: 'deeptalk-reply-status' }, '已按连接的上下文硬上限减少近期原文。'),
+      overBudget && el('div', { class: 'deeptalk-reply-status' }, '本轮输入超出目标预算，可在「本轮资料」核对。'),
       !active && el('div', { class: 'deeptalk-message-tools' },
         reply && el('span', { class: 'deeptalk-turn-tokens' }, tokens ? `本轮 ${formatTokenAmount(tokens)} Token` : '本轮用量未返回'),
         details && el('span', { class: 'deeptalk-receipt' }, details),
@@ -306,6 +311,26 @@ export async function render(root) {
       const panel = sheet({ title: text ? '下一条会读取的资料' : '上一条使用的资料', onClose: () => { drawer = null; } });
       drawer = panel;
       const used = preview?.used || preview?.refs || [];
+      const windowInfo = preview?.contextWindow;
+      if (windowInfo) {
+        const { rounds, oldestAt, pendingOutside, historyTokens, estimatedInputTokens, targetTokens, samples,
+          overTarget, idleReduced, hardLimited, hardBlocked, hardLimit, minimum } = windowInfo;
+        const actual = !text && preview?.usage?.est === false && preview.usage.input > 0 ? preview.usage.input : null;
+        const number = value => tokenNumbers.format(value);
+        panel.body.append(el('h3', {}, '近期聊天原文'),
+          el('p', { class: 'deeptalk-subtle' }, `带入 ${rounds} 轮完整问答 · 窗口外 ${pendingOutside} 轮待整理`),
+          el('p', { class: 'deeptalk-subtle' }, `窗口起点 · ${oldestAt != null ? new Date(oldestAt).toLocaleString('zh-CN') : '无'}`),
+          el('p', { class: 'deeptalk-subtle' }, `原文约 ${number(historyTokens)} Token · 总输入预估 ${number(estimatedInputTokens)} / ${number(targetTokens)} Token`),
+          el('p', { class: 'deeptalk-subtle' }, [samples ? `使用同一线路的 ${samples} 次真实用量校准` : '等待同一线路回传用量校准',
+            actual != null && `接口回报输入 ${number(actual)} Token（估算误差 ${Math.round(100 * Math.abs(estimatedInputTokens - actual) / actual)}%）`,
+            text && '发送时会计入当轮联想资料'].filter(Boolean).join(' · ')),
+          idleReduced && el('p', { class: 'deeptalk-subtle' }, `间隔超过 6 小时且较早消息已整理，本轮保留最近 ${minimum} 轮。`),
+          hardLimited && el('p', { class: 'deeptalk-reply-status' }, hardBlocked
+            ? `本轮发言与资料已超出连接的上下文硬上限 ${number(hardLimit)} Token，请精简输入后发送。`
+            : `连接的上下文硬上限为 ${number(hardLimit)} Token，已进一步减少带入的旧对话。`),
+          (overTarget || actual > targetTokens) && el('p', { class: 'deeptalk-reply-status' }, overTarget
+            ? '本轮输入超过目标预算，保留了可发送的完整问答。' : '接口实报输入超过目标预算。'));
+      }
       const groups = [['常驻原文', preview?.always], ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory)]];
       if (!text) {
         groups.push(['专题联想', used.filter(part => part.topic === 'automatic' && !part.story)]);
@@ -448,8 +473,9 @@ export async function render(root) {
     lastMessage = ''; sync();
     let completed = false;
     const previous = turns.at(-1);
-    const afterGap = !turnId && previous && Date.now() - previous.at >= ORGANIZE_IDLE_GAP;
+    const afterGap = !turnId && previous && Date.now() - previous.at >= CHAT_IDLE_GAP;
     let gapTurnId;
+    let pressureStarted = false;
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
@@ -473,6 +499,11 @@ export async function render(root) {
           sync();
         },
         onThinking: () => { if (!running.text) { running.message = '正在思考…'; sync(); } },
+        onWindowPressure: beforeTurnId => {
+          if (organizing || disposed) return;
+          pressureStarted = true;
+          void organize({ automatic: true, beforeTurnId: gapTurnId || beforeTurnId });
+        },
       });
       if (!result) return;
       replaceTurn(result);
@@ -481,7 +512,7 @@ export async function render(root) {
     finally {
       running = null; sync(); renderConversation({ follow: atBottom() });
       void refreshSpend?.();
-      if (completed || gapTurnId) void organize({ automatic: true, beforeTurnId: gapTurnId });
+      if (!pressureStarted && (completed || gapTurnId)) void organize({ automatic: true, beforeTurnId: gapTurnId });
       notifyIdle();
     }
   }

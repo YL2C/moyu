@@ -5,6 +5,8 @@ import { cancelRelayJob } from './relay.js';
 import { normalizeUsage, computeCost, recordUsage, getRequestLog, CUR } from './cost.js';
 import { uid, APP_VERSION } from './util.js';
 import { buildDeepTalkContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
+import { activeChatReply, CHAT_IDLE_GAP, chatInputCalibration, chatRoundReply, MAX_CHAT_ROUNDS,
+  pendingChatOrganization, withChatWindow } from './deeptalk-window.js';
 import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
 import { appendTimeline, memoryDay, migrateTimeline, TIMELINE_VERSION } from './deeptalk-timeline.js';
 import { findHistoryHits, formatHistoryHits, historyExpansionInput, historyExpansionTerms, HISTORY_MISS,
@@ -68,7 +70,7 @@ export async function deepTalkMemory() {
   }
 }
 export const deepTalkConnections = async () => (await getConnections()).filter(canUseMemoryConnection);
-export const selectedReply = turn => turn?.replies.find(reply => reply.id === turn.selectedId);
+export const selectedReply = activeChatReply;
 export const usedStoryRecall = turn => selectedReply(turn)?.refs?.some(ref => ref.story === true);
 
 export async function saveDeepTalkSettings(patch) {
@@ -111,8 +113,39 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
   const ids = await db.kvGet(THREAD_KEY, []);
   const end = Number.isInteger(before) ? Math.min(before, ids.length) : ids.length;
   const start = Math.max(0, end - count);
-  const turns = await Promise.all(ids.slice(start, end).map(id => db.kvGet(turnKey(id), null)));
+  const turns = await db.kvGetMany(ids.slice(start, end).map(turnKey));
   return { turns: turns.filter(Boolean), start, total: ids.length };
+}
+
+async function prepareChatWindow({ thread, history, settings, conn, at, idleAllowed, signal, ...options }) {
+  const context = buildDeepTalkContext({ ...options, turns: history, prepareOnly: true });
+  const known = memorySourceIds(options.memory);
+  const earlier = [];
+  let pendingOutside = 0;
+  let eligible = history.filter(turn => chatRoundReply(turn, context.activeSensitive)).length;
+  if (thread.start) {
+    const ids = await db.kvGet(THREAD_KEY, []);
+    for (let end = thread.start; end > 0 && !signal?.aborted; end -= 100) {
+      let keys = ids.slice(Math.max(0, end - 100), end);
+      if (eligible >= MAX_CHAT_ROUNDS) keys = keys.filter(id => !known.has(id));
+      const page = await db.kvGetMany(keys.map(turnKey));
+      for (const turn of page.reverse()) {
+        if (!turn) continue;
+        if (eligible < MAX_CHAT_ROUNDS && chatRoundReply(turn, context.activeSensitive)) {
+          earlier.push(turn);
+          eligible++;
+        } else if (pendingChatOrganization(turn, known)) pendingOutside++;
+      }
+    }
+  }
+  const hardLimit = Number(conn?.contextLimitTokens);
+  return withChatWindow(context, [...earlier.reverse(), ...history], {
+    target: settings.inputTokenBudget, minRounds: settings.minContextRounds, known, pendingOutside,
+    calibration: conn ? chatInputCalibration(thread.turns, conn, guessFormat(conn)) : {},
+    idle: idleAllowed && at - history.at(-1)?.at > CHAT_IDLE_GAP,
+    ...(Number.isSafeInteger(hardLimit) && hardLimit > 0 && { hardLimit }),
+    outputLimit: Number(conn?.maxTokens) || 8000,
+  });
 }
 
 export async function* readDeepTalkPages({ beforeTurnId, skipLast = 0, signal } = {}) {
@@ -673,11 +706,12 @@ function priorStoryAnchor(turn) {
 }
 
 export async function generateDeepTalk({ text, turnId = '', resume = false, deeper = false, manualKeys = [], signal,
-  onSearching = () => {}, onStart = () => {}, onText = () => {}, onThinking = () => {} }) {
+  onSearching = () => {}, onStart = () => {}, onWindowPressure = () => {}, onText = () => {}, onThinking = () => {} }) {
   const submitted = new Date();
   return generationLock(async () => {
     const [settings, connections, thread, materials, memory] = await Promise.all([
-      deepTalkSettings(), deepTalkConnections(), readDeepTalkThread(), deepTalkMaterials(), deepTalkMemory(),
+      deepTalkSettings(), deepTalkConnections(), readDeepTalkThread({ count: MAX_CHAT_ROUNDS + (turnId ? 1 : 0) }),
+      deepTalkMaterials(), deepTalkMemory(),
     ]);
     const previousTurn = turnId ? thread.turns.at(-1) : null;
     if (turnId && previousTurn?.id !== turnId) throw new Error('只能重写或接回最后一条回复');
@@ -713,9 +747,12 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let { storyLookupStatus } = recall;
     const { historyRecall } = recall;
     if (signal?.aborted) return null;
-    const context = pending ? null : buildDeepTalkContext({
-      text: prompt, turns: history, materials, memory, manualKeys, ...recall,
+    const context = pending ? null : await prepareChatWindow({
+      text: prompt, thread, history, materials, memory, manualKeys, settings, conn, at: +submitted, idleAllowed: !turnId, signal, ...recall,
     });
+    if (signal?.aborted) return null;
+    if (context?.contextWindow.hardBlocked && !(historyRecall?.definite && historyRecall.status !== 'hit'))
+      throw new Error('本轮输入已超出这条连接的上下文硬上限。请精简本轮发言或手选资料，或换可容纳更长上下文的连接。');
     if (storyLookupStatus === 'timed_partial') {
       if (!context?.used.some(ref => ref.story || ref.topic === 'automatic')) storyLookupStatus = 'timeout';
     } else if (storyLookupStatus === 'invalid_card') {
@@ -732,7 +769,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     };
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
       effort, status: 'running', text: '', at: +replyTime, utcOffsetMinutes: -replyTime.getTimezoneOffset(), inputChars: contextLength(context),
-      refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus,
+      refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus, contextWindow: context.contextWindow,
       ...(recallReport && { historyRecall: recallReport }),
       storyLookupDetails: recall.storyLookupDetails, storyRouting: recall.storyRouting, storyRecallMs: recall.storyRecallMs,
       storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || ['title', 'continuation'].includes(recall.storyRoute?.method))
@@ -742,7 +779,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
     onStart(turn);
     if (historyMiss) {
-      turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [], inputChars: 0 });
+      turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [], inputChars: 0, contextWindow: null });
       onText(HISTORY_MISS);
       return turn;
     }
@@ -752,6 +789,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let lastCheckpoint = 0;
     const started = Date.now();
     try {
+      if (context?.organizeBefore && settings.autoMemory && settings.memoryConnectionId)
+        void Promise.resolve().then(() => onWindowPressure(context.organizeBefore)).catch(() => {});
       const result = await streamWithRetry(conn, {
         system: context?.system, messages: context?.messages, reasoningEffort: pending?.effort ?? effort,
         cachePrefix: context?.cachePrefix, cacheScope: 'deeptalk', signal, retainErrorUsage: true,
@@ -781,7 +820,9 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const usage = errorTokenUsage(error.usage);
       turn = await putReply(turn.id, reply.id, { status: stopped ? 'stopped' : visible ? 'partial' : 'error',
         text: visible, relayJob: canResume ? relayJob : '', relayServer: canResume ? relayServer : '',
-        error: stopped ? '已停止' : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
+        error: stopped ? '已停止' : error.kind === 'toolong'
+          ? '接口拒绝了这一轮的上下文。可以在此连接填入已知的上下文硬上限后重试，或换上下文更长的连接。原文已保留。'
+          : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
         elapsed: Date.now() - started, ...(usage ? { usage, cost: deepTalkUsageSplit(usage) ? computeCost(usage, conn) : null } : {}) });
     }
     return turn;
@@ -796,14 +837,16 @@ export async function stopPendingDeepTalk(turn) {
 }
 
 export async function deepTalkRequestPreview(text, manualKeys = []) {
-  const [{ turns }, materials, memory, settings] = await Promise.all([
-    readDeepTalkThread(), deepTalkMaterials(), deepTalkMemory(), deepTalkSettings(),
+  const [thread, materials, memory, settings, connections] = await Promise.all([
+    readDeepTalkThread(), deepTalkMaterials(), deepTalkMemory(), deepTalkSettings(), deepTalkConnections(),
   ]);
+  const { turns } = thread;
   const prompt = text.trim();
-  const context = buildDeepTalkContext({ text: prompt, turns, materials, memory, manualKeys });
+  const now = new Date();
+  const context = await prepareChatWindow({ text: prompt, thread, history: turns, materials, memory, manualKeys,
+    settings, conn: connections.find(item => item.id === settings.connectionId), at: +now, idleAllowed: true });
   const previous = turns.at(-1);
   const skipped = storyRecallSkip(prompt, previous, manualKeys);
-  const now = new Date();
   const historyPlan = !['manual', 'skipped'].includes(skipped) && planHistoryRecall({
     text: prompt, at: +now, offset: -now.getTimezoneOffset(), recent: turns, memory,
   });

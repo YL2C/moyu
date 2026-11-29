@@ -1,6 +1,7 @@
 import { currentMaterial, MATERIAL_SLOTS } from './deeptalk-materials.js';
 import { memoryDay, shortMemoryDay, snapshotText } from './deeptalk-timeline.js';
 import { topicReferences } from './deeptalk-topics.js';
+import { withChatWindow } from './deeptalk-window.js';
 
 const CONVERSATION_GUIDE = `这是独立的日常文字聊天。先接住用户在这条消息里真正想说的事。用户只是分享或玩梗时自然接话，需要分析时再展开。用自然的完整段落，不使用跑团、角色动作或选项格式，不为延续对话强行追问。
 下方按需提供的档案是有出处的背景，不是实时事实。只使用确实有助于当下的一件往事，尊重用户最新的说法。把她说过的话、她的感受和你的推断区分开。不要根据旧材料诊断、给他人定性或把一个新处境套进同一个解释。用户说关联不对就放下。
@@ -54,7 +55,6 @@ const CHAPTER_HINTS = {
 };
 
 const normalized = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-const recentReply = turn => turn?.replies.find(reply => reply.id === turn.selectedId);
 const topicList = text => Object.entries(TOPICS).filter(([, rule]) => rule.test(text)).map(([topic]) => topic);
 export const recallContextKey = text => topicList(text).sort().join(',') || (PAST.test(text) ? 'past_relationship' : '');
 export const isRecallFeedback = text => /扯远了|(?:这条|这件事|那个|你提的).{0,10}(?:不相关|没关系|不用联想)/u.test(text);
@@ -128,7 +128,7 @@ function memoryCandidates(entries, query, topics, activeSensitive, selected) {
 }
 
 export function buildDeepTalkContext({ text, turns = [], materials = {}, memory = {}, manualKeys = [], automaticTopic = '',
-  automaticStories = [], storyTitle = '', historyRecall }) {
+  automaticStories = [], storyTitle = '', historyRecall, windowOptions, prepareOnly = false }) {
   const previous = turns.at(-1);
   const topics = topicList(text);
   const activeSensitive = sensitiveTopics(text, previous);
@@ -180,26 +180,15 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   const references = picked.map(part => part.story
     ? '【跑团存档引文】\n' + JSON.stringify({ 出处: part.title, 原文: part.text, ...(part.cards?.length ? { 角色梗概: part.cards } : {}) })
     : `【${part.title}】\n${part.text}`).join('\n\n');
-  const sections = [];
-  if (snapshot) sections.push('【近期脉络】\n' + snapshot);
-  if (historyRecall?.text) sections.push(historyRecall.text);
-  if (storyParts.length && storyTitle) sections.push(`以下是你们之前玩的跑团《${storyTitle.slice(0, 60)}》里的内容`);
-  if (references) sections.push('【按需背景参考】\n' + references);
-
-  const history = [];
-  let characters = text.length;
-  for (const turn of turns.slice(-30).reverse()) {
-    if (turn.excludeContext || (turn.sensitiveTopics || []).some(topic => !activeSensitive.includes(topic))) continue;
-    const reply = recentReply(turn);
-    if (reply?.status !== 'done' || !reply.text) continue;
-    const size = turn.text.length + reply.text.length;
-    if (characters + size > 26_000) break;
-    characters += size;
-    history.unshift({ role: 'user', content: turn.text }, { role: 'assistant', content: reply.text });
-  }
+  const referenceSections = [];
+  if (historyRecall?.text) referenceSections.push(historyRecall.text);
+  if (storyParts.length && storyTitle) referenceSections.push(`以下是你们之前玩的跑团《${storyTitle.slice(0, 60)}》里的内容`);
+  if (references) referenceSections.push('【按需背景参考】\n' + references);
+  const sections = snapshot ? ['【近期脉络】\n' + snapshot, ...referenceSections] : referenceSections;
   const currentMessage = sections.length
     ? `<turn_references>\n${sections.join('\n\n').replace(/<(?=\/?turn_references\b)/gi, '&lt;')}\n</turn_references>\n\n${text}` : text;
-  return { system: prefix, cachePrefix: prefix, messages: [...history, { role: 'user', content: currentMessage }],
+  const context = { system: prefix, cachePrefix: prefix, messages: [{ role: 'user', content: currentMessage }],
+    recallText: referenceSections.join('\n\n'),
     activeSensitive, used: [...picked.map(({ key, title, topic, manual, story, cards }) => ({ key, title,
       ...(topic ? { topic: manual ? 'manual' : 'automatic' } : {}), ...(story ? { story: true } : {}),
       ...(cards?.length ? { characters: cards.map(card => card.角色) } : {}) })),
@@ -207,4 +196,5 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
         key: 'chat-history/' + id, title: day || '日期未知', chatHistory: true,
       }))], contextKey: key,
     always: stable.map(({ key, title }) => ({ key, title })) };
+  return prepareOnly ? context : withChatWindow(context, turns, windowOptions);
 }
