@@ -3,9 +3,10 @@ import { normalizeUsage } from './cost.js';
 import { db } from './db.js';
 import { activeChatReply } from './deeptalk-window.js';
 import { canCheckFlexTools } from './flex-tool-check.js';
-import { LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, memoryFingerprint,
+import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, memoryFingerprint,
   memoryFingerprintTerms } from './long-term-memory-data.js';
-import { localNow, longTermMemoryFromValues, readLongTermMemory } from './long-term-memory.js';
+import { localNow, longTermMemoryFromValues, readLongTermForRecall, readLongTermMemory } from './long-term-memory.js';
+import { canAutoUseLongTerm, fitLongTermAlways } from './long-term-memory-recall.js';
 import { COMMIT_MEMORY, LONG_TERM_WRITE_KIND, PROPOSE_MEMORY, WRITE_RULES, eligibleLongTermText,
   estimateWriterInput, forbidsAutoMemory, longTermWriteLimits } from './long-term-write-rules.js';
 import { getRelay } from './relay.js';
@@ -17,8 +18,6 @@ const turnKey = id => 'deeptalk.v1.turn.' + id;
 const deadlineMs = 60_000;
 const summaryBudget = 1500;
 const safeText = (value, limit) => typeof value === 'string' && value.trim().length <= limit ? value.trim() : '';
-const visibleEntry = row => row.status === 'active' && row.injection_mode !== 'manual_only' &&
-  !row.sensitiveTopics?.length && !row.legacy?.sensitiveTopics?.length && !row.legacy?.excludedSource;
 
 function overlap(a, b) {
   const terms = new Set(b);
@@ -38,7 +37,7 @@ function tombstoneMatches(tombstones, content, tags) {
 }
 
 function summary(entries, proposals) {
-  const active = entries.filter(visibleEntry);
+  const active = entries.filter(canAutoUseLongTerm);
   const pack = row => ({ id: row.id, content: row.content });
   if (estimateWriterInput(active.map(pack)) <= summaryBudget) return active.map(pack);
   const clues = memoryFingerprintTerms(proposals.map(row => row.content).join(' '));
@@ -130,7 +129,7 @@ async function commitMemory(original, replyId, decisions, signal, report) {
         (!proposal.allowRestore && (tombstoneMatches(tombstones, proposal.content, proposal.tags) ||
           tombstoneMatches(tombstones, content, proposal.tags)))) continue;
       const current = target && entries.find(row => row.id === target.id);
-      if (target && (!current || !visibleEntry(current))) continue;
+      if (target && (!current || !canAutoUseLongTerm(current))) continue;
       const now = localNow();
       const { content: _draft, id: _proposalId, allowRestore: _allowRestore, ...metadata } = proposal;
       const row = { ...metadata, id: uid(), content, created_at: now, updated_at: now, source_turn_ids: [turn.id],
@@ -144,9 +143,10 @@ async function commitMemory(original, replyId, decisions, signal, report) {
       }
       if (current && (current.content !== target.content || current.updated_at !== target.updated_at)) continue;
       if (operation === 'MERGE') row.source_turn_ids = [...new Set([...(current.source_turn_ids || []), turn.id])];
-      if (current) entries = entries.map(item => item === current ? { ...item, status: 'superseded', auto_superseded: true,
+      if (current) entries = entries.map(item => item === current ? { ...item, status: 'superseded',
         superseded_reason: operation === 'MERGE' ? 'merged' : 'outdated', replaced_by_id: row.id, updated_at: now } : item);
-      entries = [...entries, { ...row, status: 'active', user_edited: false, user_locked: false }];
+      const record = { ...row, status: 'active', user_edited: false, user_locked: false };
+      entries = [...entries, fitLongTermAlways(entries, record, values[SETTINGS_KEY])];
       changed.push({ id: row.id, operation });
     }
     const result = { ...report, status: changed.length ? 'saved' : candidates.length ? 'pending' : 'no_change', changed, candidates };
@@ -242,7 +242,9 @@ export async function runLongTermWriter({ turn, conn, history, foreground, repor
               !duplicate(state.entries, proposal.content)) proposals.set(call.id, proposal);
         }
         if (proposals.size) {
-          const active = summary(state.entries, [...proposals.values()]);
+          const legacy = await db.kvGet(LEGACY_MEMORY_KEY, {});
+          const { longTerm } = await readLongTermForRecall(legacy, state);
+          const active = summary(longTerm, [...proposals.values()]);
           const targets = new Map(state.entries.filter(row => active.some(item => item.id === row.id)).map(row => [row.id, row]));
           const toolMessages = [{ role: 'assistant', content: null, tool_calls: calls.map(call => call.wire) },
             ...calls.map(({ id }, i) => ({ role: 'tool', tool_call_id: id, content: JSON.stringify({

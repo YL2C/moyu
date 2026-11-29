@@ -2,6 +2,7 @@ import { db } from '../db.js';
 import { readLongTermMemory } from '../long-term-memory.js';
 import { longTermWriteLimits } from '../long-term-write-rules.js';
 import { longTermMemoryPanel } from './long-term-memory.js';
+import { LONG_TERM_ALWAYS_LIMIT, longTermAlwaysLimit } from '../long-term-memory-recall.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { estimateMemoryBackfill } from '../deeptalk-memory.js';
 import { chatInputBudget, chatMinRounds, MAX_CHAT_ROUNDS } from '../deeptalk-window.js';
@@ -51,8 +52,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
         const data = await deepTalkMemory();
         if (token === request) drawMemories(data);
       } else if (tab === 'long-term') {
-        const data = await readLongTermMemory();
-        if (token === request) content.replaceChildren(longTermMemoryPanel(data, { onCarry, onClose: panel.close }));
+        const [data, settings] = await Promise.all([readLongTermMemory(), deepTalkSettings()]);
+        if (token === request) content.replaceChildren(longTermMemoryPanel(data, { onCarry, onClose: panel.close, settings }));
       } else {
         const [settings, connections, stories] = await Promise.all([deepTalkSettings(), deepTalkConnections(), db.all('stories')]);
         if (token === request) drawSettings(settings, connections, stories);
@@ -300,6 +301,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     const writeInput = el('input', { type: 'number', min: '1000', max: '80000', step: '1', required: true });
     writeRequests.value = writerLimits.requests;
     writeInput.value = writerLimits.input;
+    const alwaysBudget = el('input', { type: 'number', min: '0', max: String(LONG_TERM_ALWAYS_LIMIT), step: '1', required: true });
+    alwaysBudget.value = longTermAlwaysLimit(settings);
     const scope = el('select', { 'aria-label': '跑团检索范围' },
       el('option', { value: 'all' }, '全部故事'), el('option', { value: 'selected' }, '仅所选故事'));
     scope.value = settings.storyRecallScope === 'selected' ? 'selected' : 'all';
@@ -332,11 +335,12 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     const save = async () => {
       if (!inputBudget.reportValidity() || !contextMinimum.reportValidity()) throw new Error('请检查输入预算和保底轮数。');
       if (!writeRequests.reportValidity() || !writeInput.reportValidity()) throw new Error('请检查本轮请求和累计输入上限。');
+      if (!alwaysBudget.reportValidity()) throw new Error('请检查长期记忆常驻额度。');
       return saveDeepTalkSettings({ memoryConnectionId: select.value,
         autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
         autoStoryRecall: storyRecall.checked, autoSearchMemory: searchMemory.checked,
         autoWriteLongTermMemory: autoWrite.checked, longTermWriteRequests: Number(writeRequests.value),
-        longTermWriteInputTokens: Number(writeInput.value),
+        longTermWriteInputTokens: Number(writeInput.value), longTermAlwaysTokens: Number(alwaysBudget.value),
         inputTokenBudget: Number(inputBudget.value), minContextRounds: Number(contextMinimum.value),
         storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
     };
@@ -393,10 +397,11 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     stopIndexWatch = () => window.removeEventListener('moyu:story-index-status', showIndexStatus);
     showIndexStatus();
     content.replaceChildren(
-      el('label', { class: 'deeptalk-check' }, searchMemory, '允许 5.6 Flex 自主检索日常聊天'),
-      el('p', { class: 'deeptalk-subtle' }, '直连流式时，模型可按需查一轮本机旧聊天。调用后会多发一次作答请求。'),
+      el('label', { class: 'deeptalk-check' }, searchMemory, '允许 5.6 Flex 自主检索日常聊天与长期记忆'),
+      el('p', { class: 'deeptalk-subtle' }, '直连流式时，模型可按需查找本机旧聊天和长期动态记忆。调用后会多发一次作答请求。'),
       el('label', { class: 'deeptalk-check' }, autoWrite, '自动写入长期记忆'),
-      el('p', { class: 'deeptalk-subtle' }, '5.6 Flex 直连流式回复完成后，按需判断是否保存。压测期间，新条目可在长期动态记忆库查看。'),
+      el('p', { class: 'deeptalk-subtle' }, '5.6 Flex 直连流式回复完成后，按需判断是否保存。'),
+      el('label', { class: 'deeptalk-field' }, '长期记忆常驻额度（Token）', alwaysBudget),
       el('label', { class: 'deeptalk-field' }, '单轮主模型请求上限', writeRequests),
       el('label', { class: 'deeptalk-field' }, '单轮主模型累计输入上限（Token）', writeInput),
       el('label', { class: 'deeptalk-field' }, '单轮输入目标（Token）', inputBudget),

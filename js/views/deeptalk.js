@@ -342,7 +342,12 @@ export async function render(root) {
         if (overTarget || actual > targetTokens) panel.body.append(el('p', { class: 'deeptalk-reply-status' }, overTarget
           ? '本轮输入超过目标预算，保留了可发送的完整问答。' : '接口实报输入超过目标预算。'));
       }
-      const groups = [['常驻原文', preview?.always], ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory)]];
+      const groups = [['常驻原文', preview?.always?.filter(part => !part.longTerm)],
+        ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory && !part.longTerm)]];
+      if (preview?.longTermInput > 0) groups.push([`长期动态记忆 · 约 ${preview.longTermInput} Token`, [
+        ...(preview.always || []).filter(part => part.longTerm).map(part => ({ ...part, title: '常驻 · ' + part.title })),
+        ...used.filter(part => part.longTerm),
+      ]]);
       if (!text) {
         groups.push(['专题联想', used.filter(part => part.topic === 'automatic' && !part.story)]);
       }
@@ -364,9 +369,11 @@ export async function render(root) {
       }
       if (preview?.memorySearch) {
         const search = preview.memorySearch;
-        const status = { hit: `命中 ${search.count} 处旧聊天`, miss: '没有找到匹配的旧聊天',
+        const matches = [search.count > 0 && `${search.count} 处旧聊天`,
+          search.longTermCount > 0 && `${search.longTermCount} 条长期记忆`].filter(Boolean).join('、');
+        const status = { hit: '命中 ' + matches, miss: '没有找到匹配的旧聊天或长期记忆',
           not_used: '模型本轮未调用', invalid: '模型返回了不可执行的调用',
-          failed: '读取旧聊天失败', unavailable: '线路未接受工具请求，已切回普通作答' };
+          failed: '读取记忆失败', unavailable: '线路未接受工具请求，已切回普通作答' };
         panel.body.append(el('h3', {}, '模型自主检索'),
           el('p', { class: 'deeptalk-subtle' }, [status[search.status], search.followFailed && '后续作答未完成'].filter(Boolean).join(' · ')));
       }
