@@ -1,4 +1,5 @@
 import { db } from '../db.js';
+import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { el, sheet, pickRawFile, toast, promptText } from '../util.js';
 import { connLabel, go } from '../state.js';
 import { MATERIAL_SLOTS, MATERIAL_LABELS, TOPIC_SLOTS, MATERIAL_MAX_BYTES, RECALL_LABELS,
@@ -227,23 +228,36 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
     const indexStatus = el('p', { class: 'deeptalk-subtle', role: 'status', 'aria-live': 'polite' });
     let requested = false;
+    let mode = '';
     const refreshIndex = button('立即生成／刷新索引', async () => {
       if (!storyRecall.checked || !select.value) return toast('请启用跑团自动联想并选择整理 API');
       refreshIndex.disabled = requested = true;
       try { await save(); refreshStoryIndexesNow(); }
       catch (error) { refreshIndex.disabled = requested = false; toast(error.message); }
     });
+    const changeMode = button('一键回退到薄卡', async () => {
+      changeMode.disabled = true;
+      try {
+        await setStoryIndexMode(mode === 'thin' ? 'thick' : 'thin');
+        mode = await storyIndexMode();
+        showIndexStatus();
+        toast(mode === 'thin' ? '已切回备份薄卡' : '已切回五栏厚卡');
+      } catch (error) { toast(error.message || '切换索引失败'); }
+      finally { changeMode.disabled = false; }
+    }, { disabled: true });
+    void storyIndexMode().then(value => { mode = value; changeMode.disabled = false; showIndexStatus(); }).catch(() => {});
     const showIndexStatus = () => {
       const state = storyIndexMaintenanceStatus();
-      const phases = { waiting: '等待处理', busy: '等待当前聊天完成', running: '正在生成', done: '本批已处理',
+      const phases = { waiting: '等待处理', busy: '等待当前聊天完成', running: '正在生成', done: '本批已处理', thin: '正在使用备份薄卡',
         no_connection: '请先选择整理 API', off: '跑团自动联想已关闭', error: '索引队列出错' };
+      changeMode.textContent = mode === 'thin' ? '切回五栏厚卡' : '一键回退到薄卡';
       indexStatus.textContent = state ? [
-        state.total > 0 && `故事索引已生成 ${state.ready}/${state.total}`, phases[state.phase],
+        state.total > 0 && `${mode === 'thin' ? '已生成薄卡' : '已生成厚卡'} ${state.ready}/${state.total}`, phases[state.phase],
         state.pending > 0 && `剩余 ${state.pending} 本`,
         state.errors?.length > 0 && `${state.errors.length} 本未完成 · ${state.errors[0]}`,
       ].filter(Boolean).join(' · ') : '可以手动开始生成故事索引。';
-      if (['done', 'no_connection', 'off', 'error'].includes(state?.phase)) requested = false;
-      refreshIndex.disabled = requested;
+      if (['done', 'thin', 'no_connection', 'off', 'error'].includes(state?.phase)) requested = false;
+      refreshIndex.disabled = requested || mode === 'thin';
     };
     window.addEventListener('moyu:story-index-status', showIndexStatus);
     stopIndexWatch = () => window.removeEventListener('moyu:story-index-status', showIndexStatus);
@@ -256,7 +270,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       el('label', { class: 'deeptalk-check' }, topics, '专题自动联想'),
       el('label', { class: 'deeptalk-check' }, storyRecall, '跑团自动联想'),
       storyControls,
-      el('div', { class: 'deeptalk-panel-actions' }, refreshIndex), indexStatus,
+      el('div', { class: 'deeptalk-panel-actions' }, refreshIndex, changeMode), indexStatus,
       el('p', { class: 'deeptalk-subtle' }, '使用所选 API 更新索引、定位故事和辅助选段。定位后唯一命中的角色卡或设定会直接送给聊天模型。'),
       el('div', { class: 'deeptalk-panel-actions' },
         button('保存设置', async () => { try { await save(); toast('日常记忆设置已保存'); } catch (error) { toast(error.message); } }),

@@ -9,7 +9,7 @@ import { packToggle, importFlow } from './packs-ui.js';
 import { rulePanel, editRuleModule } from './rules-ui.js';
 import { openWordImport } from './word-import.js';
 import { undoWordImport } from '../rules.js';
-import { readStoryIndex, saveStoryIndexNotes, STORY_INDEX_LIMIT } from '../deeptalk-story-index.js';
+import { readStoryIndex, saveStoryIndexNotes, STORY_INDEX_LIMIT, STORY_INDEX_FIELDS, STORY_INDEX_FIELD_LIMIT } from '../deeptalk-story-index.js';
 
 function sw(checked, onchange) {
   const input = el('input', { type: 'checkbox', onchange: () => onchange(input.checked) });
@@ -93,12 +93,24 @@ export async function render(root, { id, tab = 'setting' }) {
     try {
       const index = await readStoryIndex(story);
       const panel = sheet({ title: '聊天检索索引' });
-      const notes = el('textarea', { 'aria-label': '补充检索词', placeholder: '例如某个称号、外号或旧剧情关键词' });
+      const notes = el('textarea', { 'aria-label': '补充检索词', readonly: index.mode === 'thin', placeholder: '例如某个称号、外号或旧剧情关键词' });
       notes.value = index.manual;
-      const help = el('div', { class: 'hint' }, `补充词优先用于定书。索引最多 ${STORY_INDEX_LIMIT} 字，留空可恢复自动索引。`);
-      panel.body.append(el('p', { class: 'hint' }, index.state === 'ready' ? '当前索引' : '当前索引 · 本机生成'),
-        el('p', { text: index.text }),
-        el('div', { class: 'field' }, el('label', {}, '补充检索词'), notes, help));
+      const edits = {};
+      const fields = Object.entries(STORY_INDEX_FIELDS).map(([key, title]) => {
+        const manual = el('input', { type: 'checkbox', checked: Object.hasOwn(index.manualFields, key) });
+        const input = el('textarea', { 'aria-label': title, maxlength: STORY_INDEX_FIELD_LIMIT,
+          oninput: () => { manual.checked = true; } });
+        input.value = index.fields[key] || '';
+        manual.addEventListener('change', () => { if (!manual.checked) input.value = index.automaticFields[key] || ''; });
+        edits[key] = { manual, input };
+        return el('div', { class: 'field' }, el('label', {}, title), input,
+          el('label', {}, manual, ' 保留手动内容'));
+      });
+      panel.body.append(el('p', { class: 'hint' }, index.mode === 'thin' ? '当前使用备份薄卡'
+        : index.state === 'ready' ? '当前使用五栏厚卡' : '厚卡待生成 · 暂用薄卡'),
+        index.error && el('p', { class: 'hint', text: index.error }),
+        ...(index.mode === 'thin' ? [el('p', { text: index.text })] : fields),
+        el('div', { class: 'field' }, el('label', {}, '补充检索词'), notes));
       const save = el('button', { class: 'btn primary', onclick: async () => {
         if (Array.from(notes.value.trim()).length > STORY_INDEX_LIMIT) {
           toast(`补充检索词最多 ${STORY_INDEX_LIMIT} 字`);
@@ -106,7 +118,9 @@ export async function render(root, { id, tab = 'setting' }) {
         }
         save.disabled = true;
         try {
-          await saveStoryIndexNotes(id, notes.value);
+          const manualFields = Object.fromEntries(Object.entries(edits)
+            .filter(([, item]) => item.manual.checked).map(([key, item]) => [key, item.input.value]));
+          await saveStoryIndexNotes(id, notes.value, manualFields);
           panel.close();
           toast('已保存');
         } catch (error) {
@@ -114,7 +128,8 @@ export async function render(root, { id, tab = 'setting' }) {
           save.disabled = false;
         }
       } }, '保存');
-      panel.foot.append(el('button', { class: 'btn ghost', onclick: panel.close }, '关闭'), save);
+      panel.foot.append(el('button', { class: 'btn ghost', onclick: panel.close }, '关闭'));
+      if (index.mode !== 'thin') panel.foot.append(save);
     } catch (error) {
       toast(error.message || '无法读取索引');
     }

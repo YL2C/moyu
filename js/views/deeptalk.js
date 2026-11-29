@@ -333,6 +333,7 @@ export async function render(root) {
           Number.isInteger(routing?.rawMatches) && `原文限定词候选 ${routing.rawMatches} 本`,
           routing?.total > 0 && `故事索引已生成 ${routing.ready}/${routing.total}`,
           routing && `语义定书 · ${routingLabels[routing.semanticStatus]}${Number.isFinite(routing.semanticMs) ? ' · ' + seconds(routing.semanticMs) : ''}`,
+          routing?.usage && `路由用量 · 入 ${routing.usage.input} · 出 ${routing.usage.output}${routing.usage.cacheReported ? ' · 命中 ' + routing.usage.cached : ''}${routing.usage.est ? ' · 估算' : ''}`,
           Number.isFinite(routing?.scanMs) && `本机查原文 ${seconds(routing.scanMs)}`,
           details && `${details.scope === 'all' ? '全部故事' : '仅所选故事'} · 范围内 ${details.searched}/${details.total} 个故事`,
           details?.scanned != null && details.scanned < details.searched && `已扫描 ${details.scanned}/${details.searched} 个故事`,
@@ -341,7 +342,7 @@ export async function render(root) {
           preview.storyClarification?.join('、'), preview.storyMayExpand && '发送后，小助手可尝试用相关词补查。',
           Number.isFinite(preview.storyRecallMs) && `本轮检索 ${(preview.storyRecallMs / 1000).toFixed(1)} 秒`,
           preview.storyRoute && `锁定故事《${preview.storyRoute.title}》 · ${{ title: '明确书名', entity: '本机直接命中',
-            continuation: '上文承接', semantic: '语义命中', qualifier: '原文限定词命中' }[preview.storyRoute.method] || '跑团检索'}`,
+            combination: '人物组合命中', continuation: '上文承接', semantic: '语义命中', qualifier: '原文限定词命中' }[preview.storyRoute.method] || '跑团检索'}`,
           preview.appVersion && `${text ? '当前版本' : '该回复使用的版本'} ${preview.appVersion}`];
         panel.body.append(...notes.filter(Boolean).map(note => el('p', { class: 'deeptalk-subtle' }, note)));
         if (['off', 'outside_scope', 'empty_scope', 'no_helper'].includes(lookupStatus))

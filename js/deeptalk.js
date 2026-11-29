@@ -332,10 +332,11 @@ export function startStoryIndexMaintenance(isBusy) {
       const deadline = new Promise(resolve => { timer = setTimeout(() => { controller.abort('timeout'); resolve({ error: '辅助模型生成超时' }); }, 35_000); });
       try {
         const answer = await Promise.race([askTopicAssistant(connection, context, controller.signal,
-          { kind: STORY_INDEX_KIND, maxTokens: 1200 }), deadline]);
+          { kind: STORY_INDEX_KIND, maxTokens: 2000 }), deadline]);
         const details = { empty: '辅助模型没有输出正文', auth: '辅助接口鉴权失败', ratelimit: '辅助接口请求限流' };
         return answer.text || { error: answer.error || details[answer.errorKind] || (answer.status === 'invalid'
-          ? '辅助模型没有返回可用索引' : '辅助接口请求失败') };
+          ? '辅助模型没有返回可用索引' : '辅助接口请求失败'),
+          retryable: !['ratelimit', 'auth', 'blocked'].includes(answer.errorKind) };
       } finally { clearTimeout(timer); }
     },
   });
@@ -357,8 +358,8 @@ function storyRecallSkip(text, previous, manualKeys) {
 }
 
 function emptyStoryLookupStatus(lookup) {
-  if (lookup.failed) return 'failed';
   if (lookup.skipped) return 'skipped';
+  if (lookup.failed) return 'failed';
   if (lookup.clarify || lookup.ambiguous) return 'ambiguous';
   if (lookup.details?.outsideCardCount) return 'outside_scope';
   if (lookup.details?.searched === 0) return 'empty_scope';

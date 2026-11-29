@@ -13,7 +13,7 @@ import { deepTalkMaterials, deepTalkMemory, deepTalkRequestPreview, generateDeep
 import { organizeDeepTalk } from '../js/deeptalk-memory.js';
 import { findChatStoryReferences } from '../js/deeptalk-story-recall.js';
 import { readTopicChoices } from '../js/deeptalk-topics.js';
-import { maintainStoryIndexes, readStoryRoute, readStoryIndex, refreshStoryIndex, readStoryIndexes, planStoryRoute, storyRouteInput, storyRouteHints, saveStoryIndexNotes, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
+import { maintainStoryIndexes, readStoryRoute, readStoryIndex, refreshStoryIndex, readStoryIndexes, planStoryRoute, storyRouteInput, storyRouteHints, saveStoryIndexNotes, setStoryIndexMode, STORY_INDEX_PREFIX } from '../js/deeptalk-story-index.js';
 import { captureVaultRecords, matchesVaultScope } from '../js/vault-data.js';
 import { normalizeUsage, computeCost } from '../js/cost.js';
 
@@ -933,6 +933,9 @@ test('望舒朔原句允许自然选段，解析失败仅带唯一角色卡，�
   assert.ok(!ambiguous.refs.some(ref => ref.story));
 });
 
+const thickFields = (distinction, extra = {}) => ({ distinction, aliases: '', setting: '', relations: '', recent: '', ...extra });
+const thickCard = (distinction, extra) => JSON.stringify(thickFields(distinction, extra));
+
 test('语义定书后唯一角色卡直送，承接同名角色，切书和回到日常都会更新范围', async t => {
   const first = { id: 'route-first', title: '南岚春日', headId: 'route-first-scene',
     protagonist: { name: '兰瓷', note: '合租房间里的摄影师。' },
@@ -942,7 +945,7 @@ test('语义定书后唯一角色卡直送，承接同名角色，切书和回�
   await db.putMany('stories', [first, second]);
   await db.put('nodes', { id: first.headId, storyId: first.id, role: 'assistant', status: 'done',
     text: '# 合租\n\n兰瓷当时坐在窗边，想着应该把合租合同放在哪里。' });
-  await refreshStoryIndex(first.id, async () => '{"card":"南岚春日 · 民俗AU。望舒朔是掌星神使家的长子，兰瓷摄影师，南岚求职和合租。"}');
+  await refreshStoryIndex(first.id, async () => thickCard('南岚春日 · 民俗AU。望舒朔是掌星神使家的长子，兰瓷摄影师，南岚求职和合租。'));
   await db.kvSet('deeptalk.v1.thread', []);
   await saveDeepTalkSettings({ connectionId: 'standard', memoryConnectionId: 'archivist', autoStoryRecall: true,
     autoTopics: false, storyRecallScope: 'selected', storyRecallIds: [first.id, second.id] });
@@ -1010,7 +1013,7 @@ test('索引增量更新按故事去重，手动补充保留，索引进入加�
   const requests = [];
   const generate = async ({ messages }) => {
     requests.push(messages[0].content);
-    return JSON.stringify({ card: requests.length === 3 ? '银灯记事 · 景凌、照夜，第二章失踪。' : '银灯记事 · 景凌、照夜，夜巡。'.repeat(18) });
+    return thickCard(requests.length === 3 ? '银灯记事 · 景凌、照夜，第二章失踪。' : '银灯记事 · 景凌、照夜，夜巡。'.repeat(18));
   };
   await refreshStoryIndex(story.id, generate);
   await refreshStoryIndex(other.id, generate);
@@ -1028,7 +1031,7 @@ test('索引增量更新按故事去重，手动补充保留，索引进入加�
   assert.equal(requests.length, 3);
   assert.match(requests[2], /灯笼失踪/u);
   const index = await readStoryIndex(story);
-  assert.match(index.text, /巡夜人.*第二章失踪/u);
+  assert.match(index.text, /第二章失踪.*巡夜人/u);
   const row = (await captureVaultRecords()).find(row => row.key === STORY_INDEX_PREFIX + story.id);
   assert.equal(matchesVaultScope(row, 'story'), true);
   assert.equal(matchesVaultScope(row, 'chat'), false);
@@ -1048,7 +1051,7 @@ test('同名主角按原文限定词定书，索引遗漏时仍引用世界设�
     text: '# 落脚\n\n林舟毕业以后留在新城找工作，准备与旧同事合租。' });
   // A complete generated index can omit the only clue. Neither test may depend on a digest containing it.
   for (const story of scope) {
-    await db.kvSet(STORY_INDEX_PREFIX + story.id, { schema: 1, state: 'ready', text: story.title + ' · 林舟。' });
+    await db.kvSet(STORY_INDEX_PREFIX + story.id, { schema: 1, state: 'ready', fields: thickFields('林舟。') });
   }
   await saveDeepTalkSettings({ connectionId: 'standard', memoryConnectionId: 'archivist', autoStoryRecall: true,
     autoTopics: false, storyRecallScope: 'selected', storyRecallIds: scope.map(story => story.id) });
@@ -1127,7 +1130,8 @@ test('索引队列逐本处理并报告问题，刷新能恢复失败卡', async
   let calls = 0;
   const worker = maintainStoryIndexes({ target, delay: 0,
     getSettings: async () => ({ enabled: true, connection: {}, allowed: new Set([id]) }),
-    generate: async () => ++calls === 1 ? { error: '辅助接口请求失败' } : '说明\n```json\n{"card":"测试索引 · 北方雪地"}\n```',
+    generate: async () => ++calls === 1 ? { error: '辅助接口请求失败', retryable: false }
+      : '说明\n```json\n' + thickCard('测试索引 · 北方雪地') + '\n```',
   });
   t.after(worker.stop);
   const done = () => new Promise(resolve => {
@@ -1165,4 +1169,47 @@ test('路由目录固定全量，人物组合和近期章节只进入动态线�
   assert.equal(a.system, a.cachePrefix);
   assert.deepEqual(JSON.parse(a.system.split('\n').at(-1)).map(([i]) => i), [1, 2]);
   assert.notEqual(a.messages[0].content, b.messages[0].content);
+});
+
+test('厚卡生成前整批保存薄卡，单卡重试，刷新保留手动栏并可切回薄卡', async t => {
+  const stories = [{ id: 'thick-a', title: '海灯', world: '港口镇' }, { id: 'thick-b', title: '冬港', world: '冰原' }];
+  await db.putMany('stories', stories);
+  const behavior = [];
+  for (const story of stories) {
+    await db.kvSet(STORY_INDEX_PREFIX + story.id, { schema: 1, state: 'ready',
+      text: story.title + '的原始薄卡', manual: '原有补充' });
+  }
+  const target = new EventTarget();
+  const worker = maintainStoryIndexes({ target, delay: 0,
+    getSettings: async () => ({ enabled: true, connection: {}, allowed: new Set(stories.map(story => story.id)) }),
+    generate: async (_connection, { messages }) => {
+      const title = messages[0].content.split('\n')[0];
+      behavior.push(title);
+      for (const story of stories) {
+        const saved = await db.kvGet(STORY_INDEX_PREFIX + story.id, {});
+        assert.deepEqual(saved.thinBackup, { text: story.title + '的原始薄卡', manual: '原有补充', state: 'ready' });
+      }
+      return behavior.length === 1 ? { error: '临时错误' } : thickCard(title + '的新索引', { aliases: '旧称号' });
+    },
+  });
+  t.after(async () => { worker.stop(); await setStoryIndexMode('thick'); });
+  await new Promise(resolve => target.addEventListener('moyu:story-index-status', () => {
+    if (worker.status().phase === 'done') resolve();
+  }));
+  assert.deepEqual(behavior, ['海灯', '冬港', '海灯']);
+  assert.equal(worker.status().ready, 2);
+  assert.deepEqual(worker.status().errors, []);
+
+  const [story] = stories;
+  await saveStoryIndexNotes(story.id, '新增补充', { aliases: '手动称号' });
+  await refreshStoryIndex(story.id, async () => thickCard('刷新后的区分点', { aliases: '候选称号' }), true);
+  let index = await readStoryIndex(story);
+  assert.match(index.text, /刷新后的区分点.*手动称号.*新增补充/u);
+  assert.equal(index.automaticFields.aliases, '旧称号');
+  await setStoryIndexMode('thin');
+  index = await readStoryIndex(story);
+  assert.match(index.text, /原有补充.*原始薄卡/u);
+  assert.doesNotMatch(index.text, /手动称号|刷新后的区分点/u);
+  await setStoryIndexMode('thick');
+  assert.match((await readStoryIndex(story)).text, /手动称号/u);
 });
