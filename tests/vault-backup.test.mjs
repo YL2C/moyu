@@ -13,6 +13,8 @@ import { cloudBackupControls } from '../js/views/cloud-backup.js';
 import { openEncryptedBackup, renderBackupStatus } from '../js/views/vault-backup.js';
 import { cloudBackupStatus, setCloudBackup, startCloudBackup } from '../js/cloud-backup.js';
 import { backupDatabase, db, readMigrationDatabase, replaceMigrationDatabase, vaultLocal } from '../js/db.js';
+import { LONG_TERM_KEYS } from '../js/long-term-memory-data.js';
+import { changeLongTermMemory, readLongTermMemory } from '../js/long-term-memory.js';
 import {
   activateVault, archiveLegacyVault, clearVaultSession, cloudVault, isVaultUnlocked,
   lockVault, previewVault, publishVaultRecords, readVaultItems, restoreFromVault, restoreVaultMaterial, rotateVaultPassword, uploadVaultBackup,
@@ -56,7 +58,8 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (init.body) {
       const body = JSON.parse(init.body);
-      for (const secret of ['/secret profile', '/secret story', '/secret discussion', 'private-api-key', 'relay-secret']) {
+      for (const secret of ['/secret profile', '/secret story', '/secret discussion', 'private-api-key', 'relay-secret',
+        'private-long-term-memory', 'private-pending-memory']) {
         assert.ok(!init.body.includes(secret));
       }
       if (url.endsWith('/vault/objects')) uploads.push(...body.objects);
@@ -77,6 +80,12 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   await db.kvSet('deeptalk.v1.turn.turn', { id: 'turn', replies: [{ id: 'reply', text: 'reply' }] });
   await db.kvSet('font1', new Blob([new Uint8Array([0, 128, 255])], { type: 'font/woff2' }));
   await db.kvSet('prefs', { theme: 'paper' });
+  await changeLongTermMemory(undefined, 'add', { content: 'private-long-term-memory', tags: '长期' });
+  await db.kvSet(LONG_TERM_KEYS[1], [{ id: 'p', content: 'private-pending-memory', tags: ['偏好'],
+    source_turn_ids: ['turn'], type: 'organizer_preference' }, { id: 'r', content: '以前拒绝的候选', tags: ['偏好'],
+    source_turn_ids: ['turn'], type: 'organizer_preference' }]);
+  await changeLongTermMemory('r', 'reject');
+  const savedLongTerm = await readLongTermMemory();
   const before = await readMigrationDatabase();
   const password = 'a long password saved in the phone';
   const profile = await activateVault(config, { password, remember: true, create: true });
@@ -142,6 +151,7 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   assert.equal((await db.kvGet('deeptalk.v1.materials')).profile.editions[0].text, 'version');
   assert.equal((await db.kvGet('deeptalk.v1.materials')).fitness.original.text, 'edited');
   assert.equal((await db.kvGet('deeptalk.v1.memory')).items[0].text, 'memory');
+  assert.deepEqual(await readLongTermMemory(), savedLongTerm);
   assert.equal((await db.kvGet('disc.test')).messages[0].content, '/secret discussion');
   assert.equal((await db.kvGet('prefs')).theme, 'paper');
   assert.deepEqual([...new Uint8Array(await (await db.kvGet('font1')).arrayBuffer())], [0, 128, 255]);
@@ -207,6 +217,7 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
     return !!initial;
   });
   await db.kvSet('deeptalk.v1.memory', { entries: [{ id: 'memory', text: 'edited-memory' }] });
+  await changeLongTermMemory('p', 'reject');
   await wait(() => cloudBackupStatus().then(state => state.waiting));
   await wait(async () => {
     const state = await cloudBackupStatus();
@@ -217,5 +228,10 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   const readMemory = snapshot => readVaultItems(config, snapshot, { store: 'kv', keys: ['deeptalk.v1.memory'] });
   assert.equal((await readMemory(initial))[0].value.items[0].text, 'memory');
   assert.equal((await readMemory(latest))[0].value.entries[0].text, 'edited-memory');
+  const latestLongTerm = await readVaultItems(config, latest, { store: 'kv', keys: LONG_TERM_KEYS });
+  assert.deepEqual(new Map(latestLongTerm.map(item => [item.key, item.value])),
+    new Map(await Promise.all(LONG_TERM_KEYS.map(async key => [key, await db.kvGet(key)]))));
+  await restoreFromVault(config, second, 'chat');
+  assert.ok(!(await readLongTermMemory()).pending.some(item => item.id === 'p'));
   await setCloudBackup({ enabled: false });
 });

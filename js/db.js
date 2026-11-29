@@ -4,6 +4,7 @@
 import { toast, uid } from './util.js';
 import { DB_NAME } from './personal.js';
 import { BACKUP_STORES, BACKUP_META, BACKUP_QUEUE, upgradeBackup, backupChanged, queueChange, trackBackup, CHAT_THREAD, CHAT_TURN, isChatBackupKey, queueChatChange, portableChatValue } from './backup-store.js';
+import { LONG_TERM_KEYS, mergeLongTermRecords } from './long-term-memory-data.js';
 
 const DB_VER = 3;
 export const CHAT_ORGANIZE_JOB = 'local.chatOrganizeJob';
@@ -267,7 +268,7 @@ export async function readMigrationDatabase() {
   });
 }
 
-export async function replaceMigrationDatabase(stores) {
+export async function replaceMigrationDatabase(stores, { mergeLongTermMemory = false } = {}) {
   const database = await open();
   return new Promise((resolve, reject) => {
     const tx = database.transaction([...MIGRATION_STORES, BACKUP_META, BACKUP_QUEUE], 'readwrite');
@@ -295,6 +296,22 @@ export async function replaceMigrationDatabase(stores) {
         if (name === 'kv') {
           const previous = store.getAllKeys();
           previous.onsuccess = () => queueChatReplacement(tx, previous.result, stores.kv);
+          if (mergeLongTermMemory) {
+            const incoming = new Map(stores.kv);
+            const reads = LONG_TERM_KEYS.map(key => [key, store.get(key)]);
+            // Queue the merge before releasing the transaction so a local write cannot race the restore.
+            reads.at(-1)[1].onsuccess = () => {
+              try {
+                const local = new Map(reads.map(([key, request]) => [key, request.result]));
+                if (LONG_TERM_KEYS.some(key => local.get(key) !== undefined || incoming.has(key))) {
+                  for (const [key, value] of mergeLongTermRecords(local, incoming)) store.put(value, key);
+                }
+              } catch (error) {
+                enqueueError = error;
+                tx.abort();
+              }
+            };
+          }
         }
         store.clear();
         if (name === 'kv') {

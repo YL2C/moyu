@@ -1,14 +1,16 @@
 import { db } from '../db.js';
+import { readLongTermMemory } from '../long-term-memory.js';
+import { longTermMemoryPanel } from './long-term-memory.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { estimateMemoryBackfill } from '../deeptalk-memory.js';
 import { chatInputBudget, chatMinRounds, MAX_CHAT_ROUNDS } from '../deeptalk-window.js';
-import { el, sheet, pickRawFile, toast, promptText } from '../util.js';
-import { memoryDay, shortMemoryDay, timelineGroups, TIMELINE_LIMIT } from '../deeptalk-timeline.js';
+import { el, sheet, pickRawFile, toast } from '../util.js';
+import { shortMemoryDay, timelineGroups, TIMELINE_LIMIT } from '../deeptalk-timeline.js';
 import { connLabel, go } from '../state.js';
 import { MATERIAL_SLOTS, MATERIAL_LABELS, TOPIC_SLOTS, MATERIAL_MAX_BYTES, RECALL_LABELS,
   parseMaterialPackage, parseTopicDocument, currentMaterial } from '../deeptalk-materials.js';
 import { deepTalkMaterials, deepTalkMemory, deepTalkSettings, deepTalkConnections, saveDeepTalkMaterials, saveMaterialEdit,
-  restoreMaterialEdition, reviseDeepTalkMemory, saveDeepTalkSettings, readDeepTalkTurn,
+  restoreMaterialEdition, saveDeepTalkSettings,
   refreshStoryIndexesNow, storyIndexMaintenanceStatus, changeMemoryTimeline, showLegacyMemory, searchDeepTalkMessages } from '../deeptalk.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
@@ -37,7 +39,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     stopHistorySearch();
     const token = ++request;
     tabs.hidden = false;
-    tabs.replaceChildren(...[['materials', '资料包'], ['memories', '聊天记忆'], ['settings', '整理设置']].map(([id, label]) =>
+    tabs.replaceChildren(...[['materials', '资料包'], ['memories', '聊天记忆'], ['long-term', '长期动态记忆'], ['settings', '整理设置']].map(([id, label]) =>
       button(label, () => void draw(id), { 'aria-pressed': String(tab === id) })));
     content.replaceChildren(el('div', { class: 'deeptalk-subtle' }, '读取中…'));
     try {
@@ -47,6 +49,9 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
       } else if (tab === 'memories') {
         const data = await deepTalkMemory();
         if (token === request) drawMemories(data);
+      } else if (tab === 'long-term') {
+        const data = await readLongTermMemory();
+        if (token === request) content.replaceChildren(longTermMemoryPanel(data, { onCarry, onClose: panel.close }));
       } else {
         const [settings, connections, stories] = await Promise.all([deepTalkSettings(), deepTalkConnections(), db.all('stories')]);
         if (token === request) drawSettings(settings, connections, stories);
@@ -167,12 +172,11 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
       el('div', {}, (Array.isArray(memory.snapshot) ? memory.snapshot : []).filter(Boolean)
         .map(item => el('div', { class: 'deeptalk-list-item' },
           el('span', { class: 'deeptalk-subtle' }, item.label), el('div', { class: 'deeptalk-quote' }, item.quote))));
-    const entries = (memory.entries || []).filter(item => ['active', 'candidate'].includes(item.status)).reverse();
     content.replaceChildren(...[historySearchPanel(), el('h3', {}, '近期脉络'),
       hasTimeline && el('p', { class: 'deeptalk-subtle' }, `首次迁移保留 ${memory.migratedTimelineCount} 条旧记忆`),
       memory.timelineMigrationFailed && el('p', { class: 'deeptalk-subtle', role: 'status' }, '迁移未完成，正在使用旧版记忆。重新打开可再试。'),
       toggle, timeline,
-      el('h3', {}, '长期记忆'), ...(entries.length ? entries.map(memoryCard) : [el('p', { class: 'deeptalk-subtle' }, '聊天里点「记住这条」，也可以从整理候选中保存。')])].filter(Boolean));
+      button('长期动态记忆', () => void draw('long-term'))].filter(Boolean));
   }
 
   function historySearchPanel() {
@@ -275,35 +279,6 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     search.addEventListener('input', drawResults);
     drawResults();
     return el('div', {}, el('p', { class: 'deeptalk-subtle' }, `每类展示 ${TIMELINE_LIMIT} 条，其余可在历史中查看。`), search, results);
-  }
-
-  function memoryCard(entry) {
-    const change = async patch => {
-      try { await reviseDeepTalkMemory(entry.id, patch); await draw('memories'); }
-      catch (error) { toast(error.message); }
-    };
-    return el('article', { class: 'deeptalk-list-item' },
-      el('div', { class: 'deeptalk-subtle' }, [entry.status === 'candidate' ? '待确认' : '已记住', entry.pinned && '已置顶',
-        entry.kind === 'preference' && '相处偏好', shortMemoryDay(entry.day || memoryDay(entry.at))].filter(Boolean).join(' · ')),
-      el('div', { class: 'deeptalk-quote' }, [entry.text, entry.meaning].filter(Boolean).join('｜')),
-      entry.text !== entry.quote && el('div', { class: 'deeptalk-subtle deeptalk-quote' }, `原话：${entry.quote}`),
-      el('div', { class: 'deeptalk-panel-actions' },
-        entry.status === 'candidate' && button('确认保存', () => change({ status: 'active' })),
-        entry.status === 'active' && button(entry.pinned ? '取消置顶' : '置顶', () => change({ pinned: !entry.pinned })),
-        entry.status === 'active' && button(entry.manualOnly ? '恢复按需' : '仅手动', () => change({ manualOnly: !entry.manualOnly })),
-        button('编辑', async () => {
-          const text = await promptText({ title: '编辑记忆', value: entry.text, multiline: true });
-          if (text?.trim()) await change({ text: text.trim().slice(0, 4000) });
-        }),
-        entry.status === 'active' && button('带入下一条', () => { onCarry('memory/' + entry.id, '手动记忆'); panel.close(); }),
-        button('来源', async () => {
-          const turn = await readDeepTalkTurn(entry.turnId);
-          const source = sheet({ title: '记忆来源' });
-          source.body.append(el('div', { class: 'deeptalk-quote' }, turn ? (entry.replyId && entry.origin === 'manual'
-            ? turn.replies.find(reply => reply.id === entry.replyId)?.text || entry.quote : turn.text) : entry.quote));
-          source.foot.append(button('关闭', source.close));
-        }),
-        button(entry.status === 'candidate' ? '忽略' : '删除', () => change({ status: 'deleted' }))));
   }
 
   function drawSettings(settings, connections, stories) {

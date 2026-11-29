@@ -147,7 +147,7 @@ export function portableValue(key, value, values) {
   return { ...value, messages };
 }
 
-export async function restoreMigration({ stores, local, files }) {
+export async function restoreMigration({ stores, local, files }, options) {
   const values = new Map(stores.kv);
   if (values.size !== stores.kv.length) throw new Error('迁移包包含重复的设置记录');
   for (const [key, file] of files) {
@@ -162,7 +162,7 @@ export async function restoreMigration({ stores, local, files }) {
     ...extra, versions: (extra.versions || []).map(portableChapter),
   }));
   const kv = [...values].map(([key, value]) => [key, portableValue(key, value, values)]);
-  await replaceMigrationDatabase({ ...stores, kv, nodes, extras });
+  await replaceMigrationDatabase({ ...stores, kv, nodes, extras }, options);
   try { window.dispatchEvent(new Event('moyu:story-index-refresh')); } catch {}
 
   try {

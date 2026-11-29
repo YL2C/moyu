@@ -1,4 +1,5 @@
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
+import { readLongTermMemory, memoryForExistingPrompt } from './long-term-memory.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
 import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
 import { cancelRelayJob, getRelay } from './relay.js';
@@ -120,7 +121,9 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
 }
 
 async function prepareChatWindow({ thread, history, settings, conn, at, idleAllowed, signal, ...options }) {
-  const context = buildDeepTalkContext({ ...options, turns: history, prepareOnly: true });
+  const state = await readLongTermMemory().catch(() => null);
+  const memory = state ? memoryForExistingPrompt(options.memory, state, options.manualKeys) : { ...options.memory, entries: [] };
+  const context = buildDeepTalkContext({ ...options, memory, turns: history, prepareOnly: true });
   const known = memorySourceIds(options.memory);
   const earlier = [];
   let pendingOutside = 0;

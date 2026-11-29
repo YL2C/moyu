@@ -2,6 +2,7 @@ import { MIGRATION_STORES, readMigrationDatabase } from './db.js';
 import { localEntries, portableChapter, portableValue, restoreMigration } from './migration.js';
 import { jsonBytes, readJson, toBase64 } from './vault-crypto.js';
 import { STORY_INDEX_PREFIX } from './deeptalk-story-index.js';
+import { readLongTermMemory } from './long-term-memory.js';
 
 const MATERIALS = 'deeptalk.v1.materials';
 const scopeOf = (store, key) => {
@@ -136,5 +137,8 @@ export async function restoreVaultRecords(rows, scope) {
       else relay[1].on = false;
     }
   }
-  await restoreMigration({ stores, local, files });
+  const restoringChat = scope === 'chat' || scope === 'all';
+  if (restoringChat) await readLongTermMemory();
+  await restoreMigration({ stores, local, files }, { mergeLongTermMemory: true });
+  if (restoringChat) await readLongTermMemory();
 }
