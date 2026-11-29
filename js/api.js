@@ -123,7 +123,7 @@ export function supportsReasoningEffort(conn) {
   return !!conn && guessFormat(conn) === 'openai' && /^gpt-5\.6-sol(?::flex)?$/i.test(String(conn.model || '').split('/').at(-1));
 }
 
-function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages }) {
+function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls }) {
   const mt = num(maxTokens) || num(conn.maxTokens) || 8000;
   const temp = num(conn.temperature);
   const msgs = tidyMessages(messages);
@@ -138,7 +138,7 @@ function buildBody(format, conn, { system, messages, stream, maxTokens, reasonin
   if (format === 'openai' && tools?.length) {
     b.tools = tools;
     b.tool_choice = toolChoice || 'auto';
-    b.parallel_tool_calls = false;
+    b.parallel_tool_calls = parallelToolCalls === true;
     if (toolMessages?.length) b.messages.push(...toolMessages);
   }
   b[usesCompletionTokens(conn.model) ? 'max_completion_tokens' : 'max_tokens'] = mt;
@@ -372,19 +372,20 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, signal, onText = () => {}, onThinking = () => {}, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
   const url = resumeJob ? '' : normalizeUrl(format, conn.baseUrl);
   const wantStream = conn.stream !== false;
-  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages });
+  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls });
   const collectTools = format === 'openai' && tools?.length && toolChoice !== 'none';
   const ctrl = linkAbort(signal);
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
   const request = (target, init, relayOptions = {}, type = 'generation') => {
     const onSubmit = () => {
+      onPost?.(init.body);
       if (!requestStats) return;
       requestStats.posts++;
       if (type === 'cache') requestStats.cachePosts++;

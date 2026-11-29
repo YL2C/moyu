@@ -11,6 +11,11 @@ export function memoryFingerprint(content) {
   return hash.toString(16).padStart(16, '0');
 }
 
+export function memoryFingerprintTerms(content) {
+  const text = Array.from(String(content || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')).slice(0, 500);
+  return [...new Set(text.slice(1).map((char, i) => memoryFingerprint(text[i] + char)))].sort();
+}
+
 export function mergeLongTermRecords(local, incoming) {
   const merged = key => [...new Map([...(incoming.get(key) || []), ...(local.get(key) || [])]
     .map(row => [row.id, row])).values()];

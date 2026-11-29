@@ -8,6 +8,7 @@ import { deepTalkSettings, deepTalkConnections, selectedReply, readDeepTalkThrea
 import { backfillDeepTalkMemory, organizeDeepTalk } from '../deeptalk-memory.js';
 import { CHAT_IDLE_GAP } from '../deeptalk-window.js';
 import { openDeepTalkLibrary } from './deeptalk-library.js';
+import { readLongTermMemory } from '../long-term-memory.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
 const tokenNumbers = new Intl.NumberFormat('zh-CN');
@@ -15,6 +16,7 @@ const formatTokenAmount = ({ total, estimated }) => `${estimated ? '约 ' : ''}$
 const spendPeriods = [['today', '今天'], ['month', '本月'], ['all', '累计']];
 const spendTimestamp = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const usageSplit = (input, output, estimated) => `${estimated ? '约 ' : ''}入 ${fmtTokens(input)} · 出 ${fmtTokens(output)}`;
+const writerStatus = report => report.status === 'checking' && Date.now() - report.started > 60_000 ? 'timeout' : report.status;
 const spendAmount = costs => Object.entries(costs).map(([currency, amount]) => fmtMoney({ currency, amount })).join(' + ');
 
 function spendDetails({ total, byKind, averageInput, requests, recent }) {
@@ -106,10 +108,11 @@ export async function render(root) {
   const draft = el('textarea', { rows: '1', maxlength: MAX_USER_CHARS, placeholder: '说点什么…', 'aria-label': '日常聊天输入' });
   const send = button('发送', () => void run(), { class: 'btn primary deeptalk-send' });
   const deepen = button('本条深入想想', () => { oneShot = !oneShot; sync(); }, { 'aria-pressed': 'false' });
+  const review = button('本轮资料', () => void openPreview());
   const carried = el('div', { class: 'deeptalk-carry', hidden: true });
   const composer = el('div', { class: 'composer deeptalk-composer' },
     carried,
-    el('div', { class: 'deeptalk-composer-tools' }, deepen, button('本轮资料', () => void openPreview())),
+    el('div', { class: 'deeptalk-composer-tools' }, deepen, review),
     el('div', { class: 'inrow' }, draft, send));
 
   function showLibrary(initialTab) {
@@ -148,6 +151,12 @@ export async function render(root) {
   }
 
   function sync() {
+    const write = selectedReply(turns.at(-1))?.longTermWrite;
+    const notice = !running && !draft.value.trim() && write &&
+      (write.changed?.length ? ` · 已更新 ${write.changed.length} 条长期记忆` :
+        writerStatus(write) === 'pending' ? ' · 有记忆待确认' :
+        ['failed', 'timeout'].includes(writerStatus(write)) ? ' · 记忆未保存' : '');
+    review.textContent = '本轮资料' + (notice || '');
     const connection = conn();
     const supported = !!connection && supportsReasoningEffort(connection);
     effortField.hidden = !supported;
@@ -361,6 +370,30 @@ export async function render(root) {
         panel.body.append(el('h3', {}, '模型自主检索'),
           el('p', { class: 'deeptalk-subtle' }, [status[search.status], search.followFailed && '后续作答未完成'].filter(Boolean).join(' · ')));
       }
+      if (!text && preview?.requestMetrics) {
+        const request = preview.requestMetrics;
+        const write = preview.longTermWrite;
+        const operations = { CREATE: '新增', MERGE: '合并', SUPERSEDE: '更正' };
+        const states = { checking: '正在后台判断', saved: '已更新', pending: '有待确认条目', no_change: '无需变更',
+          budget: '已到本轮预算，结束判断', skipped: '来源或设置已变更，已跳过', failed: '保存判断失败', timeout: '保存判断超时或中断' };
+        panel.body.append(el('h3', {}, '本轮主模型用量'),
+          el('p', { class: 'deeptalk-subtle' }, `${write?.totalRequests ?? request.requests} 次请求 · ` +
+            usageSplit(write?.totalInput ?? request.input, write?.totalOutput ?? request.output, write?.estimated ?? request.estimated) +
+            ` Token · 正文请求 ${(request.ms / 1000).toFixed(1)} 秒`));
+        if (write) {
+          panel.body.append(el('p', { class: 'deeptalk-subtle' },
+            `长期记忆 · ${states[writerStatus(write)]} · ${write.requests} 次请求 · ${(write.ms / 1000).toFixed(1)} 秒 · ` +
+            usageSplit(write.input, write.output, write.estimated) + ' Token'));
+          if (write.changed?.length || write.candidates?.length) {
+            const state = await readLongTermMemory().catch(() => null);
+            const lines = (write.changed || []).map(({ id, operation }) =>
+              `${operations[operation]} · ${state?.entries.find(row => row.id === id)?.content || '条目已移除'}`);
+            if (write.candidates?.length) lines.push(`${write.candidates.length} 条待确认`);
+            panel.body.append(el('p', { class: 'deeptalk-quote' }, lines.join('\n')),
+              button('打开长期动态记忆', () => showLibrary('long-term')));
+          }
+        }
+      }
       const lookupStatus = preview?.storyLookupStatus;
       const details = preview?.storyLookupDetails;
       const routing = preview?.storyRouting;
@@ -510,6 +543,12 @@ export async function render(root) {
           sync();
         },
         onThinking: () => { if (!running.text) { running.message = '正在思考…'; sync(); } },
+        onMemoryUpdate: turn => {
+          if (disposed || !turns.some(item => item.id === turn.id)) return;
+          replaceTurn(turn);
+          sync();
+          void refreshSpend?.();
+        },
         onWindowPressure: beforeTurnId => {
           if (organizing || disposed) return;
           pressureStarted = true;

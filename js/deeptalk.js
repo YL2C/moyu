@@ -1,6 +1,8 @@
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
 import { appendOrganizerPreferences, longTermMemoryFromValues, readLongTermMemory, memoryForExistingPrompt } from './long-term-memory.js';
 import { LONG_TERM_KEYS, PENDING_MEMORY_KEY } from './long-term-memory-data.js';
+import { runLongTermWriter } from './long-term-writer.js';
+import { estimateWriterInput, LONG_TERM_WRITE_KIND, longTermWriteLimits } from './long-term-write-rules.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
 import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
 import { cancelRelayJob, getRelay } from './relay.js';
@@ -42,7 +44,7 @@ const REPEAT_LABEL = '重写 / 重试';
 const MEMORY_LABEL = '整理记忆';
 const AUXILIARY_LABELS = { [MEMORY_KIND]: MEMORY_LABEL, [TOPIC_RECALL_KIND]: TOPIC_RECALL_KIND,
   [STORY_INDEX_KIND]: STORY_INDEX_KIND, [STORY_ROUTE_KIND]: '路由', [STORY_RESEARCH_KIND]: STORY_RESEARCH_KIND,
-  [HISTORY_RESEARCH_KIND]: HISTORY_RESEARCH_KIND };
+  [HISTORY_RESEARCH_KIND]: HISTORY_RESEARCH_KIND, [LONG_TERM_WRITE_KIND]: LONG_TERM_WRITE_KIND };
 const REQUEST_LABELS = {
   [CHAT_KIND]: CHAT_LABEL, [REWRITE_KIND]: '重写回复', [RETRY_KIND]: '重试回复',
   [RESUME_KIND]: '接回回复', [HISTORY_TOOL_KIND]: '检索后作答', ...AUXILIARY_LABELS,
@@ -51,7 +53,7 @@ export const MAX_USER_CHARS = 24_000;
 const RECALL_LIMIT = 30_000;
 const turnKey = id => PREFIX + 'turn.' + id;
 const defaultSettings = { connectionId: '', efforts: {}, memoryConnectionId: '', autoMemory: false, autoTopics: false,
-  autoStoryRecall: false, autoSearchMemory: true, storyRecallScope: 'all', storyRecallIds: [] };
+  autoStoryRecall: false, autoSearchMemory: true, autoWriteLongTermMemory: true, storyRecallScope: 'all', storyRecallIds: [] };
 
 export const deepTalkSettings = async () => ({ ...defaultSettings, ...await db.kvGet(SETTINGS_KEY, {}) });
 export const deepTalkMaterials = () => db.kvGet(MATERIALS_KEY, {});
@@ -755,7 +757,8 @@ function priorStoryAnchor(turn) {
 }
 
 export async function generateDeepTalk({ text, turnId = '', resume = false, deeper = false, manualKeys = [], signal,
-  onSearching = () => {}, onStart = () => {}, onWindowPressure = () => {}, onText = () => {}, onThinking = () => {} }) {
+  onSearching = () => {}, onStart = () => {}, onWindowPressure = () => {}, onMemoryUpdate = () => {},
+  onText = () => {}, onThinking = () => {} }) {
   const submitted = new Date();
   return generationLock(async () => {
     const [settings, connections, thread, materials, memory] = await Promise.all([
@@ -814,8 +817,10 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const replyTime = new Date();
     const historyMiss = historyRecall?.definite && historyRecall.status !== 'hit';
     let toolLimit = 0;
+    const writeLimits = longTermWriteLimits(settings);
     if (settings.autoSearchMemory && context && !manualKeys.length && historyRecall?.status !== 'hit' && !historyRecall?.expanded &&
-        !context.used.some(ref => ref.story) && !isRecallFeedback(prompt)) {
+        !context.used.some(ref => ref.story) && !isRecallFeedback(prompt) && writeLimits.requests > 1 &&
+        context.contextWindow.estimatedInputTokens * 2 + 2000 <= writeLimits.input) {
       toolLimit = memorySearchLimit(conn, context.contextWindow, prompt);
       if (toolLimit && conn.viaRelay && (await getRelay()).on) toolLimit = 0;
     }
@@ -845,6 +850,16 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let lastCheckpoint = 0;
     let toolReceipt;
     let toolReport;
+    const postedInputs = [];
+    const foreground = usage => {
+      const estimatedInput = postedInputs.reduce((sum, input) => sum + input, 0);
+      const actual = usage?.est === false && usage.input > 0;
+      const complete = actual && postedInputs.length <= (toolReceipt ? 2 : 1);
+      return { requests: postedInputs.length, input: complete ? usage.input : estimatedInput,
+        output: usage?.output || 0, budgetInput: Math.max(estimatedInput, usage?.input || 0),
+        estimated: !complete && !!postedInputs.length, ms: Date.now() - started };
+    };
+    let writeAfterReply = false;
     const started = Date.now();
     try {
       if (context?.organizeBefore && settings.autoMemory && settings.memoryConnectionId)
@@ -867,6 +882,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           void putReply(turn.id, reply.id, { text: full }, true).catch(() => {});
         },
         onThinking,
+        onPost: body => postedInputs.push(estimateWriterInput(body)),
       };
       const ordinaryOptions = { retries: 0, requestKind: resume ? RESUME_KIND : kind };
       let result;
@@ -922,7 +938,11 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         ...(firstUsage?.est === false && firstUsage.input > 0 && { actualInputTokens: firstUsage.input }) };
       turn = await putReply(turn.id, reply.id, { status: result.truncated ? 'partial' : 'done', text: result.text,
         error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', ...receipt,
+        requestMetrics: foreground(receipt.usage),
         ...(diagnostics && { contextWindow: diagnostics }), ...(toolReport && { memorySearch: toolReport }) });
+      writeAfterReply = !turnId && !historyMiss && !result.flagged && !result.truncated &&
+        toolReport?.status !== 'unavailable' && settings.autoWriteLongTermMemory &&
+        !isRecallFeedback(prompt) && !manualKeys.length;
     } catch (error) {
       const stopped = signal?.aborted || error.kind === 'aborted';
       const canResume = relayJob && (!stopped || ['leave', 'reconnect'].includes(signal?.reason)) &&
@@ -940,6 +960,9 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         ...(toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
     }
+    if (writeAfterReply) void runLongTermWriter({ turn, conn, history, foreground: selectedReply(turn).requestMetrics,
+      onUpdate: onMemoryUpdate, reportUsage: (result, context, id, elapsed) =>
+        recordDeepTalkUsage(conn, result, context, id, elapsed, LONG_TERM_WRITE_KIND) }).catch(() => {});
     return turn;
   });
 }

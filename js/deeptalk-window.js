@@ -16,7 +16,7 @@ export function chatMinRounds(value) {
   return Number.isInteger(number) && number >= 1 && number <= MAX_CHAT_ROUNDS ? number : DEFAULT_CHAT_MIN_ROUNDS;
 }
 
-function textTokens(text) {
+export function textTokens(text) {
   let tokens = 0;
   for (const part of text.matchAll(/[a-z]+|[0-9]+|[ \t]+|[^]/giu)) {
     const chunk = part[0];

@@ -1,20 +1,21 @@
 import { db } from './db.js';
 import { uid } from './util.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEY, LONG_TERM_KEYS, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY,
-  memoryFingerprint } from './long-term-memory-data.js';
+  memoryFingerprint, memoryFingerprintTerms } from './long-term-memory-data.js';
 
 export const MEMORY_MODES = { always: '常驻', normal: '普通', manual_only: '仅手动' };
 const sourceIds = row => row.turnId ? [row.turnId] : [];
 const tagsFor = row => [row.kind === 'preference' ? '相处偏好' : row.kind === 'term' ? '术语' : '聊天记忆'];
 const sensitive = row => !!(row.sensitiveTopics?.length || row.legacy?.sensitiveTopics?.length);
 
-function localNow() {
+export function localNow() {
   const date = new Date();
   return new Date(+date - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
 }
 
 function tombstone(row, disposition, entryId = row.id) {
-  return { id: 'entry:' + entryId, entry_id: entryId, fingerprint: memoryFingerprint(row.content), tags: row.tags,
+  return { id: 'entry:' + entryId, entry_id: entryId, fingerprint: memoryFingerprint(row.content),
+    fingerprint_terms: memoryFingerprintTerms(row.content), tags: row.tags,
     source_turn_ids: row.source_turn_ids, disposition };
 }
 
@@ -75,7 +76,8 @@ function planMigration(values) {
     const id = 'legacy:' + JSON.stringify([row.turnId, row.fingerprint || fingerprint]);
     if (omissionIds.has(id)) continue;
     omissionIds.add(id);
-    append(MEMORY_TOMBSTONES_KEY, state.tombstones, { id, fingerprint, tags: [], source_turn_ids: sourceIds(row),
+    append(MEMORY_TOMBSTONES_KEY, state.tombstones, { id, fingerprint, fingerprint_terms: memoryFingerprintTerms(row.quote),
+      tags: [], source_turn_ids: sourceIds(row),
       disposition: 'legacy_omission', legacy_fingerprint: row.fingerprint ?? null });
   }
   return { values: changes, result: longTermMemoryFromValues({ ...values, ...changes }) };
@@ -138,9 +140,11 @@ export function memoryForExistingPrompt(memory, state, manualKeys) {
   const entries = [...old.values()].filter(row => !managed.has(row.id) && !hidden.has(row.id));
   for (const row of managed.values()) {
     const original = old.get(row.id);
-    if (row.status !== 'active' || hidden.has(row.id) || original?.excludedSource ||
-        (original && ['superseded', 'deleted'].includes(original.status))) continue;
     const explicit = selected.has('memory/' + row.id);
+    // During the write trial, automatic replacements are isolated from the legacy prompt.
+    const priorPromptEntry = !explicit && row.auto_superseded && original?.status === 'active';
+    if ((row.status !== 'active' && !priorPromptEntry) || hidden.has(row.id) || original?.excludedSource ||
+        (original && ['superseded', 'deleted'].includes(original.status))) continue;
     if (!explicit && (original?.status !== 'active' || row.injection_mode === 'manual_only' || sensitive(row))) continue;
     entries.push({ ...row.legacy, id: row.id, status: 'active', text: row.content,
       quote: row.legacy?.quote || row.content, at: row.legacy?.at, day: row.legacy?.day,

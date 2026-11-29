@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const CACHE = CACHE_PREFIX + '0.6.16-personal.66';
+const CACHE = CACHE_PREFIX + '0.6.16-personal.67';
 const ASSETS = [
   './',
   './index.html',
@@ -54,6 +54,8 @@ const ASSETS = [
   './js/deeptalk.js',
   './js/long-term-memory-data.js',
   './js/long-term-memory.js',
+  './js/long-term-write-rules.js',
+  './js/long-term-writer.js',
   './js/views/long-term-memory.js',
   './js/deeptalk-context.js',
   './js/deeptalk-window.js',

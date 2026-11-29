@@ -1,5 +1,6 @@
 import { db } from '../db.js';
 import { readLongTermMemory } from '../long-term-memory.js';
+import { longTermWriteLimits } from '../long-term-write-rules.js';
 import { longTermMemoryPanel } from './long-term-memory.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { estimateMemoryBackfill } from '../deeptalk-memory.js';
@@ -293,6 +294,12 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     const topics = el('input', { type: 'checkbox', checked: !!select.value && settings.autoTopics, disabled: !select.value });
     const storyRecall = el('input', { type: 'checkbox', checked: !!select.value && settings.autoStoryRecall });
     const searchMemory = el('input', { type: 'checkbox', checked: settings.autoSearchMemory });
+    const autoWrite = el('input', { type: 'checkbox', checked: settings.autoWriteLongTermMemory });
+    const writerLimits = longTermWriteLimits(settings);
+    const writeRequests = el('input', { type: 'number', min: '1', max: '4', step: '1', required: true });
+    const writeInput = el('input', { type: 'number', min: '1000', max: '80000', step: '1', required: true });
+    writeRequests.value = writerLimits.requests;
+    writeInput.value = writerLimits.input;
     const scope = el('select', { 'aria-label': '跑团检索范围' },
       el('option', { value: 'all' }, '全部故事'), el('option', { value: 'selected' }, '仅所选故事'));
     scope.value = settings.storyRecallScope === 'selected' ? 'selected' : 'all';
@@ -324,9 +331,12 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     updateStoryControls();
     const save = async () => {
       if (!inputBudget.reportValidity() || !contextMinimum.reportValidity()) throw new Error('请检查输入预算和保底轮数。');
+      if (!writeRequests.reportValidity() || !writeInput.reportValidity()) throw new Error('请检查本轮请求和累计输入上限。');
       return saveDeepTalkSettings({ memoryConnectionId: select.value,
         autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
         autoStoryRecall: storyRecall.checked, autoSearchMemory: searchMemory.checked,
+        autoWriteLongTermMemory: autoWrite.checked, longTermWriteRequests: Number(writeRequests.value),
+        longTermWriteInputTokens: Number(writeInput.value),
         inputTokenBudget: Number(inputBudget.value), minContextRounds: Number(contextMinimum.value),
         storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
     };
@@ -385,6 +395,10 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     content.replaceChildren(
       el('label', { class: 'deeptalk-check' }, searchMemory, '允许 5.6 Flex 自主检索日常聊天'),
       el('p', { class: 'deeptalk-subtle' }, '直连流式时，模型可按需查一轮本机旧聊天。调用后会多发一次作答请求。'),
+      el('label', { class: 'deeptalk-check' }, autoWrite, '自动写入长期记忆'),
+      el('p', { class: 'deeptalk-subtle' }, '5.6 Flex 直连流式回复完成后，按需判断是否保存。压测期间，新条目可在长期动态记忆库查看。'),
+      el('label', { class: 'deeptalk-field' }, '单轮主模型请求上限', writeRequests),
+      el('label', { class: 'deeptalk-field' }, '单轮主模型累计输入上限（Token）', writeInput),
       el('label', { class: 'deeptalk-field' }, '单轮输入目标（Token）', inputBudget),
       el('label', { class: 'deeptalk-field' }, '近期对话保底轮数', contextMinimum),
       el('p', { class: 'deeptalk-subtle' }, '最多带 30 轮完整问答。输入预算涵盖常驻资料、记忆和本轮发言。长消息优先保留保底轮次，仍受接口硬上限约束。'),
