@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IDBFactory } from 'fake-indexeddb';
+import { JSDOM } from 'jsdom';
 import { db } from '../js/db.js';
-import { deepTalkRequestPreview, generateDeepTalk, saveDeepTalkSettings, selectedReply, setTurnExcluded } from '../js/deeptalk.js';
+import { deepTalkRequestPreview, generateDeepTalk, saveDeepTalkSettings, searchDeepTalkMessages, selectedReply, setTurnExcluded } from '../js/deeptalk.js';
 import { findHistoryHits, formatHistoryHits, historyDates, planHistoryRecall, HISTORY_MISS } from '../js/deeptalk-history.js';
 
 globalThis.indexedDB = new IDBFactory();
@@ -161,4 +162,68 @@ test('两级检索共用三十秒，辅助模型超时后无法写入迟到结�
   const selected = selectedReply(await pending);
   assert.equal(selected.historyRecall.status, 'timeout');
   assert.equal(selected.text, HISTORY_MISS);
+});
+
+test('手动找原文跨过分页边界，按发言方分组，各自按消息时间倒序', async t => {
+  const old = turn('old-origin', '以前收藏过 ｂｏｏｋＭＡＲＫ。', { at: friday - 1000,
+    replies: [{ id: 'r1', status: 'done', text: '我看见了 bookmark。' }, { id: 'r0', status: 'partial', at: friday + 3000, text: '旧版本 bookmark' }] });
+  const newer = turn('new-origin', '今天更新 bookmark。', { at: friday + 1000, excludeContext: true,
+    replies: [{ id: 'r1', status: 'done', at: friday + 2000, text: '今天回复 bookmark。' }] });
+  await setup([old, ...Array.from({ length: 260 }, (_, index) => turn('filler-' + index, '无关消息')), newer]);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { assert.fail('手动查找原文不应发送请求'); });
+  const { user, assistant } = await searchDeepTalkMessages('  BOOKmark ');
+  assert.deepEqual(user.map(row => row.text), [newer.text, old.text]);
+  assert.equal(user[0].excludeContext, true);
+  assert.deepEqual(assistant.map(row => row.text), [old.replies[1].text, newer.replies[0].text, old.replies[0].text]);
+  assert.equal(assistant[0].alternate, true);
+  assert.equal(assistant[0].partial, true);
+  assert.deepEqual(await searchDeepTalkMessages('无命中测试'), { user: [], assistant: [] });
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.deepEqual(await searchDeepTalkMessages('bookmark', { signal: aborted.signal }), { user: [], assistant: [] });
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('聊天记忆页可分批浏览匹配消息并核对未截断原文', async t => {
+  const dom = new JSDOM('<div id="toast"></div>', { url: 'https://moyu.example.test/#/chat', pretendToBeVisual: true });
+  const globals = { window: dom.window, document: dom.window.document, Node: dom.window.Node };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
+  t.after(() => {
+    dom.window.close();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  const original = '第一行\n' + '聊天原文。'.repeat(38) + '寿司郎\n末行原文';
+  const turns = Array.from({ length: 21 }, (_, index) => turn('search-' + index, index === 20 ? original : '寿司郎' + index,
+    { at: friday + index, replies: [{ id: 'r1', status: 'done', text: '助手谈到寿司郎。' }] }));
+  await setup(turns);
+  const { openDeepTalkLibrary } = await import('../js/views/deeptalk-library.js');
+  const panel = openDeepTalkLibrary({ initialTab: 'memories' });
+  const until = async predicate => {
+    for (let i = 0; i < 50; i++) {
+      const found = predicate();
+      if (found) return found;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('找不到聊天原文搜索框或结果');
+  };
+  const input = await until(() => panel.panel.querySelector('[aria-label="查找聊天原文"]'));
+  const searchPanel = input.closest('details');
+  searchPanel.open = true;
+  input.value = '寿司郎';
+  input.form.dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
+  const headings = await until(() => searchPanel.querySelector('h4') && [...searchPanel.querySelectorAll('h4')]);
+  assert.deepEqual(headings.map(node => node.textContent), ['你的发言 · 21 条', '助手回复 · 21 条']);
+  const user = headings[0].parentElement;
+  assert.equal(user.querySelectorAll('details').length, 20);
+  const first = user.querySelector('details');
+  first.open = true;
+  assert.equal(first.lastElementChild.textContent, original);
+  user.querySelector('button').click();
+  assert.equal(user.querySelectorAll('details').length, 21);
+  assert.equal(user.querySelector('button').hidden, true);
+  panel.close();
 });

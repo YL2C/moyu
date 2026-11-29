@@ -128,6 +128,30 @@ export async function* readDeepTalkPages({ beforeTurnId, skipLast = 0, signal } 
 export async function readDeepTalkTurn(id) { return db.kvGet(turnKey(id), null); }
 export async function readDeepTalkTurns(ids) { return (await db.kvGetMany(ids.map(turnKey))).filter(Boolean); }
 
+const normalizeChatSearch = text => text.normalize('NFKC').toLowerCase();
+
+export async function searchDeepTalkMessages(query, { signal } = {}) {
+  const term = normalizeChatSearch(query.trim());
+  const user = [], assistant = [];
+  if (!term) return { user, assistant };
+  for await (const turns of readDeepTalkPages({ signal })) {
+    for (const turn of turns) {
+      const matches = text => typeof text === 'string' && normalizeChatSearch(text).includes(term);
+      if (matches(turn.text)) user.push({ text: turn.text, at: turn.at, excludeContext: turn.excludeContext });
+      for (const reply of turn.replies || []) {
+        if (matches(reply.text)) assistant.push({
+          text: reply.text, at: Number.isFinite(reply.at) ? reply.at : turn.at, excludeContext: turn.excludeContext,
+          alternate: turn.selectedId != null && reply.id !== turn.selectedId,
+          partial: !!reply.status && reply.status !== 'done',
+        });
+      }
+    }
+  }
+  if (signal?.aborted) return { user: [], assistant: [] };
+  const latestFirst = (a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity);
+  return { user: user.sort(latestFirst), assistant: assistant.sort(latestFirst) };
+}
+
 async function searchDeepTalkHistory(plan, { signal, beforeTurnId, activeTopics, blocked, expand }) {
   const turns = [];
   for await (const page of readDeepTalkPages({ beforeTurnId, signal })) {

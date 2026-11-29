@@ -124,7 +124,8 @@ test('聊天记忆可以搜到历史条目，切换视图保留全部记录', as
   }
   await until(() => find('切回旧版显示'));
   const search = library.panel.querySelector('[aria-label="搜索近期和历史记忆"]');
-  const past = library.panel.querySelector('details');
+  const past = [...library.panel.querySelectorAll('summary')]
+    .find(summary => summary.textContent.startsWith('历史近况')).parentElement;
   assert.match(past.textContent, /历史近况 · 1 条/u);
   assert.equal(past.open, false);
   search.value = '寿司郎';

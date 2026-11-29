@@ -8,7 +8,7 @@ import { MATERIAL_SLOTS, MATERIAL_LABELS, TOPIC_SLOTS, MATERIAL_MAX_BYTES, RECAL
   parseMaterialPackage, parseTopicDocument, currentMaterial } from '../deeptalk-materials.js';
 import { deepTalkMaterials, deepTalkMemory, deepTalkSettings, deepTalkConnections, saveDeepTalkMaterials, saveMaterialEdit,
   restoreMaterialEdition, reviseDeepTalkMemory, saveDeepTalkSettings, readDeepTalkTurn,
-  refreshStoryIndexesNow, storyIndexMaintenanceStatus, changeMemoryTimeline, showLegacyMemory } from '../deeptalk.js';
+  refreshStoryIndexesNow, storyIndexMaintenanceStatus, changeMemoryTimeline, showLegacyMemory, searchDeepTalkMessages } from '../deeptalk.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
 const date = timestamp => new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
@@ -22,7 +22,8 @@ async function readPackage(file, options) {
 
 export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, initialTab }) {
   let stopIndexWatch = () => {};
-  const panel = sheet({ title: '资料与记忆', onClose: () => { stopIndexWatch(); onClose?.(); } });
+  let stopHistorySearch = () => {};
+  const panel = sheet({ title: '资料与记忆', onClose: () => { stopIndexWatch(); stopHistorySearch(); onClose?.(); } });
   panel.panel.classList.add('deeptalk-sheet');
   const content = el('div', { class: 'deeptalk-sheet-content' });
   const tabs = el('div', { class: 'deeptalk-sheet-tabs' });
@@ -32,6 +33,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
 
   async function draw(tab = 'materials') {
     stopIndexWatch();
+    stopHistorySearch();
     const token = ++request;
     tabs.hidden = false;
     tabs.replaceChildren(...[['materials', '资料包'], ['memories', '聊天记忆'], ['settings', '整理设置']].map(([id, label]) =>
@@ -165,11 +167,73 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
         .map(item => el('div', { class: 'deeptalk-list-item' },
           el('span', { class: 'deeptalk-subtle' }, item.label), el('div', { class: 'deeptalk-quote' }, item.quote))));
     const entries = (memory.entries || []).filter(item => ['active', 'candidate'].includes(item.status)).reverse();
-    content.replaceChildren(...[el('h3', {}, '近期脉络'),
+    content.replaceChildren(...[historySearchPanel(), el('h3', {}, '近期脉络'),
       hasTimeline && el('p', { class: 'deeptalk-subtle' }, `首次迁移保留 ${memory.migratedTimelineCount} 条旧记忆`),
       memory.timelineMigrationFailed && el('p', { class: 'deeptalk-subtle', role: 'status' }, '迁移未完成，正在使用旧版记忆。重新打开可再试。'),
       toggle, timeline,
       el('h3', {}, '长期记忆'), ...(entries.length ? entries.map(memoryCard) : [el('p', { class: 'deeptalk-subtle' }, '聊天里点「记住这条」，也可以从整理候选中保存。')])].filter(Boolean));
+  }
+
+  function historySearchPanel() {
+    const input = el('input', { type: 'search', 'aria-label': '查找聊天原文', placeholder: '输入关键词' });
+    const submit = el('button', { type: 'submit', class: 'btn small' }, '查找');
+    const status = el('p', { class: 'deeptalk-subtle', role: 'status' });
+    const results = el('div');
+    let search;
+    stopHistorySearch = () => { search?.abort(); };
+
+    function showGroup(title, messages, term) {
+      const list = el('div');
+      const more = button('显示更多', () => appendPage());
+      let shown = 0;
+      function appendPage() {
+        for (const message of messages.slice(shown, shown + 20)) {
+          const text = message.text;
+          const position = text.normalize('NFKC').toLowerCase().indexOf(term);
+          const start = message.text.length <= 160 ? 0 : Math.max(0, position - 56);
+          const preview = (start ? '…' : '') + text.slice(start, start + 160).trim() + (start + 160 < text.length ? '…' : '');
+          const hasDate = Number.isFinite(message.at) && Number.isFinite(new Date(message.at).getTime());
+          const label = [hasDate ? date(message.at) : '日期未知',
+            message.alternate && '其他版本', message.partial && '未完成', message.excludeContext && '不再联想']
+            .filter(Boolean).join(' · ');
+          list.append(el('details', { class: 'deeptalk-list-item' },
+            el('summary', {}, el('span', { class: 'deeptalk-subtle' }, label),
+              el('div', { class: 'deeptalk-quote' }, preview)),
+            el('div', { class: 'deeptalk-quote' }, text)));
+        }
+        shown += 20;
+        more.hidden = shown >= messages.length;
+      }
+      appendPage();
+      return el('section', {}, el('h4', {}, `${title} · ${messages.length} 条`), list, more);
+    }
+
+    input.addEventListener('input', () => {
+      search?.abort();
+      status.textContent = '';
+      results.replaceChildren();
+    });
+    const form = el('form', { onsubmit: async event => {
+      event.preventDefault();
+      search?.abort();
+      const query = input.value.trim();
+      results.replaceChildren();
+      if (!query) { status.textContent = '请输入关键词。'; return; }
+      const controller = new AbortController();
+      search = controller;
+      status.textContent = '正在搜索聊天原文…';
+      try {
+        const { user, assistant } = await searchDeepTalkMessages(query, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        status.textContent = user.length || assistant.length ? '' : '没有找到匹配的聊天原文。';
+        const term = query.normalize('NFKC').toLowerCase();
+        if (user.length) results.append(showGroup('你的发言', user, term));
+        if (assistant.length) results.append(showGroup('助手回复', assistant, term));
+      } catch {
+        if (!controller.signal.aborted) status.textContent = '暂时读不到聊天原文，请重试。';
+      }
+    } }, el('div', { class: 'deeptalk-panel-actions' }, input, submit));
+    return el('details', { class: 'deeptalk-list-item' }, el('summary', {}, '搜索聊天原文'), form, status, results);
   }
 
   function timelineList(rows) {
