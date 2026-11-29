@@ -1,4 +1,4 @@
-import { guessFormat, normalizeUrl } from './api.js';
+import { appendToolCallDeltas, guessFormat, normalizeUrl } from './api.js';
 import { getRelay, relayFetch } from './relay.js';
 
 const NAME = 'search_memory';
@@ -39,15 +39,7 @@ async function readCompletion(response) {
     if (event.error) throw new Error('接口返回了流式错误');
     const delta = event.choices?.[0]?.delta;
     if (typeof delta?.content === 'string') content += delta.content;
-    for (const part of delta?.tool_calls || []) {
-      const index = part.index ?? 0;
-      const call = tools.get(index) ?? { id: '', type: 'function', function: { name: '', arguments: '' } };
-      if (part.id) call.id ||= part.id;
-      if (part.type) call.type = part.type;
-      if (part.function?.name) call.function.name += part.function.name;
-      if (part.function?.arguments) call.function.arguments += part.function.arguments;
-      tools.set(index, call);
-    }
+    appendToolCallDeltas(tools, delta?.tool_calls);
   }
   try {
     for (;;) {

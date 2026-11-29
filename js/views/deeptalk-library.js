@@ -317,6 +317,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     const automatic = el('input', { type: 'checkbox', checked: !!select.value && settings.autoMemory, disabled: !select.value });
     const topics = el('input', { type: 'checkbox', checked: !!select.value && settings.autoTopics, disabled: !select.value });
     const storyRecall = el('input', { type: 'checkbox', checked: !!select.value && settings.autoStoryRecall });
+    const searchMemory = el('input', { type: 'checkbox', checked: settings.autoSearchMemory });
     const scope = el('select', { 'aria-label': '跑团检索范围' },
       el('option', { value: 'all' }, '全部故事'), el('option', { value: 'selected' }, '仅所选故事'));
     scope.value = settings.storyRecallScope === 'selected' ? 'selected' : 'all';
@@ -350,7 +351,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
       if (!inputBudget.reportValidity() || !contextMinimum.reportValidity()) throw new Error('请检查输入预算和保底轮数。');
       return saveDeepTalkSettings({ memoryConnectionId: select.value,
         autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
-        autoStoryRecall: storyRecall.checked, inputTokenBudget: Number(inputBudget.value), minContextRounds: Number(contextMinimum.value),
+        autoStoryRecall: storyRecall.checked, autoSearchMemory: searchMemory.checked,
+        inputTokenBudget: Number(inputBudget.value), minContextRounds: Number(contextMinimum.value),
         storyRecallScope: scope.value, storyRecallIds: stories.filter(story => selectedStories.has(story.id)).map(story => story.id) });
     };
     const backfill = button('回补整理', async () => {
@@ -406,6 +408,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     stopIndexWatch = () => window.removeEventListener('moyu:story-index-status', showIndexStatus);
     showIndexStatus();
     content.replaceChildren(
+      el('label', { class: 'deeptalk-check' }, searchMemory, '允许 5.6 Flex 自主检索日常聊天'),
+      el('p', { class: 'deeptalk-subtle' }, '直连流式时，模型可按需查一轮本机旧聊天。调用后会多发一次作答请求。'),
       el('label', { class: 'deeptalk-field' }, '单轮输入目标（Token）', inputBudget),
       el('label', { class: 'deeptalk-field' }, '近期对话保底轮数', contextMinimum),
       el('p', { class: 'deeptalk-subtle' }, '最多带 30 轮完整问答。输入预算涵盖常驻资料、记忆和本轮发言。长消息优先保留保底轮次，仍受接口硬上限约束。'),

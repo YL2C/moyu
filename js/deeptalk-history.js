@@ -20,6 +20,8 @@ const stops = new Set([
 const common = /咖啡|东京|运动/u;
 const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
 const normalized = text => String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+export const skipsHistoryRecall = text => quiet.test(text) ||
+  /(?:扯远了|不要联想|别联想|不用联想|不用回忆|不想提|别翻旧账|不用查旧聊天|不要查旧聊天|别查旧聊天)/u.test(text);
 
 export function historyDates(text, at, offset) {
   const pivot = memoryDay(at, offset, 4);
@@ -67,7 +69,7 @@ function keywords(text, oldNames = []) {
 }
 
 export function planHistoryRecall({ text, at, offset, recent = [], memory = {} }) {
-  if (quiet.test(text) || /(?:扯远了|不要联想|不用回忆|不想提|别翻旧账|不用查旧聊天)/u.test(text)) return null;
+  if (skipsHistoryRecall(text)) return null;
   const chatPointer = /(?:我|你|我们).{0,16}(?:说过|说的|说了|提过|提到|聊过|聊的)|(?:以前|之前|上(?:一)?次)的聊天|聊天原文/u.test(text);
   const asks = /[？?]|(?:吗|么|呢)$|^(?:你)?还记得|帮我(?:查|找)|(?:什么|哪家|哪个|那家叫什么|是什么|怎么样|怎么说|说说)/u.test(text);
   const { days, futureOnly } = historyDates(text, at, offset);
@@ -151,14 +153,14 @@ function shorten(text, max, anchor = '') {
   return (start ? '…' : '') + clipped + '…';
 }
 
-export function formatHistoryHits(turns, hits, activeTopics, blocked = new Set()) {
+export function formatHistoryHits(turns, hits, activeTopics, blocked = new Set(), limit = LIMIT) {
   if (!hits.length) return '';
   const used = new Set(hits.map(hit => hit.id));
   const sections = hits.map(hit => {
     const turn = turns[hit.index];
     return { heading: '\n\n' + (hit.day || '日期未知'), lines: [{ who: '你说', text: turn.text, anchor: hit.anchor }], extra: [] };
   });
-  let available = LIMIT - HISTORY_INTRO.length - sections.reduce((total, section) => total + section.heading.length + '\n你说：'.length, 0);
+  let available = limit - HISTORY_INTRO.length - sections.reduce((total, section) => total + section.heading.length + '\n你说：'.length, 0);
   const anchors = sections.map(section => section.lines[0]);
   for (const [index, line] of [...anchors].sort((a, b) => a.text.length - b.text.length).entries()) {
     line.text = shorten(line.text, Math.floor(available / (anchors.length - index)), line.anchor);

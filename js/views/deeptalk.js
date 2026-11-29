@@ -315,7 +315,9 @@ export async function render(root) {
       if (windowInfo) {
         const { rounds, oldestAt, pendingOutside, historyTokens, estimatedInputTokens, targetTokens, samples,
           overTarget, idleReduced, hardLimited, hardBlocked, hardLimit, minimum } = windowInfo;
-        const actual = !text && preview?.usage?.est === false && preview.usage.input > 0 ? preview.usage.input : null;
+        const input = Object.hasOwn(windowInfo, 'actualInputTokens') ? windowInfo.actualInputTokens
+          : !preview.memorySearch && preview?.usage?.est === false ? preview.usage.input : null;
+        const actual = !text && input > 0 ? input : null;
         const number = value => tokenNumbers.format(value);
         panel.body.append(el('h3', {}, '近期聊天原文'),
           el('p', { class: 'deeptalk-subtle' }, `带入 ${rounds} 轮完整问答 · 窗口外 ${pendingOutside} 轮待整理`),
@@ -350,6 +352,14 @@ export async function render(root) {
             Number.isFinite(recall.ms) && (recall.ms / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ')),
           recall.hits?.length ? el('p', { class: 'deeptalk-quote' }, recall.hits.map(hit => hit.day || '日期未知').join('\n')) :
             recall.days?.length ? el('p', { class: 'deeptalk-subtle' }, '搜索日期 · ' + recall.days.join('、')) : el('span'));
+      }
+      if (preview?.memorySearch) {
+        const search = preview.memorySearch;
+        const status = { hit: `命中 ${search.count} 处旧聊天`, miss: '没有找到匹配的旧聊天',
+          not_used: '模型本轮未调用', invalid: '模型返回了不可执行的调用',
+          failed: '读取旧聊天失败', unavailable: '线路未接受工具请求，已切回普通作答' };
+        panel.body.append(el('h3', {}, '模型自主检索'),
+          el('p', { class: 'deeptalk-subtle' }, [status[search.status], search.followFailed && '后续作答未完成'].filter(Boolean).join(' · ')));
       }
       const lookupStatus = preview?.storyLookupStatus;
       const details = preview?.storyLookupDetails;
@@ -479,7 +489,8 @@ export async function render(root) {
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
-          running.message = stage === 'history' ? '正在查聊天原文…' : stage === 'history-expand' ? '正在用相关词补查…' : '正在回忆…';
+          running.message = stage === 'history' || stage === 'memory-tool' ? '正在查聊天原文…'
+            : stage === 'history-expand' ? '正在用相关词补查…' : '正在回忆…';
           sync();
         },
         onStart: turn => {

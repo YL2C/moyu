@@ -123,7 +123,7 @@ export function supportsReasoningEffort(conn) {
   return !!conn && guessFormat(conn) === 'openai' && /^gpt-5\.6-sol(?::flex)?$/i.test(String(conn.model || '').split('/').at(-1));
 }
 
-function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort, routing }) {
+function buildBody(format, conn, { system, messages, stream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages }) {
   const mt = num(maxTokens) || num(conn.maxTokens) || 8000;
   const temp = num(conn.temperature);
   const msgs = tidyMessages(messages);
@@ -135,6 +135,12 @@ function buildBody(format, conn, { system, messages, stream, maxTokens, reasonin
     return b;
   }
   const b = { model: conn.model, messages: system ? [{ role: 'system', content: system }, ...msgs] : msgs };
+  if (format === 'openai' && tools?.length) {
+    b.tools = tools;
+    b.tool_choice = toolChoice || 'auto';
+    b.parallel_tool_calls = false;
+    if (toolMessages?.length) b.messages.push(...toolMessages);
+  }
   b[usesCompletionTokens(conn.model) ? 'max_completion_tokens' : 'max_tokens'] = mt;
   if (routing) {
     b.temperature = 0;
@@ -265,7 +271,26 @@ function parseNonStream(format, j) {
   const ch = j.choices?.[0];
   const internal=['analysis','reasoning','thinking'].includes(ch?.message?.channel);
   const text = internal?'':partsText(ch?.message?.content);
-  return { text, finish: ch?.finish_reason, usage: j.usage || j.usageMetadata || null, thinking: internal || !!(ch?.message?.reasoning_content || ch?.message?.reasoning) };
+  return { text, finish: ch?.finish_reason, usage: j.usage || j.usageMetadata || null,
+    toolCalls: ch?.message?.tool_calls,
+    thinking: internal || !!(ch?.message?.reasoning_content || ch?.message?.reasoning) };
+}
+
+export function appendToolCallDeltas(calls, deltas) {
+  if (!Array.isArray(deltas)) return;
+  for (const part of deltas) {
+    if (!part || typeof part !== 'object') continue;
+    const index = part.index ?? 0;
+    if (!Number.isSafeInteger(index) || index < 0 || index > 7) continue;
+    const call = calls.get(index) || { id: '', type: 'function', function: { name: '', arguments: '' } };
+    if (!call.id && typeof part.id === 'string') call.id = part.id;
+    if (part.type) call.type = part.type;
+    for (const key of ['name', 'arguments']) {
+      if (typeof part.function?.[key] === 'string')
+        call.function[key] = (call.function[key] + part.function[key]).slice(0, 4096);
+    }
+    calls.set(index, call);
+  }
 }
 
 // ───────────── 发请求 ─────────────
@@ -318,6 +343,8 @@ export async function streamChat(conn, opts = {}) {
       } else system = [system, FINAL_BOUNDARY_GUIDE].filter(Boolean).join('\n\n');
     }
     const result=await streamChatRaw(conn,{...opts,system,cachePrefix,onText:(_delta,full)=>{received=true;publish(full,true);},onThinking:thinkingOnce});
+    if (opts.tools?.length && opts.toolChoice !== 'none' &&
+        (result.toolCalls?.length || result.finish === 'tool_calls')) return { ...result, text: '' };
     publish(result.text,false);
     if (opts.outputBoundary && !extractFinalOutput(rawOutput).found) {
       const fallback = !result.flagged && !result.truncated ? extractUnmarkedStory(rawOutput) : '';
@@ -345,13 +372,14 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, signal, onText = () => {}, onThinking = () => {}, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, signal, onText = () => {}, onThinking = () => {}, onJob, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
   const url = resumeJob ? '' : normalizeUrl(format, conn.baseUrl);
   const wantStream = conn.stream !== false;
-  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing });
+  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages });
+  const collectTools = format === 'openai' && tools?.length && toolChoice !== 'none';
   const ctrl = linkAbort(signal);
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
@@ -417,6 +445,8 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
   let finish = null;
   let usage = null;
   let sawThinking = false;
+  const toolDeltas = new Map();
+  let toolCalls;
   const fail = (error) => {
     if (!error.partial) error.partial = text;
     if (retainErrorUsage && usage) error.usage = usage;
@@ -471,6 +501,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
       const r = parseNonStream(format, j);
       text = r.text || '';
       finish = r.finish; usage = r.usage; sawThinking = r.thinking;
+      toolCalls = r.toolCalls;
       if (text) onText(text, text);
     } else {
       const reader = res.body.getReader();
@@ -514,6 +545,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
           if (piece) { text += piece; onText(piece, text); }
           if (internal || delta.reasoning_content || delta.reasoning) { sawThinking = true; onThinking(); }
           if (ch.finish_reason) finish = ch.finish_reason;
+          if (collectTools) appendToolCallDeltas(toolDeltas, delta.tool_calls);
         }
         if (j.usage || j.usageMetadata) usage = j.usage || j.usageMetadata;
       };
@@ -537,6 +569,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
         try {
           const r = parseNonStream(format, JSON.parse(rawHead));
           text = r.text || ''; finish = r.finish; usage = r.usage; sawThinking = r.thinking;
+          toolCalls = r.toolCalls;
           if (text) onText(text, text);
         } catch (e) {
           if (e instanceof ApiError) throw e;
@@ -554,12 +587,15 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
   }
   clearTimeout(timer);
 
-  if (!text.trim()) throw fail(emptyError(finish, sawThinking));
+  const receivedTools = collectTools && (toolCalls || [...toolDeltas.values()]);
+  if (!text.trim() && !receivedTools?.length && !(collectTools && finish === 'tool_calls'))
+    throw fail(emptyError(finish, sawThinking));
   const f = String(finish || '');
   return {
     text,
     finish,
     usage,
+    ...(receivedTools?.length && { toolCalls: receivedTools }),
     truncated: /^(length|max_tokens)$/i.test(f),
     flagged: /refusal/i.test(f) || BLOCKED_FINISH.test(f),
   };
@@ -621,7 +657,7 @@ export function streamWithRetry(conn, opts, settings = {}) {
   return queued;
 }
 
-async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnPatch = () => {}, requestKind = '', storyId = '' }) {
+async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnPatch = () => {}, requestKind = '', storyId = '', allowCompatibilityRetry = true }) {
   const stats = { posts: 0, cachePosts: 0, relayPosts: 0 };
   const memoKey = !opts.resumeJob && conn?.id != null ? 'usageOptUnsupported.' + JSON.stringify([conn.id, conn.baseUrl || '']) : '';
   let outcome;
@@ -641,7 +677,7 @@ async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnP
           conn = { ...conn, usageOpt: false };
           if (memoKey) await db.kvSet(memoKey, true).catch(() => {});
           onConnPatch({ usageOpt: false });
-          if (available) continue;
+          if (available && allowCompatibilityRetry) continue;
         }
         if (!available || retries < 1 || !transientErrors.has(error.kind)) throw error;
         onRetry(error, 1);
