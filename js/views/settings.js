@@ -6,6 +6,7 @@ import { el, uid, toast, sheet, saveFile, pickFile, pickRawFile, APP_VERSION, pr
 import { getConnections, getDefaultConnId, setDefaultConnId, getMemoryConnId, setMemoryConnId, canUseMemoryConnection, getDefaultRules, getPrefs, setPrefs, connLabel, go, getModules, saveModules, modulesFromMarkdown, modulesToMarkdown, isReadingColor, DEFAULT_PREFS, READING_THEMES, READING_DIMENSIONS, readingTheme, readingDimension } from '../state.js';
 import { listReadingFonts, importReadingFont, deleteReadingFont } from '../reading-fonts.js';
 import { FORMAT_LABEL, normalizeUrl, guessFormat, testConnection, listModels } from '../api.js';
+import { canCheckFlexTools, checkFlexTools } from '../flex-tool-check.js';
 import { parseServiceAccount } from '../vertex.js';
 import { getRelay, saveRelay, testRelay } from '../relay.js';
 import { DEFAULT_RULES } from '../prompt.js';
@@ -498,7 +499,9 @@ export async function render(root, { section }) {
       id: uid(), name: '', format: 'auto', baseUrl: '', apiKey: '', model: '', maxTokens: 8000, mt8000: true, temperature: '', stream: true, createdAt: Date.now(),
     };
     if (duplicate) Object.assign(c, { id: uid(), name: '', createdAt: Date.now() });
-    const s = sheet({ title: duplicate ? '复制连接' : isNew ? '添加连接' : '编辑连接' });
+    let flexCheck;
+    const s = sheet({ title: duplicate ? '复制连接' : isNew ? '添加连接' : '编辑连接',
+      onClose: () => flexCheck?.abort() });
 
     const name = el('input', { type: 'text', placeholder: duplicate ? '留空则显示模型名' : '随便起个名字，例：我的中转' }); name.value = c.name || '';
     const fmt = el('select');
@@ -659,6 +662,28 @@ export async function render(root, { section }) {
       },
     }, '测试连接');
 
+    const flexStatus = el('div', { class: 'hint', role: 'status' });
+    const flexButton = !isNew && canCheckFlexTools(existing) ? el('button', {
+      type: 'button', class: 'btn block',
+      onclick: async () => {
+        if (flexCheck) { flexCheck.abort(); return; }
+        flexCheck = new AbortController();
+        flexButton.textContent = '停止检测';
+        let stage = '读取连接';
+        try {
+          const check = await checkFlexTools(existing, { signal: flexCheck.signal, onPhase: phase => {
+            stage = phase === 'call' ? '第 1 步，等待模型发回工具调用' : '第 2 步，回传模拟工具结果';
+            flexStatus.textContent = stage + '…';
+          } });
+          flexStatus.textContent = `通过。模型成功发回工具调用，也读到了工具结果（${check.viaRelay ? '服务器转发' : '直连'} · ${check.stream ? '流式请求' : '非流式请求'}）。`;
+        } catch (error) { flexStatus.textContent = stage + ' · ' + error.message; }
+        finally {
+          flexCheck = null;
+          flexButton.textContent = '检测工具调用';
+        }
+      },
+    }, '检测工具调用') : null;
+
     const relayWarning = el('small');
 
     s.body.append(
@@ -696,7 +721,9 @@ export async function render(root, { section }) {
       el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '正文提示缓存', el('small', { text: '适用于官方 Claude 和支持显式缓存的 Vertex Gemini。Google 会把固定前缀保存约 5 分钟，并可能收取存储费。' })),
         el('label', { class: 'switch' }, promptCache, el('span'))),
       el('div', { style: { marginTop: '12px' } }, testBtn),
-      log
+      log,
+      flexButton && el('div', { style: { marginTop: '12px' } }, flexButton,
+        el('div', { class: 'hint' }, '使用已保存的这条 API 连接，最多发送两次虚构测试请求。'), flexStatus)
     );
     showMode();
     showFmt();
