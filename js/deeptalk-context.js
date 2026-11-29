@@ -1,4 +1,5 @@
 import { currentMaterial, MATERIAL_SLOTS } from './deeptalk-materials.js';
+import { memoryDay, shortMemoryDay, snapshotText } from './deeptalk-timeline.js';
 import { topicReferences } from './deeptalk-topics.js';
 
 const CONVERSATION_GUIDE = `这是独立的日常文字聊天。先接住用户在这条消息里真正想说的事。用户只是分享或玩梗时自然接话，需要分析时再展开。用自然的完整段落，不使用跑团、角色动作或选项格式，不为延续对话强行追问。
@@ -116,11 +117,12 @@ function memoryCandidates(entries, query, topics, activeSensitive, selected) {
     const manual = selected.has(key);
     const required = entry.sensitiveTopics || [];
     if (!manual && (entry.manualOnly || required.some(topic => !activeSensitive.includes(topic)))) return [];
-    const text = entry.text === entry.quote ? entry.quote : `${entry.text}\n原话：${entry.quote}`;
+    const text = entry.meaning ? `${entry.text}｜${entry.meaning}` :
+      entry.text === entry.quote ? entry.quote : `${entry.text}\n原话：${entry.quote}`;
     const memoryTopics = topicList(text);
     const score = overlapScore(query, text) + (memoryTopics.some(topic => topics.includes(topic)) ? 6 : 0) + (entry.pinned ? 2 : 0);
     if (!manual && score < 3) return [];
-    return [{ key, title: '聊天记忆 · ' + new Date(entry.at).toLocaleDateString('zh-CN'), text, manual,
+    return [{ key, title: '聊天记忆 · ' + shortMemoryDay(entry.day || memoryDay(entry.at)), text, manual,
       sensitive: required[0] || '', sensitiveTopics: required, score: manual ? 90 : score }];
   });
 }
@@ -165,7 +167,7 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
     if (++regularPicked >= (storyParts.length ? 2 : 3)) break;
   }
   const prefix = [CONVERSATION_GUIDE, ...new Map(stable.map(part => [normalized(part.text), part.text])).values()].join('\n\n');
-  const snapshot = (memory.snapshot || []).filter(entry => !entry.sensitiveTopics?.length).map(entry => `${entry.label}：${entry.quote}`).join('\n');
+  const snapshot = snapshotText(memory);
   const references = picked.map(part => part.story
     ? '【跑团存档引文】\n' + JSON.stringify({ 出处: part.title, 原文: part.text, ...(part.cards?.length ? { 角色梗概: part.cards } : {}) })
     : `【${part.title}】\n${part.text}`).join('\n\n');

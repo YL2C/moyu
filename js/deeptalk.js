@@ -6,6 +6,7 @@ import { normalizeUsage, computeCost, recordUsage, getRequestLog, CUR } from './
 import { uid, APP_VERSION } from './util.js';
 import { buildDeepTalkContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
 import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
+import { appendTimeline, memoryDay, migrateTimeline, TIMELINE_VERSION } from './deeptalk-timeline.js';
 import { TOPIC_RECALL_KIND, canSelectTopic, readStoryKeywordVariants, readTopicChoices, storyKeywordExpansionInput,
   topicSelectionInput } from './deeptalk-topics.js';
 import { chatStoryReferences, findChatStoryReferences } from './deeptalk-story-recall.js';
@@ -18,6 +19,8 @@ const MATERIALS_KEY = PREFIX + 'materials';
 const THREAD_KEY = PREFIX + 'thread';
 const MEMORY_USAGE_KEY = PREFIX + 'memoryUsage';
 export const MEMORY_KEY = PREFIX + 'memory';
+const MEMORY_MIGRATION_BACKUP = PREFIX + 'memoryBeforeTimeline';
+const emptyMemory = () => ({ entries: [], snapshot: [], processed: [], omitted: [], mutedContexts: [] });
 export const EFFORT_LABELS = Object.freeze({ default: '接口默认', low: '轻松', medium: '标准', high: '深入', xhigh: '极深', max: '最大' });
 const CHAT_KIND = '日常聊天';
 export const MEMORY_KIND = '日常记忆整理';
@@ -42,7 +45,24 @@ const defaultSettings = { connectionId: '', efforts: {}, memoryConnectionId: '',
 
 export const deepTalkSettings = async () => ({ ...defaultSettings, ...await db.kvGet(SETTINGS_KEY, {}) });
 export const deepTalkMaterials = () => db.kvGet(MATERIALS_KEY, {});
-export const deepTalkMemory = () => db.kvGet(MEMORY_KEY, { entries: [], snapshot: [], processed: [], omitted: [], mutedContexts: [] });
+export async function deepTalkMemory() {
+  const current = await db.kvGet(MEMORY_KEY, emptyMemory()) ?? emptyMemory();
+  if (current.timelineVersion === TIMELINE_VERSION) return current;
+  try {
+    return await db.kvUpdate([MEMORY_KEY, MEMORY_MIGRATION_BACKUP], stored => {
+      const original = stored[MEMORY_KEY];
+      if (original?.timelineVersion === TIMELINE_VERSION) return { values: {}, result: original };
+      const memory = migrateTimeline({ ...emptyMemory(), ...original });
+      const values = { [MEMORY_KEY]: memory };
+      if (original && !Object.hasOwn(stored[MEMORY_MIGRATION_BACKUP] || {}, 'memory')) {
+        values[MEMORY_MIGRATION_BACKUP] = { memory: original };
+      }
+      return { values, result: memory };
+    });
+  } catch {
+    return { ...current, timelineMigrationFailed: true };
+  }
+}
 export const deepTalkConnections = async () => (await getConnections()).filter(canUseMemoryConnection);
 export const selectedReply = turn => turn?.replies.find(reply => reply.id === turn.selectedId);
 export const usedStoryRecall = turn => selectedReply(turn)?.refs?.some(ref => ref.story === true);
@@ -204,6 +224,8 @@ function obsoleteDerivedMemory(memory, id, nextVersion) {
   if (!memory) return memory;
   return { ...memory, processed: memory.processed.filter(turnId => turnId !== id),
     snapshot: memory.snapshot.filter(item => item.turnId !== id || item.replyId === nextVersion),
+    ...(memory.timeline && { timeline: memory.timeline.map(row => row.entry.turnId === id
+      ? { ...row, excluded: !nextVersion || row.entry.replyId !== nextVersion } : row) }),
     entries: memory.entries.map(item => {
       if (item.turnId !== id) return item;
       if (item.origin === 'organized' && item.replyId !== nextVersion && item.status !== 'deleted') return { ...item, status: 'superseded' };
@@ -697,6 +719,27 @@ export async function updateDeepTalkMemory(update) {
   });
 }
 
+export function showLegacyMemory(enabled) {
+  return updateDeepTalkMemory(memory => ({ ...memory, timelineLegacyView: !!enabled }));
+}
+
+export function changeMemoryTimeline(id, action) {
+  return updateDeepTalkMemory(memory => {
+    const row = memory.timeline?.find(item => item.id === id);
+    if (!row) throw new Error('找不到这条记忆');
+    if (action === 'pin') {
+      return { ...memory, timeline: memory.timeline.map(item => item === row
+        ? { ...item, pinned: !(item.pinned ?? item.entry.pinned) } : item) };
+    }
+    if (action !== 'delete') throw new Error('不支持的记忆操作');
+    const { turnId, quote, label } = row.entry;
+    const matches = entry => entry.turnId === turnId && entry.quote === quote && entry.label === label;
+    const omitted = turnId && quote ? [...memory.omitted, { turnId, quote }] : memory.omitted;
+    return { ...memory, omitted, timeline: memory.timeline.filter(item => item !== row),
+      snapshot: memory.snapshot.filter(entry => !matches(entry)) };
+  });
+}
+
 async function muteLastRecall(turn) {
   const reply = selectedReply(turn);
   if (!reply?.refs?.length || !reply.contextKey) return;
@@ -712,7 +755,8 @@ export async function rememberDeepTalkTurn(turn, reply = null) {
   if (!quote) throw new Error('这一条还没有可记的文字');
   return updateDeepTalkMemory(memory => {
     if (memory.entries.some(entry => entry.status === 'active' && entry.quote === quote && entry.turnId === turn.id)) return memory;
-    const item = { id: uid(), at: Date.now(), text: quote, quote, origin: 'manual', status: 'active', turnId: turn.id,
+    const at = Date.now();
+    const item = { id: uid(), at, day: memoryDay(at), text: quote, quote, origin: 'manual', status: 'active', turnId: turn.id,
       replyId: reply?.id || '', sensitiveTopics: turn.sensitiveTopics || [], manualOnly: false, pinned: false };
     return { ...memory, entries: [...memory.entries, item] };
   });
@@ -726,8 +770,9 @@ export async function reviseDeepTalkMemory(id, patch) {
     const removed = patch.status === 'deleted';
     const omit = removed || edited ? [...memory.omitted, { turnId: entry.turnId, quote: entry.quote }] : memory.omitted;
     const next = { ...entry, ...patch, ...(edited ? { origin: 'manual', quote: patch.text } : {}) };
+    const keepSource = item => item.turnId !== entry.turnId || item.quote !== entry.quote;
     return { ...memory, omitted: omit, entries: memory.entries.map(item => item.id === id ? next : item),
-      snapshot: removed || edited ? memory.snapshot.filter(item => item.turnId !== entry.turnId || item.quote !== entry.quote) : memory.snapshot };
+      snapshot: removed || edited ? memory.snapshot.filter(keepSource) : memory.snapshot };
   });
 }
 
@@ -747,15 +792,20 @@ export async function saveOrganizedDeepTalk(batch, snapshot, candidates) {
       return a.includes(b) || b.includes(a);
     });
     const eligible = item => stable.has(item.turnId) && !hasOmission(item);
-    const seen = new Set(memory.entries.filter(entry => entry.status !== 'superseded').map(entry => entry.quote.trim()));
+    const seen = new Set(memory.entries.filter(entry => entry.status !== 'superseded')
+      .map(entry => String(entry.quote ?? entry.text ?? '').trim()));
     const additions = [];
     for (const entry of candidates.filter(eligible)) {
       if (seen.has(entry.quote.trim())) continue;
       seen.add(entry.quote.trim());
       additions.push(entry);
     }
+    const rows = snapshot.filter(eligible);
+    const latestByLabel = new Map();
+    for (const row of rows) if (!latestByLabel.has(row.label)) latestByLabel.set(row.label, row);
     const next = { ...memory,
-      snapshot: stable.size ? snapshot.filter(eligible) : memory.snapshot,
+      snapshot: stable.size ? [...latestByLabel.values()] : memory.snapshot,
+      ...(memory.timeline && rows.length && { timeline: appendTimeline(memory.timeline, rows) }),
       entries: [...memory.entries, ...additions],
       processed: [...new Set([...memory.processed, ...stable])],
     };

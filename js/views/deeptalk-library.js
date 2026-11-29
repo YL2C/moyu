@@ -1,12 +1,13 @@
 import { db } from '../db.js';
 import { setStoryIndexMode, storyIndexMode } from '../deeptalk-story-index.js';
 import { el, sheet, pickRawFile, toast, promptText } from '../util.js';
+import { memoryDay, shortMemoryDay, timelineGroups, TIMELINE_LIMIT } from '../deeptalk-timeline.js';
 import { connLabel, go } from '../state.js';
 import { MATERIAL_SLOTS, MATERIAL_LABELS, TOPIC_SLOTS, MATERIAL_MAX_BYTES, RECALL_LABELS,
   parseMaterialPackage, parseTopicDocument, currentMaterial } from '../deeptalk-materials.js';
 import { deepTalkMaterials, deepTalkMemory, deepTalkSettings, deepTalkConnections, saveDeepTalkMaterials, saveMaterialEdit,
   restoreMaterialEdition, reviseDeepTalkMemory, saveDeepTalkSettings, readDeepTalkTurn,
-  refreshStoryIndexesNow, storyIndexMaintenanceStatus } from '../deeptalk.js';
+  refreshStoryIndexesNow, storyIndexMaintenanceStatus, changeMemoryTimeline, showLegacyMemory } from '../deeptalk.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
 const date = timestamp => new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
@@ -105,6 +106,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
     const document = versions.find(version => version.id === versionId) || active;
     const editable = document.id === active.id;
     const part = document.sections.find(section => section.id === partId) || document.sections[0];
+    const recallLabel = Object.hasOwn(RECALL_LABELS, part.recall) ? RECALL_LABELS[part.recall] : '';
+    const hint = typeof part.hint === 'string' ? part.hint.trim() : '';
     const versionSelect = el('select', { 'aria-label': '资料版本', onchange: event => drawDocument(slot, record, event.target.value, part.id) },
       versions.map(version => el('option', { value: version.id, selected: version.id === document.id },
         `${version.id === record.original.id ? '导入原件' : date(version.at)}${version.id === active.id ? ' · 使用中' : ''}`)));
@@ -133,7 +136,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
         toast('已保存新版本');
       } catch (error) { toast(error.message); save.disabled = false; }
     });
-    content.replaceChildren(button('返回资料', () => void draw()),
+    content.replaceChildren(...[button('返回资料', () => void draw()),
       el('h3', {}, MATERIAL_LABELS[slot]),
       el('div', { class: 'deeptalk-panel-actions' }, versionSelect,
         !editable && button('启用该版本', async () => {
@@ -142,20 +145,68 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
         })),
       el('div', { class: 'deeptalk-panel-actions' }, find, button('查找', search)), full,
       el('h3', {}, '按段编辑'), sectionSelect,
-      el('p', { class: 'deeptalk-subtle' }, `默认调用 · ${RECALL_LABELS[part.recall]}`),
-      part.hint && el('p', { class: 'deeptalk-subtle' }, part.hint), editor,
+      recallLabel && el('p', { class: 'deeptalk-subtle' }, `默认调用 · ${recallLabel}`),
+      hint && !/^(?:undefined|null)$/i.test(hint) && el('p', { class: 'deeptalk-subtle' }, hint), editor,
       ...(editable ? [el('label', { class: 'deeptalk-check' }, onlyManual, '仅手动带入')] : []),
       el('div', { class: 'deeptalk-panel-actions' }, editable && save,
         editable && !part.duplicateOf && !(Object.hasOwn(TOPIC_SLOTS, slot) && part.recall === 'view_only') &&
-          button('带入下一条', () => { onCarry(`${slot}/${part.id}`, part.title); panel.close(); })));
+          button('带入下一条', () => { onCarry(`${slot}/${part.id}`, part.title); panel.close(); }))].filter(Boolean));
   }
 
   function drawMemories(memory) {
-    const recent = (memory.snapshot || []).map(item => el('div', { class: 'deeptalk-list-item' },
-      el('span', { class: 'deeptalk-subtle' }, item.label), el('div', { class: 'deeptalk-quote' }, item.quote)));
+    const hasTimeline = Array.isArray(memory.timeline);
+    const toggle = hasTimeline && button(memory.timelineLegacyView ? '启用追加列表' : '切回旧版显示', async () => {
+      try { await showLegacyMemory(!memory.timelineLegacyView); await draw('memories'); }
+      catch (error) { toast(error.message); }
+    });
+    const timeline = hasTimeline && !memory.timelineLegacyView ? timelineList(memory.timeline) :
+      el('div', {}, (Array.isArray(memory.snapshot) ? memory.snapshot : []).filter(Boolean)
+        .map(item => el('div', { class: 'deeptalk-list-item' },
+          el('span', { class: 'deeptalk-subtle' }, item.label), el('div', { class: 'deeptalk-quote' }, item.quote))));
     const entries = (memory.entries || []).filter(item => ['active', 'candidate'].includes(item.status)).reverse();
-    content.replaceChildren(el('h3', {}, '近期脉络'), ...(recent.length ? recent : [el('p', { class: 'deeptalk-subtle' }, '整理后显示近期发言。')]),
-      el('h3', {}, '长期记忆'), ...(entries.length ? entries.map(memoryCard) : [el('p', { class: 'deeptalk-subtle' }, '聊天里点「记住这条」，也可以从整理候选中保存。')]));
+    content.replaceChildren(...[el('h3', {}, '近期脉络'),
+      hasTimeline && el('p', { class: 'deeptalk-subtle' }, `首次迁移保留 ${memory.migratedTimelineCount} 条旧记忆`),
+      memory.timelineMigrationFailed && el('p', { class: 'deeptalk-subtle', role: 'status' }, '迁移未完成，正在使用旧版记忆。重新打开可再试。'),
+      toggle, timeline,
+      el('h3', {}, '长期记忆'), ...(entries.length ? entries.map(memoryCard) : [el('p', { class: 'deeptalk-subtle' }, '聊天里点「记住这条」，也可以从整理候选中保存。')])].filter(Boolean));
+  }
+
+  function timelineList(rows) {
+    const { recent, history } = timelineGroups(rows);
+    const search = el('input', { type: 'search', 'aria-label': '搜索近期和历史记忆', placeholder: '搜索近期和历史记忆' });
+    const results = el('div');
+    const card = ({ id, day, entry, pinned = entry.pinned }) => {
+      const change = async action => {
+        try { await changeMemoryTimeline(id, action); await draw('memories'); }
+        catch (error) { toast(error.message); }
+      };
+      return el('div', { class: 'deeptalk-list-item' },
+        el('div', { class: 'deeptalk-quote' }, [shortMemoryDay(day), entry.text || entry.quote, entry.meaning].filter(Boolean).join('｜')),
+        entry.text && entry.text !== entry.quote && el('details', {}, el('summary', {}, '查看原话'), el('p', {}, entry.quote)),
+        el('div', { class: 'deeptalk-panel-actions' }, button(pinned ? '取消置顶' : '置顶', () => change('pin')),
+          button('删除', () => change('delete'))));
+    };
+    const drawResults = () => {
+      const term = search.value.trim().normalize('NFKC').toLowerCase();
+      const matches = row => !term || [row.day, shortMemoryDay(row.day), row.entry.label, row.entry.text, row.entry.quote, row.entry.meaning]
+        .some(value => typeof value === 'string' && value.normalize('NFKC').toLowerCase().includes(term));
+      const sections = [];
+      for (const label of new Set([...recent, ...history].map(row => row.entry.label))) {
+        const current = recent.filter(row => row.entry.label === label && matches(row));
+        const past = history.filter(row => row.entry.label === label && matches(row));
+        if (!current.length && !past.length) continue;
+        if (current.length) sections.push(el('h4', {}, label), ...current.map(card));
+        if (past.length) {
+          const name = { 近期近况: '历史近况', 新梗: '历史新梗' }[label] || `历史${label}`;
+          sections.push(el('details', { open: !!term }, el('summary', {}, `${name} · ${past.length} 条`), past.map(card)));
+        }
+      }
+      results.replaceChildren(...(sections.length ? sections :
+        [el('p', { class: 'deeptalk-subtle' }, term ? '没有找到这条记忆' : '整理后显示近期发言。')]));
+    };
+    search.addEventListener('input', drawResults);
+    drawResults();
+    return el('div', {}, el('p', { class: 'deeptalk-subtle' }, `每类展示 ${TIMELINE_LIMIT} 条，其余可在历史中查看。`), search, results);
   }
 
   function memoryCard(entry) {
@@ -164,8 +215,9 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
       catch (error) { toast(error.message); }
     };
     return el('article', { class: 'deeptalk-list-item' },
-      el('div', { class: 'deeptalk-subtle' }, [entry.status === 'candidate' ? '待确认' : '已记住', entry.pinned && '已置顶', date(entry.at)].filter(Boolean).join(' · ')),
-      el('div', { class: 'deeptalk-quote' }, entry.text),
+      el('div', { class: 'deeptalk-subtle' }, [entry.status === 'candidate' ? '待确认' : '已记住', entry.pinned && '已置顶',
+        entry.kind === 'preference' && '相处偏好', shortMemoryDay(entry.day || memoryDay(entry.at))].filter(Boolean).join(' · ')),
+      el('div', { class: 'deeptalk-quote' }, [entry.text, entry.meaning].filter(Boolean).join('｜')),
       entry.text !== entry.quote && el('div', { class: 'deeptalk-subtle deeptalk-quote' }, `原话：${entry.quote}`),
       el('div', { class: 'deeptalk-panel-actions' },
         entry.status === 'candidate' && button('确认保存', () => change({ status: 'active' })),

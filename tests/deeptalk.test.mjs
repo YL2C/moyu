@@ -149,8 +149,12 @@ test('切换 Sol / Flex、单条深入和重写使用同一线程与各自参数
     requestBodies.push(body);
     const archive = body.model === 'example-archivist';
     const input = archive && JSON.parse(body.messages.at(-1).content)[0];
-    const content = archive ? JSON.stringify({ snapshot: [{ category: '近期近况', turnId: input.turnId, quote: input.text }],
-      memories: [{ turnId: input.turnId, quote: input.text }, { turnId: input.turnId, quote: '测试模型编造的内容' }] }) : '<think>hidden</think>测试回复';
+    const content = archive ? JSON.stringify({ snapshot: [
+      { category: '近期近况', turnId: input.turnId, quote: input.text, text: '最近学会了一道菜。' },
+      { category: '在意的事', turnId: input.turnId, quote: input.text, text: input.text + '。' },
+      { category: '新梗', turnId: input.turnId, quote: input.text, text: '示例梗', meaning: '一道反复练习的菜' },
+    ], memories: [{ turnId: input.turnId, quote: input.text, kind: 'term', text: '练手菜', meaning: '用来练习的菜' },
+      { turnId: input.turnId, quote: '测试模型编造的内容' }] }) : '<think>hidden</think>测试回复';
     return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 2 },
         ...(body.model.endsWith(':flex') ? { prompt_tokens_details: { cached_tokens: 4 } } : {}),
@@ -188,6 +192,10 @@ test('切换 Sol / Flex、单条深入和重写使用同一线程与各自参数
   assert.doesNotMatch(JSON.stringify(requestBodies.at(-1)), /轻松聊|私密旧事|测试用分手片段/);
   const memory = await deepTalkMemory();
   assert.equal(memory.entries[0].status, 'candidate');
+  assert.equal(memory.entries[0].meaning, '用来练习的菜');
+  assert.deepEqual(memory.timeline.map(row => row.entry.text), ['最近学会了一道菜。', '示例梗']);
+  assert.equal(memory.timeline[1].entry.meaning, '一道反复练习的菜');
+  assert.equal(memory.timeline[0].entry.quote, first.text);
   await rememberDeepTalkTurn(second);
   await setTurnExcluded(second.id, true);
   const after = await deepTalkMemory();
@@ -277,6 +285,8 @@ test('聊天页显示用量和花费，普通入口和专题卡片都能导入�
   assert.deepEqual(names, ['核心名片', '长期档案', '敏感记忆', '健身与运动', '兰瓷×颜令']);
   findButton('查看全文与编辑').click();
   assert.equal(document.querySelector('[aria-label="核心名片全文"]').value, pack.documents[2].text);
+  assert.match(document.querySelector('.deeptalk-sheet-content').textContent, /默认调用 · 常驻/);
+  assert.doesNotMatch(document.querySelector('.deeptalk-sheet-content').textContent, /undefined/);
   assert.doesNotMatch(document.querySelector('.deeptalk-feed').textContent, /^false/);
 
   const fitness = source('fitness', [['fitness-1', '训练记录🐾\r\n这次学会了新动作。', 'soft_recall']]);
@@ -1000,7 +1010,8 @@ test('语义定书后唯一角色卡直送，承接同名角色，切书和回�
   assert.deepEqual(calls.slice(beforeDaily).map(call => call.kind), ['main']);
   assert.equal(daily.storyRoute, undefined);
   assert.ok(!daily.refs.some(ref => ref.story));
-  assert.equal(calls.at(-1).body.messages.at(-1).content, '我今天买了橙子');
+  assert.match(calls.at(-1).body.messages.at(-1).content, /我今天买了橙子$/u);
+  assert.doesNotMatch(calls.at(-1).body.messages.at(-1).content, /跑团存档引文|南岚春日/u);
 });
 
 test('索引增量更新按故事去重，手动补充保留，索引进入加密跑团备份', async () => {
