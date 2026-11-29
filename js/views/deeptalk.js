@@ -325,13 +325,13 @@ export async function render(root) {
           el('p', { class: 'deeptalk-subtle' }, `原文约 ${number(historyTokens)} Token · 总输入预估 ${number(estimatedInputTokens)} / ${number(targetTokens)} Token`),
           el('p', { class: 'deeptalk-subtle' }, [samples ? `使用同一线路的 ${samples} 次真实用量校准` : '等待同一线路回传用量校准',
             actual != null && `接口回报输入 ${number(actual)} Token（估算误差 ${Math.round(100 * Math.abs(estimatedInputTokens - actual) / actual)}%）`,
-            text && '发送时会计入当轮联想资料'].filter(Boolean).join(' · ')),
-          idleReduced && el('p', { class: 'deeptalk-subtle' }, `间隔超过 6 小时且较早消息已整理，本轮保留最近 ${minimum} 轮。`),
-          hardLimited && el('p', { class: 'deeptalk-reply-status' }, hardBlocked
-            ? `本轮发言与资料已超出连接的上下文硬上限 ${number(hardLimit)} Token，请精简输入后发送。`
-            : `连接的上下文硬上限为 ${number(hardLimit)} Token，已进一步减少带入的旧对话。`),
-          (overTarget || actual > targetTokens) && el('p', { class: 'deeptalk-reply-status' }, overTarget
-            ? '本轮输入超过目标预算，保留了可发送的完整问答。' : '接口实报输入超过目标预算。'));
+            text && '发送时会计入当轮联想资料'].filter(Boolean).join(' · ')));
+        if (idleReduced) panel.body.append(el('p', { class: 'deeptalk-subtle' }, `间隔超过 6 小时且较早消息已整理，本轮保留最近 ${minimum} 轮。`));
+        if (hardLimited) panel.body.append(el('p', { class: 'deeptalk-reply-status' }, hardBlocked
+          ? `本轮发言与资料已超出连接的上下文硬上限 ${number(hardLimit)} Token，请精简输入后发送。`
+          : `连接的上下文硬上限为 ${number(hardLimit)} Token，已进一步减少带入的旧对话。`));
+        if (overTarget || actual > targetTokens) panel.body.append(el('p', { class: 'deeptalk-reply-status' }, overTarget
+          ? '本轮输入超过目标预算，保留了可发送的完整问答。' : '接口实报输入超过目标预算。'));
       }
       const groups = [['常驻原文', preview?.always], ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory)]];
       if (!text) {

@@ -163,6 +163,7 @@ test('本轮资料显示窗口起点、待整理数、实报值和红色超预�
   t.after(unmount);
   [...document.querySelectorAll('button')].find(button => button.textContent === '本轮资料').click();
   await new Promise(resolve => setTimeout(resolve, 0));
+  assert.doesNotMatch(document.querySelector('[role="dialog"] .sb').textContent, /false/);
   assert.match(document.body.textContent, /带入 10 轮完整问答 · 窗口外 6 轮待整理/);
   assert.match(document.body.textContent, /窗口起点 · 2026/);
   assert.match(document.body.textContent, /接口回报输入 25,000 Token/);
