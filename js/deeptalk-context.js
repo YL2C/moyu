@@ -127,7 +127,8 @@ function memoryCandidates(entries, query, topics, activeSensitive, selected) {
   });
 }
 
-export function buildDeepTalkContext({ text, turns = [], materials = {}, memory = {}, manualKeys = [], automaticTopic = '', automaticStories = [], storyTitle = '' }) {
+export function buildDeepTalkContext({ text, turns = [], materials = {}, memory = {}, manualKeys = [], automaticTopic = '',
+  automaticStories = [], storyTitle = '', historyRecall }) {
   const previous = turns.at(-1);
   const topics = topicList(text);
   const activeSensitive = sensitiveTopics(text, previous);
@@ -181,6 +182,7 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
     : `【${part.title}】\n${part.text}`).join('\n\n');
   const sections = [];
   if (snapshot) sections.push('【近期脉络】\n' + snapshot);
+  if (historyRecall?.text) sections.push(historyRecall.text);
   if (storyParts.length && storyTitle) sections.push(`以下是你们之前玩的跑团《${storyTitle.slice(0, 60)}》里的内容`);
   if (references) sections.push('【按需背景参考】\n' + references);
 
@@ -198,8 +200,11 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   const currentMessage = sections.length
     ? `<turn_references>\n${sections.join('\n\n').replace(/<(?=\/?turn_references\b)/gi, '&lt;')}\n</turn_references>\n\n${text}` : text;
   return { system: prefix, cachePrefix: prefix, messages: [...history, { role: 'user', content: currentMessage }],
-    activeSensitive, used: picked.map(({ key, title, topic, manual, story, cards }) => ({ key, title,
+    activeSensitive, used: [...picked.map(({ key, title, topic, manual, story, cards }) => ({ key, title,
       ...(topic ? { topic: manual ? 'manual' : 'automatic' } : {}), ...(story ? { story: true } : {}),
-      ...(cards?.length ? { characters: cards.map(card => card.角色) } : {}) })), contextKey: key,
+      ...(cards?.length ? { characters: cards.map(card => card.角色) } : {}) })),
+      ...(historyRecall?.hits || []).map(({ id, day }) => ({
+        key: 'chat-history/' + id, title: day || '日期未知', chatHistory: true,
+      }))], contextKey: key,
     always: stable.map(({ key, title }) => ({ key, title })) };
 }

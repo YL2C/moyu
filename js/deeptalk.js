@@ -7,6 +7,8 @@ import { uid, APP_VERSION } from './util.js';
 import { buildDeepTalkContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
 import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
 import { appendTimeline, memoryDay, migrateTimeline, TIMELINE_VERSION } from './deeptalk-timeline.js';
+import { findHistoryHits, formatHistoryHits, historyExpansionInput, historyExpansionTerms, HISTORY_MISS,
+  planHistoryRecall } from './deeptalk-history.js';
 import { TOPIC_RECALL_KIND, canSelectTopic, readStoryKeywordVariants, readTopicChoices, storyKeywordExpansionInput,
   topicSelectionInput } from './deeptalk-topics.js';
 import { chatStoryReferences, findChatStoryReferences } from './deeptalk-story-recall.js';
@@ -28,11 +30,13 @@ const REWRITE_KIND = '重写日常回复';
 const RETRY_KIND = '重试日常回复';
 const RESUME_KIND = '接回日常回复';
 const STORY_RESEARCH_KIND = '重搜';
+const HISTORY_RESEARCH_KIND = '聊天原文扩词';
 const CHAT_LABEL = '聊天回复';
 const REPEAT_LABEL = '重写 / 重试';
 const MEMORY_LABEL = '整理记忆';
 const AUXILIARY_LABELS = { [MEMORY_KIND]: MEMORY_LABEL, [TOPIC_RECALL_KIND]: TOPIC_RECALL_KIND,
-  [STORY_INDEX_KIND]: STORY_INDEX_KIND, [STORY_ROUTE_KIND]: '路由', [STORY_RESEARCH_KIND]: STORY_RESEARCH_KIND };
+  [STORY_INDEX_KIND]: STORY_INDEX_KIND, [STORY_ROUTE_KIND]: '路由', [STORY_RESEARCH_KIND]: STORY_RESEARCH_KIND,
+  [HISTORY_RESEARCH_KIND]: HISTORY_RESEARCH_KIND };
 const REQUEST_LABELS = {
   [CHAT_KIND]: CHAT_LABEL, [REWRITE_KIND]: '重写回复', [RETRY_KIND]: '重试回复',
   [RESUME_KIND]: '接回回复', ...AUXILIARY_LABELS,
@@ -122,6 +126,34 @@ export async function* readDeepTalkPages({ beforeTurnId, skipLast = 0, signal } 
 }
 
 export async function readDeepTalkTurn(id) { return db.kvGet(turnKey(id), null); }
+
+async function searchDeepTalkHistory(plan, { signal, beforeTurnId, activeTopics, blocked, expand }) {
+  const turns = [];
+  for await (const page of readDeepTalkPages({ beforeTurnId, signal })) {
+    turns.push(...page.map(({ id, at, utcOffsetMinutes, text, replies, selectedId, ...flags }) => ({
+      id, at, utcOffsetMinutes, text, selectedId, replies: replies?.filter(reply => reply.id === selectedId),
+      sensitiveTopics: flags.sensitiveTopics, excludeContext: flags.excludeContext, manualOnly: flags.manualOnly,
+    })));
+  }
+  if (signal.aborted || !turns.length) return { hits: [] };
+  let hits = findHistoryHits(turns, plan, activeTopics, [], blocked);
+  let expanded = false;
+  let variants = [];
+  if (!hits.length && plan.definite && expand && !signal.aborted) {
+    expanded = true;
+    variants = await expand();
+    if (!signal.aborted && variants.length) hits = findHistoryHits(turns, plan, activeTopics, variants, blocked);
+  }
+  if (!hits.length || signal.aborted) return { hits: [], expanded };
+  const positions = new Set(hits.flatMap(({ index }) => [-2, -1, 0, 1, 2].map(delta => index + delta))
+    .filter(index => turns[index]));
+  const current = await db.kvGetMany([...positions].map(index => turnKey(turns[index].id)));
+  // Read the selected neighborhoods again so newly excluded or changed content cannot be sent.
+  for (const [i, position] of [...positions].entries()) turns[position] = current[i] || { excludeContext: true };
+  hits = hits.flatMap(({ index }) =>
+    findHistoryHits([turns[index]], plan, activeTopics, variants, blocked).map(hit => ({ ...hit, index })));
+  return { hits, expanded, text: formatHistoryHits(turns, hits, activeTopics, blocked) };
+}
 
 const validTokenCount = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -399,7 +431,8 @@ function emptyStoryLookupStatus(lookup) {
   return 'no_match';
 }
 
-async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal, onSearching }) {
+async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal,
+  onSearching, historyPlan, historySelector, beforeTurnId, storySkip }) {
   const started = Date.now();
   const controller = new AbortController();
   const limit = controller.signal;
@@ -419,6 +452,7 @@ async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, se
   let storyRouting;
   let semanticUsed = false;
   let storyScope = settings;
+  let historyRecall;
   const blocked = new Set((memory.mutedContexts || []).filter(item => item.context === recallContextKey(prompt)).flatMap(item => item.keys));
   const available = found => found.rows.filter(row => !blocked.has(row.key));
   const requestedCards = () => storyRoute ? (lookup.requestedCards || []).filter(row => row.storyId === storyRoute.storyId && !blocked.has(row.key)) : [];
@@ -433,12 +467,33 @@ async function recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, se
   };
   const finish = (storyLookupStatus, automaticStories = [], automaticTopic = '') => ({
     storyLookupStatus, automaticStories, automaticTopic, storyClarification: lookup.clarify,
-    storyLookupDetails: lookup.details, storyRoute, storyTitle: storyRoute?.title, storyRouting, storyRecallMs: Date.now() - started,
+    storyLookupDetails: lookup.details, storyRoute, storyTitle: storyRoute?.title, storyRouting, storyRecallMs: Date.now() - started, historyRecall,
   });
   const timer = setTimeout(() => stop('timeout'), RECALL_LIMIT);
 
   try {
     if (signal?.aborted) return finish('skipped');
+    if (historyPlan) {
+      onSearching('history');
+      const activeTopics = historyPlan.definite ? sensitiveTopics(prompt) : [];
+      const found = await wait(() => searchDeepTalkHistory(historyPlan, {
+        signal: limit, beforeTurnId, activeTopics, blocked,
+        expand: historySelector && (async () => {
+          onSearching('history-expand');
+          const answer = await askTopicAssistant(historySelector, historyExpansionInput(prompt), limit,
+            { kind: HISTORY_RESEARCH_KIND, routing: true, maxTokens: 100 });
+          return answer.text ? historyExpansionTerms(answer.text) : [];
+        }),
+      }).catch(() => null));
+      const status = found?.text ? 'hit' : limit.aborted ? 'timeout' : found ? 'miss' : 'failed';
+      historyRecall = {
+        status, definite: historyPlan.definite, days: historyPlan.days, ms: Date.now() - started,
+        expanded: !!found?.expanded, text: found?.text,
+        hits: (found?.hits || []).map(({ id, day }) => ({ id, day })),
+      };
+      if (status === 'hit' || historyPlan.definite || limit.aborted) return finish('skipped');
+    }
+    if (storySkip) return finish(settings.autoStoryRecall ? storySkip : 'off');
     if (settings.autoStoryRecall) {
       onSearching('start');
       indexes = await wait(() => readStoryIndexes(settings).catch(() => [])) || [];
@@ -609,11 +664,16 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     if (!prompt || prompt.length > MAX_USER_CHARS) throw new Error('请输入 1 至 24000 字');
     if (!turnId && isRecallFeedback(prompt)) await muteLastRecall(thread.turns.at(-1));
     const history = previousTurn ? thread.turns.slice(0, -1) : thread.turns;
-    const selector = (settings.autoTopics || settings.autoStoryRecall) && connections.find(conn => conn.id === settings.memoryConnectionId);
+    const historySelector = connections.find(conn => conn.id === settings.memoryConnectionId);
+    const selector = (settings.autoTopics || settings.autoStoryRecall) && historySelector;
     const previous = history.at(-1);
     const skipped = storyRecallSkip(prompt, previous, manualKeys);
+    const historyPlan = !pending && !['manual', 'skipped'].includes(skipped) && planHistoryRecall({
+      text: prompt, at: previousTurn?.at ?? +submitted,
+      offset: previousTurn ? previousTurn.utcOffsetMinutes : -submitted.getTimezoneOffset(), recent: history, memory,
+    });
     let recall = { storyLookupStatus: settings.autoStoryRecall ? skipped || 'skipped' : 'off' };
-    if (!pending && !skipped && !signal?.aborted && (settings.autoStoryRecall || selector)) {
+    if (!pending && !signal?.aborted && (historyPlan || (!skipped && (settings.autoStoryRecall || selector)))) {
       const recent = previous && !previous.excludeContext && !previous.sensitiveTopics?.length ? previous.text : '';
       const recentTurns = history.slice(-3).flatMap(turn => {
         const reply = selectedReply(turn);
@@ -621,9 +681,11 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           : [{ user: turn.text, assistant: reply.text }];
       });
       const anchor = priorStoryAnchor(previous);
-      recall = await recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal, onSearching });
+      recall = await recallDeepTalkMaterials({ prompt, recent, recentTurns, anchor, settings, selector, materials, memory, signal, onSearching,
+        historyPlan, historySelector, beforeTurnId: previousTurn?.id, storySkip: skipped });
     }
     let { storyLookupStatus } = recall;
+    const { historyRecall } = recall;
     if (signal?.aborted) return null;
     const context = pending ? null : buildDeepTalkContext({
       text: prompt, turns: history, materials, memory, manualKeys, ...recall,
@@ -638,9 +700,14 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const effort = supportsReasoningEffort(conn) ? (deeper ? 'high' : Object.hasOwn(EFFORT_LABELS, storedEffort) ? storedEffort : 'medium') : null;
     const kind = !previousTurn ? CHAT_KIND : selectedReply(previousTurn)?.status === 'done' ? REWRITE_KIND : RETRY_KIND;
     const replyTime = new Date();
+    const historyMiss = historyRecall?.definite && historyRecall.status !== 'hit';
+    const recallReport = historyRecall && {
+      status: historyRecall.status, hits: historyRecall.hits, days: historyRecall.days, ms: historyRecall.ms, expanded: historyRecall.expanded,
+    };
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
       effort, status: 'running', text: '', at: +replyTime, utcOffsetMinutes: -replyTime.getTimezoneOffset(), inputChars: contextLength(context),
       refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus,
+      ...(recallReport && { historyRecall: recallReport }),
       storyLookupDetails: recall.storyLookupDetails, storyRouting: recall.storyRouting, storyRecallMs: recall.storyRecallMs,
       storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || ['title', 'continuation'].includes(recall.storyRoute?.method))
         ? recall.storyRoute : undefined, appVersion: APP_VERSION };
@@ -648,6 +715,11 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       text: prompt, sensitiveTopics: context.activeSensitive };
     let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
     onStart(turn);
+    if (historyMiss) {
+      turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [], inputChars: 0 });
+      onText(HISTORY_MISS);
+      return turn;
+    }
     let visible = pending?.text || '';
     let relayJob = pending?.relayJob ?? '';
     let relayServer = pending?.relayServer ?? '';
@@ -705,6 +777,11 @@ export async function deepTalkRequestPreview(text, manualKeys = []) {
   const context = buildDeepTalkContext({ text: prompt, turns, materials, memory, manualKeys });
   const previous = turns.at(-1);
   const skipped = storyRecallSkip(prompt, previous, manualKeys);
+  const now = new Date();
+  const historyPlan = !['manual', 'skipped'].includes(skipped) && planHistoryRecall({
+    text: prompt, at: +now, offset: -now.getTimezoneOffset(), recent: turns, memory,
+  });
+  if (historyPlan) return { ...context, appVersion: APP_VERSION, historyRecall: { status: 'on_send', days: historyPlan.days } };
   if (!settings.autoStoryRecall || skipped) return { ...context, appVersion: APP_VERSION,
     storyLookupStatus: settings.autoStoryRecall ? skipped : 'off' };
   const recent = previous && !previous.excludeContext && !previous.sensitiveTopics?.length ? previous.text : '';

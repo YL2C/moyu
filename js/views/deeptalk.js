@@ -246,7 +246,7 @@ export async function render(root) {
   async function turnMenu(turn, reply = null) {
     const action = await menu('消息操作', [
       { key: 'remember', label: '记住这条' },
-      { key: 'exclude', label: turn.excludeContext ? '恢复未来上下文' : '从未来上下文排除' },
+      { key: 'exclude', label: turn.excludeContext ? '恢复联想' : '不再联想' },
     ]);
     try {
       if (action === 'remember') { await rememberDeepTalkTurn(turn, reply); toast('已保存到聊天记忆'); }
@@ -305,7 +305,7 @@ export async function render(root) {
       const panel = sheet({ title: text ? '下一条会读取的资料' : '上一条使用的资料', onClose: () => { drawer = null; } });
       drawer = panel;
       const used = preview?.used || preview?.refs || [];
-      const groups = [['常驻原文', preview?.always], ['当轮选读', used.filter(part => part.topic !== 'automatic')]];
+      const groups = [['常驻原文', preview?.always], ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory)]];
       if (!text) {
         groups.push(['专题联想', used.filter(part => part.topic === 'automatic' && !part.story)]);
       }
@@ -314,6 +314,16 @@ export async function render(root) {
       for (const [label, parts] of groups) {
         panel.body.append(el('h3', {}, label), el('p', { class: 'deeptalk-quote' }, parts?.length ? parts.map(part =>
           part.pinned ? part.title + ' · 直接命中' : part.characters?.length ? part.title + ' · 角色梗概：' + part.characters.join('、') : part.title).join('\n') : '无'));
+      }
+      if (preview?.historyRecall) {
+        const recall = preview.historyRecall;
+        const messages = { on_send: '发送后会搜索日常聊天原文。', hit: `带入 ${recall.hits?.length || 0} 处用户原话`,
+          miss: '没有检索到匹配的用户原话。', timeout: '聊天原文检索超时。', failed: '暂时无法读取聊天原文。' };
+        panel.body.append(el('h3', {}, '翻旧账'),
+          el('p', { class: 'deeptalk-subtle' }, [messages[recall.status], recall.expanded && '已尝试一次扩词',
+            Number.isFinite(recall.ms) && (recall.ms / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ')),
+          recall.hits?.length ? el('p', { class: 'deeptalk-quote' }, recall.hits.map(hit => hit.day || '日期未知').join('\n')) :
+            recall.days?.length ? el('p', { class: 'deeptalk-subtle' }, '搜索日期 · ' + recall.days.join('、')) : el('span'));
       }
       const lookupStatus = preview?.storyLookupStatus;
       const details = preview?.storyLookupDetails;
@@ -416,7 +426,7 @@ export async function render(root) {
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
-          running.message = '正在回忆…';
+          running.message = stage === 'history' ? '正在查聊天原文…' : stage === 'history-expand' ? '正在用相关词补查…' : '正在回忆…';
           sync();
         },
         onStart: turn => {
