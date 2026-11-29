@@ -28,13 +28,26 @@ export function legacyPendingMemory(row) {
   return { ...fromLegacy(row), type: row.kind === 'preference' ? 'organizer_preference' : 'legacy_candidate' };
 }
 
-function snapshot(values) {
+export function longTermMemoryFromValues(values) {
   return { entries: values[LONG_TERM_KEY] || [], pending: values[PENDING_MEMORY_KEY] || [],
     tombstones: values[MEMORY_TOMBSTONES_KEY] || [] };
 }
 
+export function appendOrganizerPreferences(state, preferences) {
+  const seen = new Set([...state.entries, ...state.pending].map(row => memoryFingerprint(row.content)));
+  for (const row of state.tombstones) seen.add(row.fingerprint);
+  const pending = [...state.pending];
+  for (const row of preferences) {
+    const fingerprint = memoryFingerprint(row.text);
+    if (seen.has(fingerprint) || seen.has(memoryFingerprint(row.quote))) continue;
+    seen.add(fingerprint);
+    pending.push({ ...legacyPendingMemory(row), id: 'preference:' + JSON.stringify([row.turnId, memoryFingerprint(row.quote)]) });
+  }
+  return pending;
+}
+
 function planMigration(values) {
-  const state = snapshot(values);
+  const state = longTermMemoryFromValues(values);
   const legacy = values[LEGACY_MEMORY_KEY];
   const known = new Set([...state.entries, ...state.pending].map(row => row.id));
   const fingerprints = new Set(state.tombstones.map(row => row.fingerprint));
@@ -65,7 +78,7 @@ function planMigration(values) {
     append(MEMORY_TOMBSTONES_KEY, state.tombstones, { id, fingerprint, tags: [], source_turn_ids: sourceIds(row),
       disposition: 'legacy_omission', legacy_fingerprint: row.fingerprint ?? null });
   }
-  return { values: changes, result: snapshot({ ...values, ...changes }) };
+  return { values: changes, result: longTermMemoryFromValues({ ...values, ...changes }) };
 }
 
 export async function readLongTermMemory() {
@@ -78,7 +91,7 @@ export async function readLongTermMemory() {
 export async function changeLongTermMemory(id, action, data = {}) {
   await readLongTermMemory();
   return db.kvUpdate(LONG_TERM_KEYS, values => {
-    const { entries, pending, tombstones } = snapshot(values);
+    const { entries, pending, tombstones } = longTermMemoryFromValues(values);
     const now = localNow();
     if (action === 'accept' || action === 'reject') {
       const row = pending.find(item => item.id === id);

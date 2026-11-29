@@ -7,6 +7,8 @@ import { MEMORY_KEY, deepTalkMemory, generateDeepTalk, saveDeepTalkSettings, sel
 import { organizeDeepTalk } from '../js/deeptalk-memory.js';
 import { buildDeepTalkContext } from '../js/deeptalk-context.js';
 import { memoryDay } from '../js/deeptalk-timeline.js';
+import { changeLongTermMemory, readLongTermMemory } from '../js/long-term-memory.js';
+import { LONG_TERM_KEYS } from '../js/long-term-memory-data.js';
 
 globalThis.indexedDB = new IDBFactory();
 const reply = { id: 'reply', status: 'done', text: '已完成的答复。' };
@@ -23,9 +25,10 @@ async function seed(turns, { processed = [], entries = [], omitted = [] } = {}) 
   await db.putMany('connections', [{ ...connection, id: 'main', model: 'main' }, { ...connection, id: 'archive', model: 'archive' }]);
   await saveDeepTalkSettings({ connectionId: 'main', memoryConnectionId: 'archive', autoMemory: true, autoTopics: false, autoStoryRecall: false });
   await db.kvSet(CHAT_ORGANIZE_JOB, null);
-  await db.kvUpdate(['deeptalk.v1.thread', MEMORY_KEY, ...turns.map(row => 'deeptalk.v1.turn.' + row.id)], () => ({
+  await db.kvUpdate(['deeptalk.v1.thread', MEMORY_KEY, ...LONG_TERM_KEYS, ...turns.map(row => 'deeptalk.v1.turn.' + row.id)], () => ({
     values: { 'deeptalk.v1.thread': turns.map(row => row.id),
       [MEMORY_KEY]: { entries, omitted, processed, snapshot: [], mutedContexts: [] },
+      ...Object.fromEntries(LONG_TERM_KEYS.map(key => [key, []])),
       ...Object.fromEntries(turns.map(row => ['deeptalk.v1.turn.' + row.id, row])) },
   }));
 }
@@ -48,6 +51,35 @@ test('超过 250 轮仍从最旧待整理消息开始，过滤既有来源、删
   assert.deepEqual(await organizeDeepTalk({ automatic: true }), { added: 0, processed: 20, count: 20 });
   assert.equal((await deepTalkMemory()).processed.length, 20);
   assert.equal(await db.kvGet(CHAT_ORGANIZE_JOB), null);
+});
+
+test('小工使用选中的整理线路，20 轮整理后的偏好只进待确认，拒绝后不再重复提出', async t => {
+  const turns = Array.from({ length: 23 }, (_, i) => turn('preference-' + i));
+  turns[0].sensitiveTopics = ['past_relationship'];
+  await seed(turns);
+  await db.put('connections', { ...await db.get('connections', 'archive'), model: 'deepseek-chat' });
+  let quotes;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const request = JSON.parse(init.body);
+    assert.equal(request.model, 'deepseek-chat');
+    assert.equal(!!request.stream, false);
+    quotes = from(init);
+    return respond(JSON.stringify({ ...empty, memories: quotes.slice(0, 2).map((source, i) => ({
+      kind: 'preference', turnId: source.turnId, quote: source.text, text: i ? '希望用简短的句子回应。' : '先确认是否要谈敏感内容。',
+    })) }));
+  });
+  assert.equal((await organizeDeepTalk({ automatic: true })).added, 2);
+  assert.equal(quotes.length, 20);
+  assert.deepEqual((await deepTalkMemory()).entries, []);
+  const first = await readLongTermMemory();
+  const [sensitive, ordinary] = first.pending;
+  assert.equal(sensitive.type, 'organizer_preference');
+  assert.equal(first.entries.length, 0);
+  await changeLongTermMemory(sensitive.id, 'accept');
+  await changeLongTermMemory(ordinary.id, 'reject');
+  assert.equal((await readLongTermMemory()).entries.find(row => row.id === sensitive.id).injection_mode, 'manual_only');
+  assert.equal((await organizeDeepTalk({ automatic: true })).added, 0);
+  assert.equal((await readLongTermMemory()).pending.length, 0);
 });
 
 test('错误 JSON 和全部对不上都保持待整理，部分成功只处理通过校验的来源', async t => {

@@ -1,4 +1,5 @@
 import { streamWithRetry, supportsReasoningEffort } from './api.js';
+import { readLongTermMemory } from './long-term-memory.js';
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
 import { uid } from './util.js';
 import { memoryDay, TIMELINE_VERSION } from './deeptalk-timeline.js';
@@ -56,9 +57,9 @@ function parseResult(text, sources) {
 }
 
 async function pendingBatch(job, signal) {
-  const memory = await deepTalkMemory();
+  const [memory, longTerm] = await Promise.all([deepTalkMemory(), readLongTermMemory()]);
   const backfill = !!job.backfillIds;
-  const known = memorySourceIds(memory, { backfill });
+  const known = memorySourceIds(memory, { backfill, longTerm });
   if (backfill) {
     if (memory.timelineVersion !== TIMELINE_VERSION) throw new Error('请先完成旧记忆迁移再回补。');
     return (await readDeepTalkTurns(job.backfillIds)).filter(turn => isPending(turn, known));
@@ -206,11 +207,11 @@ export async function organizeDeepTalk({ automatic = false, beforeTurnId, resume
 }
 
 export async function estimateMemoryBackfill(connectionId) {
-  const [memory, connections] = await Promise.all([deepTalkMemory(), deepTalkConnections()]);
+  const [memory, connections, longTerm] = await Promise.all([deepTalkMemory(), deepTalkConnections(), readLongTermMemory()]);
   if (memory.timelineVersion !== TIMELINE_VERSION) throw new Error('请先完成旧记忆迁移再回补。');
   const connection = connections.find(item => item.id === connectionId);
   if (!connection) throw new Error('请先选择日常记忆整理 API。');
-  const known = memorySourceIds(memory, { backfill: true });
+  const known = memorySourceIds(memory, { backfill: true, longTerm });
   const ids = [];
   for await (const turns of readDeepTalkPages()) {
     for (const turn of turns) {

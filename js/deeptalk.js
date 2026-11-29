@@ -1,5 +1,6 @@
 import { CHAT_ORGANIZE_JOB, db } from './db.js';
-import { readLongTermMemory, memoryForExistingPrompt } from './long-term-memory.js';
+import { appendOrganizerPreferences, longTermMemoryFromValues, readLongTermMemory, memoryForExistingPrompt } from './long-term-memory.js';
+import { LONG_TERM_KEYS, PENDING_MEMORY_KEY } from './long-term-memory-data.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
 import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
 import { cancelRelayJob, getRelay } from './relay.js';
@@ -124,7 +125,7 @@ async function prepareChatWindow({ thread, history, settings, conn, at, idleAllo
   const state = await readLongTermMemory().catch(() => null);
   const memory = state ? memoryForExistingPrompt(options.memory, state, options.manualKeys) : { ...options.memory, entries: [] };
   const context = buildDeepTalkContext({ ...options, memory, turns: history, prepareOnly: true });
-  const known = memorySourceIds(options.memory);
+  const known = memorySourceIds(options.memory, { longTerm: state });
   const earlier = [];
   let pendingOutside = 0;
   let eligible = history.filter(turn => chatRoundReply(turn, context.activeSensitive)).length;
@@ -1059,7 +1060,7 @@ export async function reviseDeepTalkMemory(id, patch) {
   });
 }
 
-export function memorySourceIds(memory, { backfill = false } = {}) {
+export function memorySourceIds(memory, { backfill = false, longTerm } = {}) {
   return new Set([
     ...(memory.backfilled || []),
     ...(backfill ? [] : memory.processed || []),
@@ -1068,16 +1069,20 @@ export function memorySourceIds(memory, { backfill = false } = {}) {
     ...(memory.snapshot || []).map(item => item.turnId),
     ...(memory.entries || []).filter(entry => entry.status === 'deleted' ||
       (entry.status !== 'superseded' && !entry.excludedSource)).map(entry => entry.turnId),
+    ...[...(longTerm?.entries || []).filter(row => row.status === 'active' && !row.legacy?.excludedSource &&
+      row.legacy?.status === 'candidate'), ...(longTerm?.pending || []), ...(longTerm?.tombstones || [])]
+      .flatMap(row => row.source_turn_ids || []),
   ]);
 }
 
 export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signal, owner, backfill = false } = {}) {
-  const keys = [MEMORY_KEY, ...new Set(batch.map(turn => turnKey(turn.id)))];
+  const keys = [MEMORY_KEY, ...LONG_TERM_KEYS, ...new Set(batch.map(turn => turnKey(turn.id)))];
   if (owner) keys.push(CHAT_ORGANIZE_JOB);
   return db.kvUpdate(keys, stored => {
     if (signal?.aborted || (owner && stored[CHAT_ORGANIZE_JOB]?.owner !== owner)) return { values: {}, result: { added: 0, processed: 0 } };
     const memory = { entries: [], snapshot: [], processed: [], omitted: [], mutedContexts: [], ...stored[MEMORY_KEY] };
-    const known = memorySourceIds(memory, { backfill });
+    const longTerm = longTermMemoryFromValues(stored);
+    const known = memorySourceIds(memory, { backfill, longTerm });
     const stable = new Map(batch.flatMap(turn => {
       const current = stored[turnKey(turn.id)];
       if (!current || known.has(turn.id) || current.selectedId !== turn.selectedId || current.text !== turn.text ||
@@ -1092,11 +1097,15 @@ export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signa
     const seen = new Set(memory.entries.filter(entry => entry.status !== 'superseded')
       .map(entry => String(entry.quote ?? entry.text ?? '').trim()));
     const additions = [];
+    const preferences = [];
     for (const entry of protect(candidates)) {
       if (seen.has(entry.quote.trim())) continue;
       seen.add(entry.quote.trim());
-      additions.push(entry);
+      if (entry.kind === 'preference') preferences.push(entry);
+      else additions.push(entry);
     }
+    const pending = appendOrganizerPreferences(longTerm, preferences);
+    const addedPending = pending.length - longTerm.pending.length;
     const rows = protect(snapshot);
     const latestByLabel = new Map();
     for (const row of rows) if (!latestByLabel.has(row.label)) latestByLabel.set(row.label, row);
@@ -1107,7 +1116,8 @@ export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signa
       processed: [...new Set([...memory.processed, ...stable.keys()])],
       ...(backfill && { backfilled: [...new Set([...(memory.backfilled || []), ...stable.keys()])] }),
     };
-    return { values: { [MEMORY_KEY]: next }, result: { added: additions.length, processed: stable.size } };
+    return { values: { [MEMORY_KEY]: next, ...(addedPending ? { [PENDING_MEMORY_KEY]: pending } : {}) },
+      result: { added: additions.length + addedPending, processed: stable.size } };
   });
 }
 
