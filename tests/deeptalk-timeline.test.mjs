@@ -93,7 +93,10 @@ test('多批追加保留历史、置顶优先、注入限长，删除不触碰�
   assert.equal(saved.timeline.length, 29);
   assert.ok(saved.timeline.some(({ entry }) => entry.turnId === 'new-0' && entry.label === '新梗'));
   assert.deepEqual(await db.kvGet('deeptalk.v1.turn.new-0'), batch[0]);
-  assert.deepEqual(saved.omitted.at(-1), { turnId: 'new-0', quote: batch[0].text });
+  const marker = saved.omitted.at(-1);
+  assert.equal(marker.turnId, 'new-0');
+  assert.equal(marker.quote, batch[0].text);
+  assert.match(marker.fingerprint, /^[a-f0-9]{8}$/u);
 });
 
 test('聊天记忆可以搜到历史条目，切换视图保留全部记录', async t => {

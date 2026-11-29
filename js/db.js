@@ -6,6 +6,7 @@ import { DB_NAME } from './personal.js';
 import { BACKUP_STORES, BACKUP_META, BACKUP_QUEUE, upgradeBackup, backupChanged, queueChange, trackBackup, CHAT_THREAD, CHAT_TURN, isChatBackupKey, queueChatChange, portableChatValue } from './backup-store.js';
 
 const DB_VER = 3;
+export const CHAT_ORGANIZE_JOB = 'local.chatOrganizeJob';
 export const SCHEMA = 1; // 存档格式版本，以后升级格式时据此迁移
 
 let dbPromise = null;
@@ -207,6 +208,16 @@ export const db = {
     return v === undefined ? fallback : v;
   },
   kvSet: (key, value) => db.put('kv', value, key),
+  async kvGetMany(keys) {
+    if (!keys.length) return [];
+    const database = await open();
+    const store = database.transaction('kv', 'readonly').objectStore('kv');
+    return Promise.all(keys.map(key => new Promise((resolve, reject) => {
+      const request = store.get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    })));
+  },
   // 同一个事务内读改写多个键（记账去重），避免重放或多页并发重复累加。
   async kvUpdate(keys, update) {
     try {
@@ -249,7 +260,7 @@ export async function readMigrationDatabase() {
     const keys = tx.objectStore('kv').getAllKeys();
     tx.oncomplete = () => {
       const stores = Object.fromEntries(requests.map(([name, request]) => [name, request.result]));
-      stores.kv = keys.result.map((key, index) => [key, stores.kv[index]]);
+      stores.kv = keys.result.flatMap((key, index) => key === CHAT_ORGANIZE_JOB ? [] : [[key, stores.kv[index]]]);
       resolve(stores);
     };
     tx.onabort = () => reject(tx.error || new Error('读取本地存档失败'));

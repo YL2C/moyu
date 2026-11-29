@@ -1,4 +1,4 @@
-import { db } from './db.js';
+import { CHAT_ORGANIZE_JOB, db } from './db.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
 import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
 import { cancelRelayJob } from './relay.js';
@@ -109,6 +109,16 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
   const start = Math.max(0, end - count);
   const turns = await Promise.all(ids.slice(start, end).map(id => db.kvGet(turnKey(id), null)));
   return { turns: turns.filter(Boolean), start, total: ids.length };
+}
+
+export async function* readDeepTalkPages({ beforeTurnId, skipLast = 0, signal } = {}) {
+  const ids = await db.kvGet(THREAD_KEY, []);
+  const boundary = beforeTurnId ? ids.indexOf(beforeTurnId) : -1;
+  const end = boundary < 0 ? ids.length - skipLast : boundary;
+  for (let from = 0; from < end && !signal?.aborted; from += 100) {
+    const turns = await db.kvGetMany(ids.slice(from, Math.min(from + 100, end)).map(turnKey));
+    if (!signal?.aborted) yield turns.filter(Boolean);
+  }
 }
 
 export async function readDeepTalkTurn(id) { return db.kvGet(turnKey(id), null); }
@@ -583,6 +593,7 @@ function priorStoryAnchor(turn) {
 
 export async function generateDeepTalk({ text, turnId = '', resume = false, deeper = false, manualKeys = [], signal,
   onSearching = () => {}, onStart = () => {}, onText = () => {}, onThinking = () => {} }) {
+  const submitted = new Date();
   return generationLock(async () => {
     const [settings, connections, thread, materials, memory] = await Promise.all([
       deepTalkSettings(), deepTalkConnections(), readDeepTalkThread(), deepTalkMaterials(), deepTalkMemory(),
@@ -626,13 +637,15 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const storedEffort = settings.efforts[conn.id];
     const effort = supportsReasoningEffort(conn) ? (deeper ? 'high' : Object.hasOwn(EFFORT_LABELS, storedEffort) ? storedEffort : 'medium') : null;
     const kind = !previousTurn ? CHAT_KIND : selectedReply(previousTurn)?.status === 'done' ? REWRITE_KIND : RETRY_KIND;
+    const replyTime = new Date();
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
-      effort, status: 'running', text: '', at: Date.now(), inputChars: contextLength(context),
+      effort, status: 'running', text: '', at: +replyTime, utcOffsetMinutes: -replyTime.getTimezoneOffset(), inputChars: contextLength(context),
       refs: context.used, always: context.always, contextKey: context.contextKey, storyLookupStatus,
       storyLookupDetails: recall.storyLookupDetails, storyRouting: recall.storyRouting, storyRecallMs: recall.storyRecallMs,
       storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || ['title', 'continuation'].includes(recall.storyRoute?.method))
         ? recall.storyRoute : undefined, appVersion: APP_VERSION };
-    const draft = pending ? null : { id: turnId || uid(), at: Date.now(), text: prompt, sensitiveTopics: context.activeSensitive };
+    const draft = pending ? null : { id: turnId || uid(), at: +submitted, utcOffsetMinutes: -submitted.getTimezoneOffset(),
+      text: prompt, sensitiveTopics: context.activeSensitive };
     let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
     onStart(turn);
     let visible = pending?.text || '';
@@ -723,6 +736,15 @@ export function showLegacyMemory(enabled) {
   return updateDeepTalkMemory(memory => ({ ...memory, timelineLegacyView: !!enabled }));
 }
 
+function omission(turnId, quote) {
+  // Source ID blocks re-extraction. The fingerprint identifies the removed quote within that source.
+  let hash = 2166136261;
+  for (const char of String(quote || '').normalize('NFKC').replace(/\s+/gu, '')) {
+    hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  }
+  return { turnId, quote, fingerprint: (hash >>> 0).toString(16).padStart(8, '0') };
+}
+
 export function changeMemoryTimeline(id, action) {
   return updateDeepTalkMemory(memory => {
     const row = memory.timeline?.find(item => item.id === id);
@@ -734,7 +756,7 @@ export function changeMemoryTimeline(id, action) {
     if (action !== 'delete') throw new Error('不支持的记忆操作');
     const { turnId, quote, label } = row.entry;
     const matches = entry => entry.turnId === turnId && entry.quote === quote && entry.label === label;
-    const omitted = turnId && quote ? [...memory.omitted, { turnId, quote }] : memory.omitted;
+    const omitted = turnId ? [...memory.omitted, omission(turnId, quote)] : memory.omitted;
     return { ...memory, omitted, timeline: memory.timeline.filter(item => item !== row),
       snapshot: memory.snapshot.filter(entry => !matches(entry)) };
   });
@@ -768,7 +790,8 @@ export async function reviseDeepTalkMemory(id, patch) {
     if (!entry) throw new Error('找不到这条记忆');
     const edited = typeof patch.text === 'string' && patch.text !== entry.text;
     const removed = patch.status === 'deleted';
-    const omit = removed || edited ? [...memory.omitted, { turnId: entry.turnId, quote: entry.quote }] : memory.omitted;
+    const omit = (removed || edited) && entry.turnId
+      ? [...memory.omitted, omission(entry.turnId, entry.quote ?? entry.text)] : memory.omitted;
     const next = { ...entry, ...patch, ...(edited ? { origin: 'manual', quote: patch.text } : {}) };
     const keepSource = item => item.turnId !== entry.turnId || item.quote !== entry.quote;
     return { ...memory, omitted: omit, entries: memory.entries.map(item => item.id === id ? next : item),
@@ -776,40 +799,52 @@ export async function reviseDeepTalkMemory(id, patch) {
   });
 }
 
-export async function saveOrganizedDeepTalk(batch, snapshot, candidates) {
+export function memorySourceIds(memory) {
+  return new Set([
+    ...(memory.processed || []),
+    ...(memory.omitted || []).map(item => item.turnId),
+    ...(memory.timeline || []).filter(row => !row.excluded).map(row => row.entry.turnId),
+    ...(memory.snapshot || []).map(item => item.turnId),
+    ...(memory.entries || []).filter(entry => entry.status !== 'superseded' && !entry.excludedSource).map(entry => entry.turnId),
+  ]);
+}
+
+export async function saveOrganizedDeepTalk(batch, snapshot, candidates, { signal, owner } = {}) {
   const keys = [MEMORY_KEY, ...new Set(batch.map(turn => turnKey(turn.id)))];
+  if (owner) keys.push(CHAT_ORGANIZE_JOB);
   return db.kvUpdate(keys, stored => {
+    if (signal?.aborted || (owner && stored[CHAT_ORGANIZE_JOB]?.owner !== owner)) return { values: {}, result: { added: 0, processed: 0 } };
     const memory = { entries: [], snapshot: [], processed: [], omitted: [], mutedContexts: [], ...stored[MEMORY_KEY] };
-    const stable = new Set(batch.filter(turn => {
+    const known = memorySourceIds(memory);
+    const stable = new Map(batch.flatMap(turn => {
       const current = stored[turnKey(turn.id)];
-      return current?.selectedId === turn.selectedId && !current.excludeContext && !current.sensitiveTopics?.length && !usedStoryRecall(current) &&
-        selectedReply(current)?.status === 'done';
-    }).map(turn => turn.id));
-    const hasOmission = item => memory.omitted.some(rule => {
-      if (rule.turnId !== item.turnId) return false;
-      const a = rule.quote.replace(/\s+/g, '');
-      const b = item.quote.replace(/\s+/g, '');
-      return a.includes(b) || b.includes(a);
+      if (!current || known.has(turn.id) || current.selectedId !== turn.selectedId || current.text !== turn.text ||
+          current.excludeContext || usedStoryRecall(current) || selectedReply(current)?.status !== 'done') return [];
+      return [[turn.id, current]];
+    }));
+    if (!stable.size) return { values: {}, result: { added: 0, processed: 0 } };
+    const protect = items => items.filter(item => stable.has(item.turnId)).map(item => {
+      const topics = stable.get(item.turnId).sensitiveTopics;
+      return topics?.length ? { ...item, sensitiveTopics: topics, manualOnly: true } : item;
     });
-    const eligible = item => stable.has(item.turnId) && !hasOmission(item);
     const seen = new Set(memory.entries.filter(entry => entry.status !== 'superseded')
       .map(entry => String(entry.quote ?? entry.text ?? '').trim()));
     const additions = [];
-    for (const entry of candidates.filter(eligible)) {
+    for (const entry of protect(candidates)) {
       if (seen.has(entry.quote.trim())) continue;
       seen.add(entry.quote.trim());
       additions.push(entry);
     }
-    const rows = snapshot.filter(eligible);
+    const rows = protect(snapshot);
     const latestByLabel = new Map();
     for (const row of rows) if (!latestByLabel.has(row.label)) latestByLabel.set(row.label, row);
     const next = { ...memory,
-      snapshot: stable.size ? [...latestByLabel.values()] : memory.snapshot,
+      snapshot: rows.length ? [...latestByLabel.values()] : memory.snapshot,
       ...(memory.timeline && rows.length && { timeline: appendTimeline(memory.timeline, rows) }),
       entries: [...memory.entries, ...additions],
-      processed: [...new Set([...memory.processed, ...stable])],
+      processed: [...new Set([...memory.processed, ...stable.keys()])],
     };
-    return { values: { [MEMORY_KEY]: next }, result: additions.length };
+    return { values: { [MEMORY_KEY]: next }, result: { added: additions.length, processed: stable.size } };
   });
 }
 

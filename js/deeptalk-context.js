@@ -132,9 +132,17 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   const topics = topicList(text);
   const activeSensitive = sensitiveTopics(text, previous);
   const selected = new Set(manualKeys);
+  const manualTimeline = (memory.timeline || []).flatMap(({ id, entry, excluded, day }) => {
+    const key = 'timeline/' + id;
+    if (!selected.has(key) || excluded) return [];
+    return [{ key, title: `${entry.label} · ${shortMemoryDay(day)}`,
+      text: [entry.text || entry.quote, entry.meaning].filter(Boolean).join('｜'),
+      manual: true, score: 90, sensitiveTopics: entry.sensitiveTopics || [] }];
+  });
   const candidates = [
     ...materialCandidates(materials, text, topics, activeSensitive, selected),
     ...memoryCandidates(memory.entries || [], text, topics, activeSensitive, selected),
+    ...manualTimeline,
     ...topicReferences(materials, text, selected, automaticTopic),
 
   ];

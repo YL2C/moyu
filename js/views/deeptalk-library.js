@@ -181,9 +181,11 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
         catch (error) { toast(error.message); }
       };
       return el('div', { class: 'deeptalk-list-item' },
+        entry.manualOnly && el('p', { class: 'deeptalk-subtle' }, '仅手动'),
         el('div', { class: 'deeptalk-quote' }, [shortMemoryDay(day), entry.text || entry.quote, entry.meaning].filter(Boolean).join('｜')),
         entry.text && entry.text !== entry.quote && el('details', {}, el('summary', {}, '查看原话'), el('p', {}, entry.quote)),
         el('div', { class: 'deeptalk-panel-actions' }, button(pinned ? '取消置顶' : '置顶', () => change('pin')),
+          entry.manualOnly && button('带入下一条', () => { onCarry('timeline/' + id, entry.label); panel.close(); }),
           button('删除', () => change('delete'))));
     };
     const drawResults = () => {
@@ -316,9 +318,9 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onClose, initialTab }
     showIndexStatus();
     content.replaceChildren(
       el('label', { class: 'deeptalk-field' }, '日常记忆整理 API', select),
-      el('p', { class: 'deeptalk-subtle' }, '可选用与跑团相同的 API。整理请求只带日常聊天里已稳定的普通发言。'),
+      el('p', { class: 'deeptalk-subtle' }, '可选用与跑团相同的 API。整理只读取符合条件的旧发言，涉及敏感记忆的条目默认为仅手动带入。'),
       ...(!connections.length ? [button('前往 API 连接设置', () => { panel.close(); go('settings/connections'); })] : []),
-      el('label', { class: 'deeptalk-check' }, automatic, '满约 20 轮自动整理'),
+      el('label', { class: 'deeptalk-check' }, automatic, '满约 20 轮或间隔 6 小时后自动整理'),
       el('label', { class: 'deeptalk-check' }, topics, '专题自动联想'),
       el('label', { class: 'deeptalk-check' }, storyRecall, '跑团自动联想'),
       storyControls,

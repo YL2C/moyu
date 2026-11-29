@@ -6,9 +6,14 @@ export const TIMELINE_VERSION = 1;
 export const TIMELINE_LIMIT = 12;
 const SNAPSHOT_BUDGET = 640; // Four old 150-character quotes plus labels.
 
-export function memoryDay(at) {
+export function memoryDay(at, utcOffsetMinutes, dayStartsAt = 0) {
   if (!Number.isFinite(at) || !Number.isFinite(new Date(at).getTime())) return '';
   const date = new Date(at);
+  if (Number.isFinite(utcOffsetMinutes)) {
+    const local = new Date(at + (utcOffsetMinutes - dayStartsAt * 60) * 60000);
+    return local.toISOString().slice(0, 10);
+  }
+  if (date.getHours() < dayStartsAt) date.setDate(date.getDate() - 1);
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
     .map((value, index) => String(value).padStart(index === 0 ? 4 : 2, '0')).join('-');
 }
@@ -41,7 +46,7 @@ export function appendTimeline(timeline, entries) {
     const key = identity(entry);
     if (seen.has(key)) continue;
     seen.add(key);
-    rows.push({ id: uid(), day: memoryDay(entry.at), entry });
+    rows.push({ id: uid(), day: entry.day || memoryDay(entry.at), entry });
   }
   return rows;
 }

@@ -5,7 +5,7 @@ import { fmtMoney, fmtTokens } from '../cost.js';
 import { deepTalkSettings, deepTalkConnections, selectedReply, readDeepTalkThread, saveDeepTalkSettings, generateDeepTalk,
   chooseDeepTalkReply, rememberDeepTalkTurn, setTurnExcluded, stopPendingDeepTalk, deepTalkRequestPreview,
   deepTalkReplyTokens, deepTalkUsageSplit, getDeepTalkSpend, EFFORT_LABELS, MAX_USER_CHARS } from '../deeptalk.js';
-import { organizeDeepTalk } from '../deeptalk-memory.js';
+import { organizeDeepTalk, ORGANIZE_IDLE_GAP } from '../deeptalk-memory.js';
 import { openDeepTalkLibrary } from './deeptalk-library.js';
 
 const button = (label, click, attrs = {}) => el('button', { type: 'button', class: 'btn small', onclick: click, ...attrs }, label);
@@ -74,10 +74,11 @@ export function playModeSwitch(mode, storyId) {
 }
 
 export async function render(root) {
+  const ownerDocument = root.ownerDocument;
   let [{ turns, start }, settings, connections] = await Promise.all([readDeepTalkThread(), deepTalkSettings(), deepTalkConnections()]);
   let running = null;
-  let organizing = false;
-  let organizingVisible = false;
+  let organizing = null;
+  let organizeTimer;
   let disposed = false;
   let changing = false;
   let lastMessage = '';
@@ -88,6 +89,9 @@ export async function render(root) {
   const idleListeners = new Set();
 
   const status = el('p', { class: 'deeptalk-status', role: 'status', hidden: true });
+  const organizeNote = el('span', { role: 'status' });
+  const cancelOrganizing = button('停止整理', () => organizing?.abort('stop'), { hidden: true });
+  const organizeStatus = el('div', { class: 'deeptalk-status', hidden: true }, organizeNote, ' ', cancelOrganizing);
   const models = el('select', { 'aria-label': '日常聊天模型' });
   const effort = el('select', { 'aria-label': '思考强度' },
     ...['medium', 'low', 'high'].map(value => el('option', { value }, EFFORT_LABELS[value])),
@@ -115,7 +119,7 @@ export async function render(root) {
         if (!carry.has(key) && carry.size >= 3) { toast('一次最多带入三条资料'); return; }
         carry.set(key, title); sync();
       },
-      onOrganize: () => organize(false),
+      onOrganize: () => organize(),
       onClose: () => { drawer = null; void refresh(); },
     });
   }
@@ -125,13 +129,13 @@ export async function render(root) {
       button('花费', openSpend, { 'aria-haspopup': 'dialog' }), button('资料与记忆', () => showLibrary())),
     playModeSwitch('chat', getCurrentStory()),
     el('div', { class: 'deeptalk-controls' }, el('label', { class: 'deeptalk-field deeptalk-model' }, '模型', models), effortField, addConnection),
-    status, viewport, composer));
+    status, organizeStatus, viewport, composer));
   autoGrow(draft, .28);
 
   const conn = () => connections.find(item => item.id === settings.connectionId);
   const atBottom = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 125;
   const scrollBottom = () => { viewport.scrollTop = viewport.scrollHeight; };
-  const busy = () => !!running || organizing;
+  const busy = () => !!running;
   function notifyIdle() { if (!busy()) { for (const callback of [...idleListeners]) callback(); } }
 
   function updateModels() {
@@ -156,7 +160,7 @@ export async function render(root) {
     send.disabled = !running && (!connection || !draft.value.trim() || changing);
     carried.hidden = !carry.size;
     carried.replaceChildren(...[...carry].map(([key, title]) => button(`${title} · 移除`, () => { carry.delete(key); sync(); })));
-    const message = running?.message || (organizingVisible ? '正在整理记忆…' : lastMessage);
+    const message = running?.message || lastMessage;
     status.textContent = message;
     status.hidden = !message;
   }
@@ -354,18 +358,43 @@ export async function render(root) {
     } catch (error) { toast(error.message); }
   }
 
-  async function organize(automatic) {
-    if (organizing || running || disposed) return;
-    organizing = true; sync();
+  async function organize(options = {}) {
+    if (organizing || disposed) return;
+    clearTimeout(organizeTimer);
+    const controller = new AbortController();
+    organizing = controller;
+    const show = (text, active = false) => {
+      if (disposed) return;
+      organizeNote.textContent = text;
+      organizeStatus.hidden = !text;
+      cancelOrganizing.hidden = !active;
+    };
+    let started = false;
+    if (!options.automatic && !options.resumeOnly) show('正在检查待整理的消息…', true);
     try {
-      const finished = await organizeDeepTalk({ automatic, onStart: () => { organizingVisible = true; sync(); } });
-      if (finished) lastMessage = finished.added ? `已整理，${finished.added} 条记忆待确认` : '近期脉络已更新';
-      else if (!automatic) lastMessage = '暂时没有可整理的稳定发言';
-    } catch (error) { lastMessage = error.message || '整理失败，聊天原文已保留'; }
+      const finished = await organizeDeepTalk({ ...options, signal: controller.signal, onStart: () => {
+        started = true;
+        show('正在整理记忆…', true);
+      } });
+      if (finished?.retryIn && !disposed) {
+        organizeTimer = setTimeout(resumeOrganization, finished.retryIn + 100);
+      } else if (finished) {
+        const parts = [
+          finished.processed ? `已整理 ${finished.processed} 轮` : '本批暂无可写入的记忆',
+          finished.added && `${finished.added} 条记忆待确认`,
+          finished.count > finished.processed && `${finished.count - finished.processed} 轮仍待整理`,
+        ];
+        show(parts.filter(Boolean).join(' · '));
+      } else if (!options.automatic && !options.resumeOnly) show('暂时没有可整理的发言，或其他窗口正在整理。');
+    } catch (error) { show(error.message || '整理失败，聊天原文已保留'); }
     finally {
-      if (organizingVisible) void refreshSpend?.();
-      organizing = false; organizingVisible = false; sync(); notifyIdle();
+      if (started && !disposed) void refreshSpend?.();
+      organizing = null;
     }
+  }
+
+  function resumeOrganization() {
+    if (ownerDocument.visibilityState !== 'hidden') void organize({ automatic: true, resumeOnly: true });
   }
 
   async function run(turnId = '', resume = false) {
@@ -381,6 +410,9 @@ export async function render(root) {
     running = { controller, message: '正在连接…', id: '', text: '' };
     lastMessage = ''; sync();
     let completed = false;
+    const previous = turns.at(-1);
+    const afterGap = !turnId && previous && Date.now() - previous.at >= ORGANIZE_IDLE_GAP;
+    let gapTurnId;
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onSearching: stage => {
@@ -388,6 +420,7 @@ export async function render(root) {
           sync();
         },
         onStart: turn => {
+          if (afterGap) gapTurnId = turn.id;
           replaceTurn(turn); running.id = turn.id; running.text = selectedReply(turn).text;
           running.message = '正在连接…';
           if (!turnId) { draft.value = ''; draft.dispatchEvent(new Event('input')); }
@@ -411,7 +444,7 @@ export async function render(root) {
     finally {
       running = null; sync(); renderConversation({ follow: atBottom() });
       void refreshSpend?.();
-      if (completed) void organize(true);
+      if (completed || gapTurnId) void organize({ automatic: true, beforeTurnId: gapTurnId });
       notifyIdle();
     }
   }
@@ -425,8 +458,14 @@ export async function render(root) {
   }
 
   updateModels(); renderConversation();
-  const close = () => { disposed = true; drawer?.close(); };
-  close.mounted = scrollBottom;
+  ownerDocument.addEventListener('visibilitychange', resumeOrganization);
+  const close = () => {
+    disposed = true;
+    clearTimeout(organizeTimer);
+    ownerDocument.removeEventListener('visibilitychange', resumeOrganization);
+    drawer?.close();
+  };
+  close.mounted = () => { scrollBottom(); resumeOrganization(); };
   close.show = refresh;
   close.busy = busy;
   close.background = () => drawer?.close();
