@@ -124,7 +124,7 @@ test('近期脉络和按需资料只附于最新发言，常驻内容与旧消�
   assert.equal(two.messages[0].content, turns[0].text);
   assert.doesNotMatch(one.system, /近期脉络|家庭片段/u);
   assert.match(one.messages.at(-1).content, /旧版近期脉络[\s\S]*家庭片段[\s\S]*<\/turn_references>\n\n第一句新发言$/u);
-  assert.match(two.messages.at(-1).content, /新版近期脉络[\s\S]*跑团检索待确认[\s\S]*<\/turn_references>\n\n第二句新发言$/u);
+  assert.match(two.messages.at(-1).content, /新版近期脉络[\s\S]*<\/turn_references>\n\n第二句新发言$/u);
 });
 
 test('OpenAI 兼容用量计入缓存读取和写入，写入不重复计入总输入', () => {
@@ -409,7 +409,7 @@ test('专题筛选只看短目录与普通发言，选一段并记账，失败�
   });
   await generateDeepTalk({ text: '我想聊我和前任的经历' });
   assert.equal(calls.length, 1);
-  const first = selectedReply(await generateDeepTalk({ text: '会计算朋友的合作价值，其实能真心待人吗？' }));
+  const first = selectedReply(await generateDeepTalk({ text: '想聊朋友组，会计算朋友的合作价值，其实能真心待人吗？' }));
   const selector = calls.at(-2);
   const main = calls.at(-1);
   assert.equal(selector.model, 'example-archivist');
@@ -428,12 +428,12 @@ test('专题筛选只看短目录与普通发言，选一段并记账，失败�
   await generateDeepTalk({ text: '谢谢你！' });
   assert.equal(calls.length, before + 1);
   const spend = (await getDeepTalkSpend()).all;
-  assert.equal(spend.byKind['专题联想'].count, 3);
-  assert.equal(spend.byKind['专题联想'].total, 20);
+  assert.equal(spend.byKind['专题联想'].count, 2);
+  assert.equal(spend.byKind['专题联想'].total, 10);
   assert.ok(spend.requests.some(row => row.kind === '专题联想' && row.status === 503));
 });
 
-test('聊天和专题共用一个选段请求，跑团只引用有出处的当前分支原文', async t => {
+test('跑团与专题各走独立选择，锁书只引用该书当前分支原文', async t => {
   const canon = { id: 'canon', title: '圣维安正史测试', headId: 'canon-head', cards: [
     { name: '颜令', initial: '正史测试身份：白川会负责人。', relation: '和兰瓷合作调查灯塔误报。' },
     { name: '兰瓷', initial: '担任灯塔技术顾问，负责通行证。' },
@@ -461,7 +461,8 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
     const directory = body.messages.at(-1).content;
     const selecting = body.model === 'example-archivist';
     const number = directory.match(/^(\d+) 跑团／/m)?.[1];
-    let content = selecting ? (number ? number + (includeCards ? '+A+B' : '') : '0') : '测试聊天回复';
+    const topicNumber = directory.includes('说回现实') && directory.match(/^(\d+) 健身与运动／/m)?.[1];
+    let content = selecting ? (number ? number + (includeCards ? '+A+B' : '') : topicNumber || '0') : '测试聊天回复';
     if (body.messages[0].content.startsWith('为跑团检索定位唯一故事')) {
       const candidates = routeDirectory(body).filter(([, card]) => /圣维安正史测试|星际AU测试/u.test(card));
       content = JSON.stringify({ story: 0, alternatives: candidates.map(([id]) => id) });
@@ -473,14 +474,13 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   await saveDeepTalkSettings({ autoStoryRecall: false, autoTopics: true, storyRecallScope: 'all' });
   const disabled = await replyOf('圣维安正史测试 · ' + chat);
   assert.ok(!disabled.refs.some(ref => ref.story));
-  assert.doesNotMatch(calls.at(-2).messages.at(-1).content, /跑团／/);
+  assert.doesNotMatch(calls.at(-1).messages.at(-1).content, /跑团／/);
 
   await saveDeepTalkSettings({ autoStoryRecall: true });
   const beforeClarification = calls.length;
   const ambiguous = await replyOf(chat);
   assert.equal(calls.length - beforeClarification, 2);
-  assert.match(calls.at(-1).messages.at(-1).content, /跑团检索待确认/);
-  assert.match(calls.at(-1).messages.at(-1).content, /圣维安正史测试.*星际AU测试|星际AU测试.*圣维安正史测试/);
+  assert.doesNotMatch(calls.at(-1).messages.at(-1).content, /跑团检索待确认|存档名/);
   assert.ok(!ambiguous.refs.some(ref => ref.story));
 
   await saveDeepTalkSettings({ storyRecallScope: 'selected', storyRecallIds: [canon.id] });
@@ -489,10 +489,11 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   assert.equal(calls.length - beforeShared, 2);
   const directory = calls.at(-2).messages.at(-1).content;
   assert.match(directory, /跑团／圣维安正史测试／第1章/);
-  assert.match(directory, /兰瓷×颜令／|健身与运动／/);
+  assert.doesNotMatch(directory, /兰瓷×颜令／|健身与运动／/);
   assert.match(directory, /摘句：.*桌上/);
   assert.doesNotMatch(directory, /星际AU测试|分支专有内容/);
   const input = calls.at(-1).messages.at(-1).content;
+  assert.match(input, /以下是你们之前玩的跑团《圣维安正史测试》里的内容/u);
   const excerpt = JSON.parse(input.split('【跑团存档引文】\n')[1].split('\n', 1)[0]);
   assert.match(excerpt.出处, /圣维安正史测试.*第1章/);
   assert.ok(excerpt.原文.includes(marker));
@@ -513,6 +514,11 @@ test('聊天和专题共用一个选段请求，跑团只引用有出处的当�
   assert.ok(bundled.原文.includes(marker));
   assert.ok(JSON.stringify(bundled.原文).length - 2 + JSON.stringify({ 角色梗概: bundled.角色梗概 }).length <= 800);
   assert.deepEqual(backed.refs.find(ref => ref.story).characters.sort(), ['兰瓷', '颜令'].sort());
+
+  const backToReality = await replyOf('说回现实，我想聊训练的能力变化。');
+  assert.equal(backToReality.storyLookupStatus, 'skipped');
+  assert.ok(backToReality.refs.some(ref => ref.key === 'fitness/fitness-1'));
+  assert.ok(!backToReality.refs.some(ref => ref.story));
 
   await db.put('nodes', { id: canon.headId, storyId: canon.id, role: 'assistant', status: 'done',
     text: '# 灯塔误报\n\n灯塔误报以后，颜令将兰瓷的银色通行证收进保险柜。更新后的原文。' });
@@ -908,8 +914,8 @@ test('望舒朔原句允许自然选段，解析失败仅带唯一角色卡，�
 
   mode = 'declined';
   const none = selectedReply(await generateDeepTalk({ text }));
-  assert.equal(none.storyLookupStatus, 'declined');
-  assert.ok(!none.refs.some(ref => ref.story));
+  assert.equal(none.storyLookupStatus, 'sent');
+  assert.ok(none.refs.some(ref => /角色卡 · 望舒朔/u.test(ref.title)));
 
   mode = 'plot';
   const plot = selectedReply(await generateDeepTalk({ text: '纸灯密信的剧情原文，古桥边和白石台阶都有发生什么？' }));
@@ -1029,7 +1035,7 @@ test('索引增量更新按故事去重，手动补充保留，索引进入加�
   assert.match(new TextDecoder().decode(row.bytes), /巡夜人/u);
 });
 
-test('同名主角按原文限定词定书，索引遗漏时仍引用世界设定与章节，原文撞车时继续要求澄清', async t => {
+test('同名主角按原文限定词定书，索引遗漏时仍引用世界设定与章节，原文撞车且模型拒绝定书时跳过', async t => {
   const unique = { id: 'qualifier-world', title: '冬日记录', protagonist: { name: '林舟', note: '一位普通住户。' },
     world: '主角属于阿斯伯格谱系（ASD）。他按固定时间出门。' };
   const chapter = { id: 'qualifier-chapter', title: '新城旧事', protagonist: { name: '林舟', note: '一位普通住户。' },
@@ -1093,7 +1099,7 @@ test('同名主角按原文限定词定书，索引遗漏时仍引用世界设�
 
   await db.updateStory(others[0].id, prior => ({ ...prior, world: unique.world }));
   const tie = await reply('有阿斯伯格的林舟');
-  assert.equal(tie.storyLookupStatus, 'ambiguous');
+  assert.equal(tie.storyLookupStatus, 'no_match');
   assert.equal(tie.storyRoute, undefined);
   assert.ok(!tie.refs.some(ref => ref.story));
 

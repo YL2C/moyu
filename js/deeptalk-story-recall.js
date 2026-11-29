@@ -707,7 +707,8 @@ export function packChatStoryReferences(rows, choices, text, recent, requestedCa
     relevant.push(row);
     if (relevant.length === MAX_EVIDENCE) break;
   }
-  let remaining = EXCERPT_LIMIT;
+  // Reserve the story heading and a source marker for each included excerpt.
+  let remaining = EXCERPT_LIMIT - 77 - relevant.length * 13;
   const results = [];
   for (const [i, row] of relevant.entries()) {
     const selectedCards = keyChoices.get(row.key) || [];

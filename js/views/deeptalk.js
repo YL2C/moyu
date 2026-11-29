@@ -317,7 +317,7 @@ export async function render(root) {
       if (lookupStatus) {
         const labels = { sent: '已把上方跑团资料交给聊天模型', off: '跑团自动联想已关闭',
           skipped: '本轮未触发跑团检索', manual: '本轮带了手选资料，已跳过自动联想', sensitive: '本轮触及敏感聊天主题，已跳过自动联想',
-          ambiguous: '匹配到多个存档，请在提问里写明故事名', no_match: '检索范围内没有找到相关资料',
+          ambiguous: '多本存档有线索，本轮未带入', no_match: '检索范围内没有找到相关资料',
           empty_scope: '检索范围内没有故事', outside_scope: '有匹配的角色卡在本轮检索范围外',
           partial: '部分存档内容读取失败，其余资料未找到匹配', declined: '小助手未选中跑团资料',
           timeout: '检索超时，未取得可用资料', timed_partial: '部分检索完成，已使用找到的资料',

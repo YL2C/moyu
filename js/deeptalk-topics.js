@@ -37,7 +37,7 @@ export function canSelectTopic(text) {
     !/^(?:这轮|这次|今天)?(?:先)?(?:别|不要|不用)(?:联想|查跑团|提跑团)/u.test(query);
 }
 
-export function topicSelectionInput({ text, materials, recent = '', storyRows = [] }) {
+export function topicSelectionInput({ text, materials, recent = '', storyRows = [], requireMatch = false }) {
   if (!canSelectTopic(text)) return null;
   const query = shortText(text.trim(), 260);
   const score = matchScore(query);
@@ -47,12 +47,15 @@ export function topicSelectionInput({ text, materials, recent = '', storyRows = 
     const document = currentMaterial(materials[slot]);
     return (document?.sections || []).filter(part => part.recall === 'soft_recall' && !part.manualOnly).map(part => {
       const description = `${part.title} ${part.hint}`;
+      const directScore = 2 * score(description);
       return { key: `${slot}/${part.id}`, slot, label: `${label}／${part.title}`,
-        hint: part.hint && !part.title.startsWith(part.hint) ? part.hint : '', part, score: 2 * score(description) + precedingScore(description) };
+        hint: part.hint && !part.title.startsWith(part.hint) ? part.hint : '', part, directScore, score: directScore + precedingScore(description) };
     });
   });
   if (!candidates.length && !storyRows.length) return null;
   const matched = candidates.filter(row => row.score > 0).sort((a, b) => b.score - a.score).slice(0, 4);
+  if (requireMatch && !candidates.some(row => row.directScore >= 4) &&
+      !candidates.some(row => row.slot === 'fitness' && /健身|训练|运动|瑜伽|跑步|力量训练/u.test(text))) return null;
   const overview = candidates.filter(row => row.part.overview);
   const firstInTopic = Object.keys(TOPIC_SLOTS).map(slot => candidates.find(row => row.slot === slot)).filter(Boolean);
   const topics = [...new Set([...matched, ...(overview.length ? overview : firstInTopic), ...firstInTopic])];
