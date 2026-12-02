@@ -9,8 +9,8 @@ export function longTermAlwaysLimit(settings = {}) {
   return Math.max(0, Math.min(LONG_TERM_ALWAYS_LIMIT, value));
 }
 
-export const normalizeMemory = value => String(value ?? '').normalize('NFKC')
-  .toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const foldMemory = value => String(value ?? '').normalize('NFKC').toLowerCase();
+export const normalizeMemory = value => foldMemory(value).replace(/[^\p{L}\p{N}]/gu, '');
 export const longTermKey = row => 'memory/' + row.id;
 
 const heading = (title, rows) => rows.length ? '【' + title + '】\n' + rows.map(row => '・' + row.content.trim()).join('\n') : '';
@@ -57,7 +57,105 @@ export function fitLongTermAlways(rows, row, settings) {
   return alwaysUsage([...always, row]) > longTermAlwaysLimit(settings) ? { ...row, injection_mode: 'normal' } : row;
 }
 
-export function selectLongTermMemory(rows, { settings, manualKeys, blocked, skipNormal = false } = {}) {
+const NORMAL_RELEVANCE_MIN = 6;
+const RECALL_WORDS = /(\p{Script=Han}+)|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu;
+const FILLER = /(?:你)?还记得|(?:我|你|我们)(?:上(?:一)?次|之前|以前)?(?:提到过|提过|说过|说的|聊过)|请问|帮我(?:看看|想想)|的时候|是什么|为什么|怎么样/gu;
+const RECALL_CUE = /还记得|记不记得|(?:上(?:一)?次|之前|以前|那次).{0,8}(?:提到|提过|说过|说的|聊过)/u;
+const HABIT_QUESTION = /习惯|偏好|平时(?:怎么|会|都)|通常怎么/u;
+const HABIT_RECORD = /习惯|偏好|一贯|从不|每(?:次|天|周)|只(?:选|用|在|喝|吃)/u;
+const VAGUE_QUERY = /^(?:[嗯哦哈啊嘿]+|好[的呀啊吧]?|是的|对[的呀啊]?|行[呀啊吧]?|你好|早安|晚安|谢谢(?:你)?|收到|知道了|明白了?|了解了?|没错|我也是|然后呢|后来呢|那后来呢|那之后呢|继续说|对就是这个|这个|那个|什么|怎么了|ok(?:ay)?|hi|hello|thanks?)$/u;
+const GENERIC_TERMS = new Set([
+  '聊天记忆', '相处偏好', '术语', '长期记忆', '我平时', '我之前', '我觉得', '我的默认',
+  'about', 'have', 'just', 'know', 'like', 'that', 'them', 'then', 'there', 'these', 'they',
+  'this', 'want', 'what', 'when', 'where', 'which', 'with', 'would', 'your',
+]);
+
+// Keep punctuation between Han runs and word boundaries around other scripts.
+function recallText(value) {
+  return value.replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(RECALL_WORDS, (word, han) => han ? word : ' ' + word + ' ')
+    .replace(/ +/g, ' ');
+}
+
+function recallQuery(text) {
+  const raw = foldMemory(text).slice(0, 600);
+  const exact = normalizeMemory(raw);
+  if (Array.from(exact).length < 2 || VAGUE_QUERY.test(exact) || GENERIC_TERMS.has(exact)) return null;
+  const lexical = recallText(raw.replace(FILLER, ' '));
+  const clauses = raw.split(/[，,。！？!?；;\n]+/u);
+  return { exact: recallText(raw).trim(), lexical, words: [...lexical.matchAll(RECALL_WORDS)],
+    habitClauses: clauses.filter(clause => HABIT_QUESTION.test(clause)).map(recallText),
+    recallClauses: clauses.filter(clause => RECALL_CUE.test(clause)).map(recallText) };
+}
+
+function contentMatches(words, content) {
+  const matches = [];
+  for (const { 0: word, 1: han, index } of words) {
+    if (!han) {
+      if (word.length >= 4 && /\p{L}/u.test(word) && !GENERIC_TERMS.has(word) && content.includes(' ' + word + ' ')) {
+        matches.push({ value: word, start: index, end: index + word.length, score: word.length >= 7 ? 4 : 3 });
+      }
+      continue;
+    }
+    const chars = Array.from(han);
+    let start = index;
+    for (let at = 0; at <= chars.length - 3; at++) {
+      for (let length = Math.min(6, chars.length - at); length >= 3; length--) {
+        const value = chars.slice(at, at + length).join('');
+        if (!content.includes(value) || GENERIC_TERMS.has(value)) continue;
+        matches.push({ value, start, end: start + value.length, score: length === 6 ? 6 : length - 1 });
+        break;
+      }
+      start += chars[at].length;
+    }
+  }
+  return matches;
+}
+
+function normalRelevance(query, row) {
+  const raw = foldMemory(row.content).slice(0, 6000);
+  const content = recallText(raw);
+  if (content.trim() === query.exact) return 8;
+  const matches = contentMatches(query.words, content);
+  let score = 0;
+  if (query.habitClauses.length && HABIT_RECORD.test(raw)) {
+    for (const match of matches) {
+      const term = /^\p{Script=Han}+$/u.test(match.value) ? match.value : ' ' + match.value + ' ';
+      if (match.score >= 3 && query.habitClauses.some(clause => clause.includes(term))) {
+        score = Math.max(score, match.score + 3);
+      }
+    }
+  }
+  for (const tag of row.tags || []) {
+    const value = normalizeMemory(tag);
+    const length = Array.from(value).length;
+    if (length < 2 || VAGUE_QUERY.test(value) || GENERIC_TERMS.has(value)) continue;
+    const term = recallText(foldMemory(tag).trim());
+    if (term.trim() === query.exact) return Math.max(score, 8);
+    if (length < 3 || !/\p{L}/u.test(value)) continue;
+    const start = query.lexical.indexOf(term);
+    if (start < 0) continue;
+    if (!content.includes(term) && query.recallClauses.some(clause => clause.includes(term))) score = Math.max(score, 6);
+    matches.push({ value, start, end: start + term.length, score: length >= 5 ? 4 : 3 });
+  }
+  // Repeated or overlapping text supplies a single piece of evidence.
+  matches.sort((a, b) => b.score - a.score);
+  score = Math.max(score, matches[0]?.score || 0);
+  for (const match of matches) {
+    if (score >= match.score + matches[0].score) break;
+    for (const other of matches) {
+      if (score >= match.score + other.score) break;
+      const separate = match.end <= other.start || other.end <= match.start;
+      if (separate && !match.value.includes(other.value) && !other.value.includes(match.value)) {
+        score = match.score + other.score;
+        break;
+      }
+    }
+  }
+  return score;
+}
+
+export function selectLongTermMemory(rows, { text, settings, manualKeys, blocked, skipNormal = false } = {}) {
   const seen = new Set();
   function pack(candidates, budget, format, allowExcerpt = false) {
     const picked = [];
@@ -87,12 +185,18 @@ export function selectLongTermMemory(rows, { settings, manualKeys, blocked, skip
   const selected = new Set(manualKeys);
   const explicit = rows.filter(row => selected.has(longTermKey(row)));
   const automatic = rows.filter(row => !selected.has(longTermKey(row)) && canAutoUseLongTerm(row));
-  const normal = skipNormal ? [] : automatic.filter(row => row.injection_mode === 'normal' && !blocked?.has(longTermKey(row))).sort(latestFirst);
+  const normal = skipNormal ? [] : automatic.filter(row => row.injection_mode === 'normal' && !blocked?.has(longTermKey(row)));
+  const query = normal.length ? recallQuery(text) : null;
+  const relevant = query ? normal.map(row => ({ row, score: normalRelevance(query, row) }))
+    .filter(hit => hit.score >= NORMAL_RELEVANCE_MIN)
+    .sort((a, b) => b.score - a.score || latestFirst(a.row, b.row))
+    .map(hit => hit.row) : [];
+  // Preserve the existing manual and always allocations independently of relevance.
   const reserve = normal.length ? LONG_TERM_INPUT_LIMIT - LONG_TERM_ALWAYS_LIMIT : 0;
   const manual = pack(explicit, LONG_TERM_INPUT_LIMIT - reserve, manualBlock, true);
   const always = pack(automatic.filter(row => row.injection_mode === 'always'),
     Math.min(longTermAlwaysLimit(settings), LONG_TERM_INPUT_LIMIT - manual.tokens - reserve), alwaysBlock);
-  const regular = pack(normal, LONG_TERM_INPUT_LIMIT - manual.tokens - always.tokens, regularBlock);
+  const regular = pack(relevant, LONG_TERM_INPUT_LIMIT - manual.tokens - always.tokens, regularBlock);
   return { always, regular, manual };
 }
 

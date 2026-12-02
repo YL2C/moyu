@@ -32,7 +32,7 @@ test('旧记忆一次迁移，完整保留原记录，候选、仅手动和删�
   }
   assert.equal(first.entries[4].status, 'superseded');
   assert.deepEqual(first.tombstones.map(item => item.entry_id), ['removed', 'ignored', undefined]);
-  const initial = selectLongTermMemory((await readLongTermForRecall(legacy, first)).longTerm);
+  const initial = selectLongTermMemory((await readLongTermForRecall(legacy, first)).longTerm, { text: 'normal' });
   assert.deepEqual([...initial.always.picked, ...initial.regular.picked].map(item => item.id), ['pinned', 'normal']);
   await changeLongTermMemory('candidate', 'accept');
   await changeLongTermMemory('normal', 'edit', { content: '我后来手动补充的正文', tags: '标签一，标签二' });
@@ -46,29 +46,29 @@ test('旧记忆一次迁移，完整保留原记录，候选、仅手动和删�
   assert.equal(after.entries.find(item => item.id === 'normal').user_locked, true);
   const visible = (await readLongTermForRecall(legacy, after)).longTerm;
   assert.ok(!visible.some(item => item.id === 'pinned'));
-  assert.ok(!selectLongTermMemory(visible).regular.picked.some(item => item.id === 'candidate'));
+  assert.ok(!selectLongTermMemory(visible, { text: 'candidate' }).regular.picked.some(item => item.id === 'candidate'));
   assert.equal(selectLongTermMemory(visible, { manualKeys: ['memory/candidate'] }).manual.picked[0]?.id, 'candidate');
   assert.deepEqual(await readLongTermMemory(), after);
 });
 
 test('长期记忆上下文按完整条目、额度和更新时间分配，手选也计入总量', () => {
   const entry = (id, mode, date, size) => ({ id, content: id + '字'.repeat(size), status: 'active',
-    injection_mode: mode, updated_at: date });
+    injection_mode: mode, updated_at: date, tags: ['青禾书局'] });
   const rows = [entry('old-always', 'always', '2026-11-01', 885),
     entry('overflow', 'always', '2026-11-02', 130),
     entry('older-normal', 'normal', '2026-11-03', 301),
     entry('newer-normal', 'normal', '2026-11-04', 450),
     entry('manual', 'manual_only', '2026-11-05', 400)];
-  const selected = selectLongTermMemory(rows);
+  const selected = selectLongTermMemory(rows, { text: '青禾书局' });
   assert.deepEqual(selected.always.picked.map(row => row.id), ['old-always']);
   assert.deepEqual(selected.regular.picked.map(row => row.id), ['newer-normal']);
   assert.ok(selected.always.tokens <= 1000);
   assert.ok(selected.always.tokens + selected.regular.tokens <= 1500);
-  const manual = selectLongTermMemory(rows, { manualKeys: ['memory/manual'] });
+  const manual = selectLongTermMemory(rows, { text: '青禾书局', manualKeys: ['memory/manual'] });
   assert.equal(manual.manual.picked[0].id, 'manual');
   assert.equal(manual.regular.picked[0]?.id, 'newer-normal');
   assert.ok(manual.always.tokens + manual.regular.tokens + manual.manual.tokens <= 1500);
-  assert.equal(selectLongTermMemory(rows, { settings: { longTermAlwaysTokens: 0 } }).always.tokens, 0);
+  assert.equal(selectLongTermMemory(rows, { text: '青禾书局', settings: { longTermAlwaysTokens: 0 } }).always.tokens, 0);
 });
 
 test('已存在的常驻条目不因尝试设新的常驻而被改动，日期统一到分钟', async () => {

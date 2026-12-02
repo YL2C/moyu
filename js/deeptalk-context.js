@@ -152,7 +152,7 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   const key = recallContextKey(text);
   const blocked = new Set((memory.mutedContexts || []).filter(entry => entry.context === key).flatMap(entry => entry.keys));
   const { always, regular, manual } = selectLongTermMemory(memory.longTerm || [], {
-    settings: longTermSettings, manualKeys, blocked, skipNormal: isRecallFeedback(text),
+    text, settings: longTermSettings, manualKeys, blocked, skipNormal: isRecallFeedback(text),
   });
   const eligible = part => part.manual || (!blocked.has(part.key) && !isRecallFeedback(text));
   const ranked = candidates.filter(part => !part.always && eligible(part))
