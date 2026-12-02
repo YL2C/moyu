@@ -1,7 +1,7 @@
 import { currentMaterial, MATERIAL_SLOTS } from './deeptalk-materials.js';
 import { memoryDay, shortMemoryDay, snapshotText } from './deeptalk-timeline.js';
 import { topicReferences } from './deeptalk-topics.js';
-import { withChatWindow } from './deeptalk-window.js';
+import { activeChatReply, CHAT_IDLE_GAP, chatRoundReply, withChatWindow } from './deeptalk-window.js';
 import { longTermKey, selectLongTermMemory } from './long-term-memory-recall.js';
 
 const CONVERSATION_GUIDE = `这是独立的日常文字聊天。先接住用户在这条消息里真正想说的事。用户只是分享或玩梗时自然接话，需要分析时再展开。用自然的完整段落，不使用跑团、角色动作或选项格式，不为延续对话强行追问。
@@ -59,6 +59,35 @@ const normalized = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N
 const topicList = text => Object.entries(TOPICS).filter(([, rule]) => rule.test(text)).map(([topic]) => topic);
 export const recallContextKey = text => topicList(text).sort().join(',') || (PAST.test(text) ? 'past_relationship' : '');
 export const isRecallFeedback = text => /扯远了|(?:这条|这件事|那个|你提的).{0,10}(?:不相关|没关系|不用联想)/u.test(text);
+
+const CONTINUATION = [
+  /^(?:那|所以)?(?:然后|后来|之后|接下来|再后来)(?:呢|怎么样|如何)$/u,
+  /^(?:那|所以)?(?:继续(?:说|讲|聊)?|接着(?:说|讲|聊)|说下去)(?:吧|呢)?$/u,
+  /^(?:那)?(?:就是)?(?:这样|这么|[这那][个条件项步家份])(?:呢|可以吗|行吗)?$/u,
+  /^(?:那)?(?:如果|要是|假如)?(?:换(?:成|到|用|个|一个)|改(?:成|到|为|用)).{0,18}(?:呢|吗|行不行|可不可以|怎么样)$/u,
+  /^(?:那|这样|这么|按这个)(?:预算|时间|日期|价格|费用|人数|数量|周期|成本|长度|尺寸|顺序|安排)(?:还|就)?(?:够吗|够不够|够用吗|合适吗|来得及吗|呢)$/u,
+  /^(?:那|这样)(?:可以|帮我|给我|帮我把这个)?(?:列(?:个|一张|一下)?表|整理(?:一下|成表)|展开(?:讲|说)?)(?:吧|吗|呢)?$/u,
+];
+
+function followUp(text) {
+  if (SWITCH_TOPIC.test(text) || isRecallFeedback(text) ||
+      /换.{0,4}话题|(?:另|顺便)(?:聊|问)|说回|不再联想|别联想/u.test(text)) return false;
+  const normalized = text.normalize('NFKC').trim().replace(/[。！？!?…~～]+$/u, '');
+  if (/[。！？!?；;\n]/u.test(normalized) || Array.from(normalized.replace(/[\s,，、]/gu, '')).length > 32) return false;
+  const body = normalized.replace(/^(?:嗯+|哦+|好(?:的)?|对(?:的)?|是的)[\s,，、]+/u, '').trim();
+  return CONTINUATION.some(pattern => pattern.test(body));
+}
+
+function priorNormalKeys(text, turns, at, activeSensitive) {
+  if (!Number.isFinite(at) || !followUp(text)) return [];
+  const prior = turns.findLast(turn => {
+    const reply = activeChatReply(turn);
+    return reply && !reply.error && !reply.flagged && chatRoundReply(turn, activeSensitive).trim();
+  });
+  if (!prior || !Number.isFinite(prior.at) || at < prior.at || at - prior.at > CHAT_IDLE_GAP) return [];
+  return (activeChatReply(prior).refs || []).filter(ref => ref.longTerm && ref.memoryRecall === 'normal_new')
+    .map(ref => ref.key);
+}
 
 export function sensitiveTopics(text, previous = null) {
   if (SWITCH_TOPIC.test(text) || isRecallFeedback(text)) return [];
@@ -129,7 +158,7 @@ function memoryCandidates(entries, query, topics, activeSensitive, selected) {
 }
 
 export function buildDeepTalkContext({ text, turns = [], materials = {}, memory = {}, manualKeys = [], automaticTopic = '',
-  automaticStories = [], storyTitle = '', historyRecall, windowOptions, longTermSettings, prepareOnly = false }) {
+  automaticStories = [], storyTitle = '', historyRecall, windowOptions, longTermSettings, at, prepareOnly = false }) {
   const previous = turns.at(-1);
   const topics = topicList(text);
   const activeSensitive = sensitiveTopics(text, previous);
@@ -151,8 +180,9 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   const stable = candidates.filter(part => part.always);
   const key = recallContextKey(text);
   const blocked = new Set((memory.mutedContexts || []).filter(entry => entry.context === key).flatMap(entry => entry.keys));
-  const { always, regular, manual } = selectLongTermMemory(memory.longTerm || [], {
+  const { always, regular, manual, continuedKeys } = selectLongTermMemory(memory.longTerm || [], {
     text, settings: longTermSettings, manualKeys, blocked, skipNormal: isRecallFeedback(text),
+    priorNormalKeys: priorNormalKeys(text, turns, at, activeSensitive),
   });
   const eligible = part => part.manual || (!blocked.has(part.key) && !isRecallFeedback(text));
   const ranked = candidates.filter(part => !part.always && eligible(part))
@@ -182,8 +212,8 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
   for (const row of manual.picked) {
     for (const topic of row.sensitiveTopics || []) if (!activeSensitive.includes(topic)) activeSensitive.push(topic);
   }
-  const memoryRef = row => ({ key: longTermKey(row), title: row.content.trim().slice(0, 36) + (row.clipped ? '（节选）' : ''),
-    longTerm: true });
+  const memoryRef = (row, memoryRecall) => ({ key: longTermKey(row), title: row.content.trim().slice(0, 36) + (row.clipped ? '（节选）' : ''),
+    longTerm: true, ...(memoryRecall && { memoryRecall }) });
   const prefix = [CONVERSATION_GUIDE, ...new Map(stable.map(part => [normalized(part.text), part.text])).values(),
     always.text].filter(Boolean).join('\n\n');
   const snapshot = snapshotText(memory);
@@ -199,14 +229,15 @@ export function buildDeepTalkContext({ text, turns = [], materials = {}, memory 
     ? `<turn_references>\n${sections.join('\n\n').replace(/<(?=\/?turn_references\b)/gi, '&lt;')}\n</turn_references>\n\n${text}` : text;
   const context = { system: prefix, cachePrefix: prefix, messages: [{ role: 'user', content: currentMessage }],
     recallText: referenceSections.join('\n\n'),
-    activeSensitive, used: [...manual.picked.map(memoryRef), ...regular.picked.map(memoryRef),
+    activeSensitive, used: [...manual.picked.map(row => memoryRef(row, 'manual')),
+      ...regular.picked.map(row => memoryRef(row, continuedKeys.has(longTermKey(row)) ? 'normal_continued' : 'normal_new')),
       ...picked.map(({ key, title, topic, manual, story, cards }) => ({ key, title,
       ...(topic ? { topic: manual ? 'manual' : 'automatic' } : {}), ...(story ? { story: true } : {}),
       ...(cards?.length ? { characters: cards.map(card => card.角色) } : {}) })),
       ...(historyRecall?.hits || []).map(({ id, day }) => ({
         key: 'chat-history/' + id, title: day || '日期未知', chatHistory: true,
       }))], contextKey: key,
-    always: [...stable.map(({ key, title }) => ({ key, title })), ...always.picked.map(memoryRef)],
+    always: [...stable.map(({ key, title }) => ({ key, title })), ...always.picked.map(row => memoryRef(row))],
     longTermInput: always.tokens + regular.tokens + manual.tokens };
   return prepareOnly ? context : withChatWindow(context, turns, windowOptions);
 }

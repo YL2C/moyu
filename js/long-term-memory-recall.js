@@ -155,7 +155,7 @@ function normalRelevance(query, row) {
   return score;
 }
 
-export function selectLongTermMemory(rows, { text, settings, manualKeys, blocked, skipNormal = false } = {}) {
+export function selectLongTermMemory(rows, { text, settings, manualKeys, blocked, skipNormal = false, priorNormalKeys = [] } = {}) {
   const seen = new Set();
   function pack(candidates, budget, format, allowExcerpt = false) {
     const picked = [];
@@ -191,13 +191,17 @@ export function selectLongTermMemory(rows, { text, settings, manualKeys, blocked
     .filter(hit => hit.score >= NORMAL_RELEVANCE_MIN)
     .sort((a, b) => b.score - a.score || latestFirst(a.row, b.row))
     .map(hit => hit.row) : [];
+  const fresh = new Set(relevant.map(longTermKey));
+  const available = new Map(normal.map(row => [longTermKey(row), row]));
+  const continuedKeys = new Set(priorNormalKeys.filter(key => available.has(key) && !fresh.has(key)));
   // Preserve the existing manual and always allocations independently of relevance.
   const reserve = normal.length ? LONG_TERM_INPUT_LIMIT - LONG_TERM_ALWAYS_LIMIT : 0;
   const manual = pack(explicit, LONG_TERM_INPUT_LIMIT - reserve, manualBlock, true);
   const always = pack(automatic.filter(row => row.injection_mode === 'always'),
     Math.min(longTermAlwaysLimit(settings), LONG_TERM_INPUT_LIMIT - manual.tokens - reserve), alwaysBlock);
-  const regular = pack(relevant, LONG_TERM_INPUT_LIMIT - manual.tokens - always.tokens, regularBlock);
-  return { always, regular, manual };
+  const regular = pack([...relevant, ...[...continuedKeys].map(key => available.get(key))],
+    LONG_TERM_INPUT_LIMIT - manual.tokens - always.tokens, regularBlock);
+  return { always, regular, manual, continuedKeys };
 }
 
 export function findLongTermMemory(rows, { queries, days }, blocked) {
