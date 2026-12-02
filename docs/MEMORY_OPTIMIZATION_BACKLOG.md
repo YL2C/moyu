@@ -48,6 +48,7 @@
 
 ## 第 6 步 · 多工具与网页搜索
 
+- [ ] 第 6 步设计通用工具调度、网页搜索与 relay 时，必须重新处理既有跳过行为。连接经由 relay 且 relay 已开启时，自动长期记忆 writer 会跳过，深聊的部分工具路径会停用。把这两条路径纳入 relay 的调度和回归验收。此为历史限制，.70 发布不受阻。
 - [ ] 首版一次模型工具请求，允许并行调用多个不同工具，收齐结果后只发第二次模型请求生成终答。首版最多这一轮工具调用。评估 token 预算、延迟、API 成本、relay 断线、job 恢复和工具状态恢复。
 - [ ] 首版工具为 `search_memory` 和 `web_search`。`activeSensitive` 非空时隐藏 `web_search`。`search_story` 排至第 7 步，`read_character` 无需提前加空壳。
 - [ ] 网页结果也进入来源追踪。新引用逐步采用 `ref.kind = "web"`、`"story"`、`"memory"`。解读旧引用时继续兼容 `ref.story === true`。
