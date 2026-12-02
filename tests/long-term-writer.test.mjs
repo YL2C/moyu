@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import 'fake-indexeddb/auto';
 import { db } from '../js/db.js';
 import { generateDeepTalk, readDeepTalkThread, saveDeepTalkSettings, selectedReply, setTurnExcluded } from '../js/deeptalk.js';
@@ -20,6 +21,7 @@ const tool = (...args) => sse({ tool_calls: args.map((parameters, index) => ({ i
 const propose = (text = content, evidence = userText) => ({ content: text, evidence,
   tags: ['相处方式'], reason: '稳定的互动偏好', suggested_mode: 'normal' });
 const decide = (operation, rest = {}) => ({ proposal_id: 'memory-0', operation, ...rest });
+const sha256 = text => createHash('sha256').update(text.normalize('NFKC')).digest('hex');
 const row = (id, text, patch = {}) => ({ id, content: text, status: 'active', tags: ['相处方式'],
   source_turn_ids: ['old-' + id], injection_mode: 'normal', ...patch });
 
@@ -77,8 +79,69 @@ test('先保存正文再独立提案和提交，只把最终条目写入库，�
   const saved = (await readLongTermMemory()).entries.find(entry => entry.id === report.changed[0].id);
   assert.equal(saved.content, content);
   assert.deepEqual(saved.source_turn_ids, [turn.id]);
+  assert.ok(Number.isSafeInteger(saved.sources[0].capturedAt));
+  assert.deepEqual(saved.sources, [{ turnId: turn.id, replyId: selectedReply(turn).id, evidence: userText,
+    capturedAt: saved.sources[0].capturedAt, userTextHash: sha256(userText), replyTextHash: sha256('听你说完，我在。') }]);
   await generateDeepTalk({ text: '嗯。' });
-  assert.ok(JSON.stringify(requests.at(-1)).includes(content));
+  assert.ok(!requests.at(-1).messages.at(-1).content.includes(content));
+  await generateDeepTalk({ text: '先被完整地倾听？' });
+  assert.ok(requests.at(-1).messages.at(-1).content.includes(content));
+});
+
+test('连续两次 MERGE 保留各自证据和回复版本，截取新引文并完整保留旧引文', async t => {
+  const legacy = { turnId: 'old-origin', quote: '旧引文'.repeat(65) };
+  await setup({ entries: [row('origin', '用户整理项目节点。', { legacy })] });
+  const evidence = ['以后只在' + '𠮷'.repeat(155) + '的表里记录项目进度。', '以后每周五更新同一份项目进度表。'];
+  let index = 0;
+  let target = 'origin';
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (!request.tools) return reply('已收到约定 ' + index);
+    return request.messages.some(entry => entry.role === 'tool')
+      ? tool(decide('MERGE', { target_id: target, content: '项目进度记录习惯第 ' + index + ' 版。' }))
+      : tool(propose('待核对的项目进度约定 ' + index, evidence[index]));
+  });
+  const sources = [];
+  for (const text of evidence) {
+    const { turn, report } = await (await generate(text)).settled;
+    assert.equal(report.status, 'saved');
+    target = report.changed[0].id;
+    const { entries } = await readLongTermMemory();
+    const saved = entries.find(item => item.id === target);
+    const captured = saved.sources.at(-1);
+    assert.deepEqual(saved.sources.slice(0, -1), sources);
+    assert.equal(captured.turnId, turn.id);
+    assert.equal(captured.replyId, selectedReply(turn).id);
+    assert.equal(captured.evidence, Array.from(text).slice(0, 150).join(''));
+    assert.ok(turn.text.includes(captured.evidence));
+    assert.deepEqual(saved.legacy, legacy);
+    sources.push(captured);
+    if (index === 0) await db.kvSet(LONG_TERM_KEY, entries.map(item => item.id === target
+      ? { ...item, sources: [...item.sources, { ...captured, capturedAt: captured.capturedAt + 1 }] } : item));
+    index++;
+  }
+  assert.equal(sources.length, 2);
+  assert.notEqual(sources[0].replyId, sources[1].replyId);
+});
+
+test('核验使用未经规范化的逐字证据，写入前捕获回复被改动时放弃提交', async t => {
+  await setup();
+  const text = '我以后都使用Ａ表追踪固定进度。';
+  let validEvidence = false;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (!request.tools) return reply('我知道了。');
+    if (!request.messages.some(entry => entry.role === 'tool')) {
+      return tool(propose('用户固定使用指定进度表。', validEvidence ? text : text.normalize('NFKC')));
+    }
+    const turn = (await readDeepTalkThread()).turns.at(-1);
+    await db.kvSet('deeptalk.v1.turn.' + turn.id, { ...turn, replies: [{ ...selectedReply(turn), text: '已改动。' }] });
+    return tool(decide('CREATE'));
+  });
+  assert.equal((await (await generate(text)).settled).report.status, 'no_change');
+  validEvidence = true;
+  assert.equal((await (await generate(text)).settled).report.status, 'skipped');
+  assert.deepEqual((await readLongTermMemory()).entries, []);
 });
 
 test('合并和更正提交替代链，手改或锁定只进待确认', async t => {

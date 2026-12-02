@@ -346,7 +346,10 @@ export async function render(root) {
         ['当轮选读', used.filter(part => part.topic !== 'automatic' && !part.chatHistory && !part.longTerm)]];
       if (preview?.longTermInput > 0) groups.push([`长期动态记忆 · 约 ${preview.longTermInput} Token`, [
         ...(preview.always || []).filter(part => part.longTerm).map(part => ({ ...part, title: '常驻 · ' + part.title })),
-        ...used.filter(part => part.longTerm),
+        ...used.filter(part => part.longTerm).map(part => {
+          const label = { normal_new: '本轮新命中', normal_continued: '短追问延续', manual: '手动带入' }[part.memoryRecall];
+          return label ? { ...part, title: label + ' · ' + part.title } : part;
+        }),
       ]]);
       if (!text) {
         groups.push(['专题联想', used.filter(part => part.topic === 'automatic' && !part.story)]);

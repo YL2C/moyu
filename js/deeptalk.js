@@ -128,7 +128,7 @@ async function prepareChatWindow({ thread, history, settings, conn, at, idleAllo
   const state = await readLongTermMemory().catch(() => null);
   const memory = state && await readLongTermForRecall(options.memory, state).catch(() => null);
   const context = buildDeepTalkContext({ ...options, memory: memory || { ...options.memory, entries: [] },
-    turns: history, longTermSettings: settings, prepareOnly: true });
+    turns: history, longTermSettings: settings, at, prepareOnly: true });
   const known = memorySourceIds(options.memory, { longTerm: state });
   const earlier = [];
   let pendingOutside = 0;
@@ -952,6 +952,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         ...(firstUsage?.est === false && firstUsage.input > 0 && { actualInputTokens: firstUsage.input }) };
       turn = await putReply(turn.id, reply.id, { status: result.truncated ? 'partial' : 'done', text: result.text,
         error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', ...receipt,
+        ...(result.flagged && { flagged: true }),
         requestMetrics: foreground(receipt.usage),
         ...(diagnostics && { contextWindow: diagnostics }), ...(toolReport && { memorySearch: toolReport }) });
       writeAfterReply = !turnId && !historyMiss && !result.flagged && !result.truncated &&
@@ -974,7 +975,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         ...(toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
     }
-    if (writeAfterReply) void runLongTermWriter({ turn, conn, history, foreground: selectedReply(turn).requestMetrics,
+    if (writeAfterReply) void runLongTermWriter({ turn, replyId: reply.id, conn, history,
+      foreground: turn.replies.find(item => item.id === reply.id)?.requestMetrics,
       onUpdate: onMemoryUpdate, reportUsage: (result, context, id, elapsed) =>
         recordDeepTalkUsage(conn, result, context, id, elapsed, LONG_TERM_WRITE_KIND) }).catch(() => {});
     return turn;

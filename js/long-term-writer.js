@@ -3,9 +3,9 @@ import { normalizeUsage } from './cost.js';
 import { db } from './db.js';
 import { activeChatReply } from './deeptalk-window.js';
 import { canCheckFlexTools } from './flex-tool-check.js';
-import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, memoryFingerprint,
-  memoryFingerprintTerms } from './long-term-memory-data.js';
-import { localNow, longTermMemoryFromValues, readLongTermForRecall, readLongTermMemory } from './long-term-memory.js';
+import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, contentUpdatedAt, memoryFingerprint,
+  memoryFingerprintTerms, mergeSourceFields } from './long-term-memory-data.js';
+import { localNow, longTermMemoryFromValues, memorySourceHash, readLongTermForRecall, readLongTermMemory } from './long-term-memory.js';
 import { canAutoUseLongTerm, fitLongTermAlways } from './long-term-memory-recall.js';
 import { COMMIT_MEMORY, LONG_TERM_WRITE_KIND, PROPOSE_MEMORY, WRITE_RULES, eligibleLongTermText,
   estimateWriterInput, forbidsAutoMemory, longTermWriteLimits } from './long-term-write-rules.js';
@@ -79,7 +79,8 @@ function proposalFrom({ args, id }, turn) {
   if (evidence.length < 5 || !turn.text.includes(evidence) || forbidsAutoMemory(evidence) ||
       forbidsAutoMemory(content) || memoryFingerprint(content) === memoryFingerprint(evidence)) return null;
   const restated = /^(?:我确认|我允许|请|可以)(?:你|把这条|你把这条)?重新(?:记住|保存|写入)(?:这条)?\s*[：:]\s*(.+)$/su.exec(turn.text)?.[1];
-  return { id, content, reason, tags: [...new Set(args.tags.map(tag => tag.trim()))],
+  return { id, content, reason, evidence: Array.from(evidence).slice(0, 150).join(''),
+    tags: [...new Set(args.tags.map(tag => tag.trim()))],
     allowRestore: !!restated?.includes(evidence),
     injection_mode: turn.sensitiveTopics?.length ? 'manual_only'
       : /(?:请|帮我|把这条|以后).{0,12}(?:常驻|置顶)/u.test(evidence) ? args.suggested_mode : 'normal' };
@@ -116,10 +117,14 @@ function duplicate(entries, content) {
   return entries.some(row => row.status === 'active' && memoryFingerprint(row.content) === fingerprint);
 }
 
-async function commitMemory(original, replyId, decisions, signal, report) {
+async function commitMemory(original, reply, decisions, signal, report) {
+  const replyId = reply.id;
+  const [userTextHash, replyTextHash] = await Promise.all([memorySourceHash(original.text), memorySourceHash(reply.text)]);
+  const source = { turnId: original.id, replyId, capturedAt: Date.now(), userTextHash, replyTextHash };
   return db.kvUpdate([SETTINGS_KEY, turnKey(original.id), ...LONG_TERM_KEYS], values => {
     const turn = values[turnKey(original.id)];
-    if (signal.aborted || values[SETTINGS_KEY]?.autoWriteLongTermMemory === false || !unchangedSource(turn, original, replyId))
+    if (signal.aborted || values[SETTINGS_KEY]?.autoWriteLongTermMemory === false ||
+        !unchangedSource(turn, original, replyId) || activeChatReply(turn).text !== reply.text)
       return { values: {}, result: { ...report, status: 'skipped' } };
     let { entries, pending, tombstones } = longTermMemoryFromValues(values);
     const changed = [];
@@ -131,9 +136,14 @@ async function commitMemory(original, replyId, decisions, signal, report) {
       const current = target && entries.find(row => row.id === target.id);
       if (target && (!current || !canAutoUseLongTerm(current))) continue;
       const now = localNow();
-      const { content: _draft, id: _proposalId, allowRestore: _allowRestore, ...metadata } = proposal;
-      const row = { ...metadata, id: uid(), content, created_at: now, updated_at: now, source_turn_ids: [turn.id],
+      const { content: _draft, id: _proposalId, allowRestore: _allowRestore, evidence, ...metadata } = proposal;
+      const row = { ...metadata, id: uid(), content, created_at: now, updated_at: now, content_updated_at: Date.now(), source_turn_ids: [turn.id],
+        sources: [{ ...source, evidence }],
         ...(turn.sensitiveTopics?.length && { sensitiveTopics: turn.sensitiveTopics }) };
+      if (operation === 'MERGE') {
+        Object.assign(row, mergeSourceFields(current, row));
+        if (current.legacy) row.legacy = current.legacy;
+      }
       if (current?.user_locked || current?.user_edited || (current && row.injection_mode === 'manual_only')) {
         if (!pending.some(item => item.target_id === current.id && memoryFingerprint(item.content) === memoryFingerprint(content))) {
           pending = [...pending, { ...row, type: 'conflict_candidate', target_id: current.id }];
@@ -142,9 +152,9 @@ async function commitMemory(original, replyId, decisions, signal, report) {
         continue;
       }
       if (current && (current.content !== target.content || current.updated_at !== target.updated_at)) continue;
-      if (operation === 'MERGE') row.source_turn_ids = [...new Set([...(current.source_turn_ids || []), turn.id])];
       if (current) entries = entries.map(item => item === current ? { ...item, status: 'superseded',
-        superseded_reason: operation === 'MERGE' ? 'merged' : 'outdated', replaced_by_id: row.id, updated_at: now } : item);
+        superseded_reason: operation === 'MERGE' ? 'merged' : 'outdated', replaced_by_id: row.id,
+        content_updated_at: contentUpdatedAt(item) } : item);
       const record = { ...row, status: 'active', user_edited: false, user_locked: false };
       entries = [...entries, fitLongTermAlways(entries, record, values[SETTINGS_KEY])];
       changed.push({ id: row.id, operation });
@@ -160,8 +170,8 @@ function withReport(turn, replyId, report) {
   return { ...turn, replies: turn.replies.map(reply => reply.id === replyId ? { ...reply, longTermWrite: report } : reply) };
 }
 
-export async function runLongTermWriter({ turn, conn, history, foreground, reportUsage, onUpdate }) {
-  const reply = activeChatReply(turn);
+export async function runLongTermWriter({ turn, replyId, conn, history, foreground, reportUsage, onUpdate }) {
+  const reply = turn.replies.find(item => item.id === replyId);
   if (!reply || !foreground || !unchangedSource(turn, turn, reply.id) || reply.refs?.some(ref => ref.story) ||
       !eligibleLongTermText(turn.text) || !canCheckFlexTools(conn) || conn.stream === false) return;
   if (conn.viaRelay && (await getRelay()).on) return;
@@ -258,7 +268,7 @@ export async function runLongTermWriter({ turn, conn, history, foreground, repor
               .map(call => decisionFrom(call, proposals, targets));
             if (new Set(decisions.map(item => item.proposal.id)).size !== decisions.length) throw new Error('收到重复裁决');
             if (decisions.length) {
-              const result = await commitMemory(turn, reply.id, decisions, signal, report());
+              const result = await commitMemory(turn, reply, decisions, signal, report());
               status = result.status;
               committed = status !== 'skipped';
             }
