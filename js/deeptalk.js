@@ -974,7 +974,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         ...(toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
     }
-    if (writeAfterReply) void runLongTermWriter({ turn, conn, history, foreground: selectedReply(turn).requestMetrics,
+    if (writeAfterReply) void runLongTermWriter({ turn, replyId: reply.id, conn, history,
+      foreground: turn.replies.find(item => item.id === reply.id)?.requestMetrics,
       onUpdate: onMemoryUpdate, reportUsage: (result, context, id, elapsed) =>
         recordDeepTalkUsage(conn, result, context, id, elapsed, LONG_TERM_WRITE_KIND) }).catch(() => {});
     return turn;

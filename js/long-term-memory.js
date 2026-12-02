@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { uid } from './util.js';
 import { memoryDay } from './deeptalk-timeline.js';
 import { fitLongTermAlways } from './long-term-memory-recall.js';
+import { digest } from './vault-crypto.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEY, LONG_TERM_KEYS, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY,
   contentUpdatedAt, memoryFingerprint, memoryFingerprintTerms, memoryTombstone } from './long-term-memory-data.js';
 
@@ -85,6 +86,41 @@ export async function readLongTermMemory() {
   const rows = await db.kvGetMany(keys);
   const planned = planMigration(Object.fromEntries(keys.map((key, i) => [key, rows[i]])));
   return Object.keys(planned.values).length ? db.kvUpdate(keys, planMigration) : planned.result;
+}
+
+const sourceEncoder = new TextEncoder();
+export const memorySourceHash = text => digest(sourceEncoder.encode(text.normalize('NFKC').replace(/\r\n?/g, '\n').trim()));
+
+async function sourceStatus(text, hash) {
+  if (typeof text !== 'string') return 'missing';
+  if (!hash) return 'unverified';
+  return await memorySourceHash(text) === hash ? 'match' : 'changed';
+}
+
+export async function readLongTermSources(row) {
+  const captured = row.sources || [];
+  const legacyId = row.legacy?.turnId;
+  const legacyQuote = row.legacy?.quote;
+  const ids = [...new Set([...(row.source_turn_ids || []), legacyId, ...captured.map(source => source.turnId)].filter(Boolean))];
+  const turns = await db.kvGetMany(ids.map(id => 'deeptalk.v1.turn.' + id));
+  const byId = new Map(ids.map((id, index) => [id, turns[index]]));
+  const origins = ids.flatMap(turnId => {
+    const sources = captured.filter(source => source.turnId === turnId);
+    const legacy = turnId === legacyId ? legacyQuote : undefined;
+    return sources.length && !legacy ? sources : [{ turnId, legacyQuote: legacy }, ...sources];
+  });
+  if (row.legacy && !legacyId && (legacyQuote || !ids.length)) origins.unshift({ legacyQuote });
+  return Promise.all(origins.map(async source => {
+    const turn = byId.get(source.turnId);
+    const reply = source.replyId ? turn?.replies?.find(item => item.id === source.replyId) : undefined;
+    const [userStatus, replyStatus] = await Promise.all([
+      sourceStatus(turn?.text, source.userTextHash),
+      source.replyId ? sourceStatus(reply?.text, source.replyTextHash) : 'unverified',
+    ]);
+    return { ...source, turnText: turn?.text, replyText: reply?.text, turnAt: turn?.at, replyAt: reply?.at,
+      userStatus, replyStatus, excluded: !!(turn?.excludeContext ||
+        (source.turnId === legacyId && row.legacy?.excludedSource)) };
+  }));
 }
 
 export async function changeLongTermMemory(id, action, data = {}) {

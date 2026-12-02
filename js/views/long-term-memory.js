@@ -1,4 +1,4 @@
-import { changeLongTermMemory, MEMORY_MODES, readLongTermMemory } from '../long-term-memory.js';
+import { changeLongTermMemory, MEMORY_MODES, readLongTermMemory, readLongTermSources } from '../long-term-memory.js';
 import { alwaysUsage, formatLongTermDate, LONG_TERM_INPUT_LIMIT, longTermAlwaysLimit } from '../long-term-memory-recall.js';
 import { el, sheet, toast } from '../util.js';
 
@@ -6,6 +6,41 @@ const button = (label, click, attrs = {}) => el('button', { type: 'button', clas
 const muted = text => el('p', { class: 'deeptalk-subtle' }, text);
 const actions = (...children) => el('div', { class: 'deeptalk-panel-actions' }, ...children);
 const normalized = value => String(value || '').normalize('NFKC').toLowerCase();
+const userSourceStatus = {
+  match: '用户原话校验一致',
+  changed: '原始用户发言在记忆写入后发生过修改',
+  missing: '原始聊天记录已不可用',
+  unverified: '旧记录未保存用户原话校验值',
+};
+const replySourceStatus = {
+  match: '捕获时的回复版本校验一致',
+  changed: '捕获时的回复版本在记忆写入后发生过修改',
+  missing: '捕获时的回复版本已不可用',
+  unverified: '旧记录未保存可核验的回复版本',
+};
+const quote = text => el('div', { class: 'deeptalk-quote' }, text);
+
+function sourceSection(source, index) {
+  const captured = source.capturedAt == null ? '' : '采集于 ' + formatLongTermDate(source.capturedAt);
+  const userLabel = source.userStatus === 'changed' ? '用户发言（当前保存内容）' : '用户原话';
+  const replyLabel = source.replyStatus === 'changed' ? '捕获版本的回复（当前保存内容）' : '捕获版本的回复';
+  return el('section', { class: 'deeptalk-list-item' },
+    el('h3', {}, '来源 ' + (index + 1)),
+    source.turnId && muted('轮次 ' + source.turnId),
+    captured && muted(captured),
+    source.evidence ? [muted('写入时保存的核验短句'), quote(source.evidence)] : muted('旧记录未保存核验短句'),
+    source.legacyQuote && muted('旧版保存的引文'),
+    source.legacyQuote && quote(source.legacyQuote),
+    muted(userSourceStatus[source.userStatus]),
+    muted(replySourceStatus[source.replyStatus]),
+    source.excluded && muted('此来源已设为不再联想'),
+    source.turnText === undefined && source.replyId && muted('捕获时的回复版本 ' + source.replyId),
+    (source.turnText !== undefined || source.replyText !== undefined) &&
+      el('details', {}, el('summary', {}, '查看当时原话与回复'),
+        source.turnText !== undefined && el('div', {}, muted(userLabel + ' · ' + formatLongTermDate(source.turnAt)), quote(source.turnText)),
+        source.replyId && muted('捕获时的回复版本 ' + source.replyId),
+        source.replyText !== undefined && el('div', {}, muted(replyLabel + ' · ' + formatLongTermDate(source.replyAt)), quote(source.replyText))));
+}
 
 export function longTermMemoryPanel(initial, { onCarry, onClose, settings }) {
   let state = initial;
@@ -38,11 +73,19 @@ export function longTermMemoryPanel(initial, { onCarry, onClose, settings }) {
     }));
   }
 
-  function showSource(row) {
+  async function showSource(row) {
     const dialog = sheet({ title: '长期记忆来源' });
-    dialog.body.append(muted(row.source_turn_ids?.length ? '来源轮次 ' + row.source_turn_ids.join('、') : '手动添加'),
-      ...[row.legacy?.quote && el('div', { class: 'deeptalk-quote' }, row.legacy.quote), row.reason && muted(row.reason)].filter(Boolean));
     dialog.foot.append(button('关闭', dialog.close));
+    const status = muted('正在核对来源…');
+    status.setAttribute('role', 'status');
+    if (row.reason) dialog.body.append(muted('写入理由 · ' + row.reason));
+    dialog.body.append(status);
+    try {
+      const sources = await readLongTermSources(row);
+      status.replaceWith(...(sources.length ? sources.map(sourceSection) : [muted('手动添加，无聊天来源')]));
+    } catch {
+      status.textContent = '暂时无法读取来源，请重新打开查看。';
+    }
   }
 
   function card(row, candidate) {

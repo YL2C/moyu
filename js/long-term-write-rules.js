@@ -17,7 +17,7 @@ export const PROPOSE_MEMORY = tool('第一阶段：仅提案查重，不保存�
   tags: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string' } },
   reason: str('极短的长期保存理由'),
   suggested_mode: { type: 'string', enum: ['always', 'normal'] },
-  evidence: str('本轮用户发言中逐字连续的片段，仅用于核验，不入库'),
+  evidence: str('本轮用户发言中逐字连续的片段，用于本机核验及来源追溯，优先选 150 字以内的原话'),
 }, ['content', 'tags', 'reason', 'suggested_mode', 'evidence']);
 
 export const COMMIT_MEMORY = tool('第二阶段：为查重工具回传的提案提交裁决。重复应跳过。合并与替换必须给出目标 ID。', {
