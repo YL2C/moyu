@@ -3,7 +3,7 @@ import { uid } from './util.js';
 import { memoryDay } from './deeptalk-timeline.js';
 import { fitLongTermAlways } from './long-term-memory-recall.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEY, LONG_TERM_KEYS, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY,
-  memoryFingerprint, memoryFingerprintTerms } from './long-term-memory-data.js';
+  contentUpdatedAt, memoryFingerprint, memoryFingerprintTerms, memoryTombstone } from './long-term-memory-data.js';
 
 export const MEMORY_MODES = { always: '常驻', normal: '普通', manual_only: '仅手动' };
 const SETTINGS_KEY = 'deeptalk.v1.settings';
@@ -14,12 +14,6 @@ const sensitive = row => !!(row.sensitiveTopics?.length || row.legacy?.sensitive
 export function localNow() {
   const date = new Date();
   return new Date(+date - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
-}
-
-function tombstone(row, disposition, entryId = row.id) {
-  return { id: 'entry:' + entryId, entry_id: entryId, fingerprint: memoryFingerprint(row.content),
-    fingerprint_terms: memoryFingerprintTerms(row.content), tags: row.tags,
-    source_turn_ids: row.source_turn_ids, disposition };
 }
 
 function fromLegacy(row) {
@@ -63,7 +57,7 @@ function planMigration(values) {
     known.add(row.id);
     const mapped = fromLegacy(row);
     if (['deleted', 'ignored', 'rejected'].includes(row.status)) {
-      append(MEMORY_TOMBSTONES_KEY, state.tombstones, tombstone(mapped, 'legacy_removed'));
+      append(MEMORY_TOMBSTONES_KEY, state.tombstones, memoryTombstone(mapped, 'legacy_removed'));
     } else if (row.status === 'candidate') {
       if (row.kind === 'preference' && fingerprints.has(memoryFingerprint(mapped.content))) continue;
       append(PENDING_MEMORY_KEY, state.pending, legacyPendingMemory(row));
@@ -106,19 +100,19 @@ export async function changeLongTermMemory(id, action, data = {}) {
         const { type, target_id, ...record } = row;
         changed[LONG_TERM_KEY] = [...entries.filter(item => item.id !== id), { ...record, status: 'active',
           injection_mode: sensitive(row) ? 'manual_only' : 'normal', user_edited: false, user_locked: false, updated_at: now }];
-      } else changed[MEMORY_TOMBSTONES_KEY] = [...tombstones, tombstone(row, 'rejected')];
+      } else changed[MEMORY_TOMBSTONES_KEY] = [...tombstones, memoryTombstone(row, 'rejected')];
       return { values: changed };
     }
     if (action === 'add') {
       id = uid();
       const record = { id, ...editableMemory(data), reason: '', status: 'active', injection_mode: 'normal',
-        user_edited: true, user_locked: false, created_at: now, updated_at: now, source_turn_ids: [] };
+        user_edited: true, user_locked: false, created_at: now, updated_at: now, content_updated_at: Date.now(), source_turn_ids: [] };
       return { values: { [LONG_TERM_KEY]: [...entries, record] } };
     }
     const row = entries.find(item => item.id === id);
     if (!row) throw new Error('找不到这条长期记忆，请刷新列表。');
     if (action === 'delete') return { values: { [LONG_TERM_KEY]: entries.filter(item => item.id !== id),
-      [MEMORY_TOMBSTONES_KEY]: [...tombstones, tombstone(row, 'deleted')] } };
+      [MEMORY_TOMBSTONES_KEY]: [...tombstones, memoryTombstone(row, 'deleted')] } };
     let patch;
     if (action === 'edit') patch = { ...editableMemory(data), user_edited: true };
     else if (action === 'lock') patch = { user_locked: !row.user_locked };
@@ -128,7 +122,9 @@ export async function changeLongTermMemory(id, action, data = {}) {
         fitLongTermAlways(entries, next, values[SETTINGS_KEY]).injection_mode };
     }
     else throw new Error('不支持的长期记忆操作。');
-    return { values: { [LONG_TERM_KEY]: entries.map(item => item === row ? { ...row, ...patch, updated_at: now } : item) } };
+    const content_updated_at = action === 'edit' ? Date.now() : contentUpdatedAt(row);
+    const updated = { ...row, ...patch, updated_at: now, content_updated_at };
+    return { values: { [LONG_TERM_KEY]: entries.map(item => item === row ? updated : item) } };
   });
 }
 

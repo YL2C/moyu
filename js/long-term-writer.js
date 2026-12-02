@@ -3,7 +3,7 @@ import { normalizeUsage } from './cost.js';
 import { db } from './db.js';
 import { activeChatReply } from './deeptalk-window.js';
 import { canCheckFlexTools } from './flex-tool-check.js';
-import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, memoryFingerprint,
+import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, contentUpdatedAt, memoryFingerprint,
   memoryFingerprintTerms } from './long-term-memory-data.js';
 import { localNow, longTermMemoryFromValues, readLongTermForRecall, readLongTermMemory } from './long-term-memory.js';
 import { canAutoUseLongTerm, fitLongTermAlways } from './long-term-memory-recall.js';
@@ -132,7 +132,7 @@ async function commitMemory(original, replyId, decisions, signal, report) {
       if (target && (!current || !canAutoUseLongTerm(current))) continue;
       const now = localNow();
       const { content: _draft, id: _proposalId, allowRestore: _allowRestore, ...metadata } = proposal;
-      const row = { ...metadata, id: uid(), content, created_at: now, updated_at: now, source_turn_ids: [turn.id],
+      const row = { ...metadata, id: uid(), content, created_at: now, updated_at: now, content_updated_at: Date.now(), source_turn_ids: [turn.id],
         ...(turn.sensitiveTopics?.length && { sensitiveTopics: turn.sensitiveTopics }) };
       if (current?.user_locked || current?.user_edited || (current && row.injection_mode === 'manual_only')) {
         if (!pending.some(item => item.target_id === current.id && memoryFingerprint(item.content) === memoryFingerprint(content))) {
@@ -144,7 +144,8 @@ async function commitMemory(original, replyId, decisions, signal, report) {
       if (current && (current.content !== target.content || current.updated_at !== target.updated_at)) continue;
       if (operation === 'MERGE') row.source_turn_ids = [...new Set([...(current.source_turn_ids || []), turn.id])];
       if (current) entries = entries.map(item => item === current ? { ...item, status: 'superseded',
-        superseded_reason: operation === 'MERGE' ? 'merged' : 'outdated', replaced_by_id: row.id, updated_at: now } : item);
+        superseded_reason: operation === 'MERGE' ? 'merged' : 'outdated', replaced_by_id: row.id,
+        content_updated_at: contentUpdatedAt(item) } : item);
       const record = { ...row, status: 'active', user_edited: false, user_locked: false };
       entries = [...entries, fitLongTermAlways(entries, record, values[SETTINGS_KEY])];
       changed.push({ id: row.id, operation });
