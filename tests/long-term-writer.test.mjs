@@ -78,7 +78,9 @@ test('先保存正文再独立提案和提交，只把最终条目写入库，�
   assert.equal(saved.content, content);
   assert.deepEqual(saved.source_turn_ids, [turn.id]);
   await generateDeepTalk({ text: '嗯。' });
-  assert.ok(JSON.stringify(requests.at(-1)).includes(content));
+  assert.ok(!requests.at(-1).messages.at(-1).content.includes(content));
+  await generateDeepTalk({ text: '先被完整地倾听？' });
+  assert.ok(requests.at(-1).messages.at(-1).content.includes(content));
 });
 
 test('合并和更正提交替代链，手改或锁定只进待确认', async t => {
