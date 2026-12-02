@@ -50,13 +50,14 @@ test('主模型一次自主查旧聊天，原话临时回传，排除项不外�
   const turn = await generateDeepTalk({ text: '聊聊玻璃邮票的编号吧。', onSearching: stage => stages.push(stage), onText: text => published.push(text) });
   assert.equal(requests.length, 2);
   assert.equal(requests[0].tools[0].function.name, 'search_memory');
+  assert.match(requests[0].messages.at(-1).content, /<time_context>/);
   assert.doesNotMatch(JSON.stringify(requests[0].messages), /编号是乙七|排除证据|敏感证据|手选证据/);
   assert.equal(requests[1].tool_choice, 'none');
   assert.deepEqual(requests[1].messages.slice(0, -2), requests[0].messages);
   assert.equal(requests[1].messages.at(-1).tool_call_id, 'call-1');
   const data = JSON.parse(requests[1].messages.at(-1).content);
   assert.match(data.excerpts, /编号是乙七/);
-  assert.doesNotMatch(data.excerpts, /排除证据|敏感证据|手选证据|临时文字/);
+  assert.doesNotMatch(data.excerpts, /排除证据|敏感证据|手选证据|临时文字|<time_context>/);
   assert.ok(data.excerpts.length <= 800);
   assert.deepEqual(stages, ['memory-tool']);
   assert.ok(published.length && published.every(text => !text.includes('临时')));

@@ -9,7 +9,7 @@ import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js'
 import { cancelRelayJob, getRelay } from './relay.js';
 import { normalizeUsage, computeCost, recordUsage, getRequestLog, CUR } from './cost.js';
 import { uid, APP_VERSION } from './util.js';
-import { buildDeepTalkContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
+import { buildDeepTalkContext, formatChatTimeContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
 import { activeChatReply, CHAT_IDLE_GAP, chatInputCalibration, chatRoundReply, MAX_CHAT_ROUNDS,
   pendingChatOrganization, withChatWindow } from './deeptalk-window.js';
 import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
@@ -124,11 +124,13 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
   return { turns: turns.filter(Boolean), start, total: ids.length };
 }
 
-async function prepareChatWindow({ thread, history, settings, conn, at, idleAllowed, signal, ...options }) {
+async function prepareChatWindow({ thread, history, settings, conn, at, userMessageAt = at, idleAllowed, signal, ...options }) {
   const state = await readLongTermMemory().catch(() => null);
   const memory = state && await readLongTermForRecall(options.memory, state).catch(() => null);
   const context = buildDeepTalkContext({ ...options, memory: memory || { ...options.memory, entries: [] },
     turns: history, longTermSettings: settings, at, prepareOnly: true });
+  const time = formatChatTimeContext(at, history.at(-1)?.at, { timeZone: settings.timeZone, userMessageAt });
+  context.messages[0].content = time + '\n\n' + context.messages[0].content;
   const known = memorySourceIds(options.memory, { longTerm: state });
   const earlier = [];
   let pendingOutside = 0;
@@ -812,7 +814,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const { historyRecall } = recall;
     if (signal?.aborted) return null;
     const context = pending ? null : await prepareChatWindow({
-      text: prompt, thread, history, materials, memory, manualKeys, settings, conn, at: +submitted, idleAllowed: !turnId, signal, ...recall,
+      text: prompt, thread, history, materials, memory, manualKeys, settings, conn, at: +submitted,
+      userMessageAt: previousTurn?.at ?? +submitted, idleAllowed: !turnId, signal, ...recall,
     });
     if (signal?.aborted) return null;
     if (context?.contextWindow.hardBlocked && !(historyRecall?.definite && historyRecall.status !== 'hit'))

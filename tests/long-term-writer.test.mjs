@@ -74,6 +74,9 @@ test('先保存正文再独立提案和提交，只把最终条目写入库，�
   assert.equal(requests[1].tools[0].function.name, 'save_long_term_memory');
   assert.deepEqual(requests[2].messages.slice(0, 2), requests[1].messages);
   assert.match(requests[1].messages[1].content, /听你说完，我在/);
+  assert.match(JSON.stringify(requests[0]), /<time_context>/);
+  assert.doesNotMatch(JSON.stringify(requests.slice(1)), /<time_context>|距离用户上一条消息/);
+  assert.doesNotMatch(JSON.stringify(await readLongTermMemory()), /<time_context>|距离用户上一条消息/);
   assert.doesNotMatch(JSON.stringify(requests.slice(1)), /靛色木马/);
   assert.doesNotMatch(JSON.stringify(turn), /tool_call_id|memory-0|稳定的互动偏好/);
   const saved = (await readLongTermMemory()).entries.find(entry => entry.id === report.changed[0].id);
