@@ -106,7 +106,8 @@ test('连续两次 MERGE 保留各自证据和回复版本，截取新引文并�
     const { turn, report } = await (await generate(text)).settled;
     assert.equal(report.status, 'saved');
     target = report.changed[0].id;
-    const saved = (await readLongTermMemory()).entries.find(item => item.id === target);
+    const { entries } = await readLongTermMemory();
+    const saved = entries.find(item => item.id === target);
     const captured = saved.sources.at(-1);
     assert.deepEqual(saved.sources.slice(0, -1), sources);
     assert.equal(captured.turnId, turn.id);
@@ -115,6 +116,8 @@ test('连续两次 MERGE 保留各自证据和回复版本，截取新引文并�
     assert.ok(turn.text.includes(captured.evidence));
     assert.deepEqual(saved.legacy, legacy);
     sources.push(captured);
+    if (index === 0) await db.kvSet(LONG_TERM_KEY, entries.map(item => item.id === target
+      ? { ...item, sources: [...item.sources, { ...captured, capturedAt: captured.capturedAt + 1 }] } : item));
     index++;
   }
   assert.equal(sources.length, 2);

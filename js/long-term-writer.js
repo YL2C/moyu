@@ -4,7 +4,7 @@ import { db } from './db.js';
 import { activeChatReply } from './deeptalk-window.js';
 import { canCheckFlexTools } from './flex-tool-check.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEYS, LONG_TERM_KEY, PENDING_MEMORY_KEY, contentUpdatedAt, memoryFingerprint,
-  memoryFingerprintTerms } from './long-term-memory-data.js';
+  memoryFingerprintTerms, mergeSourceFields } from './long-term-memory-data.js';
 import { localNow, longTermMemoryFromValues, memorySourceHash, readLongTermForRecall, readLongTermMemory } from './long-term-memory.js';
 import { canAutoUseLongTerm, fitLongTermAlways } from './long-term-memory-recall.js';
 import { COMMIT_MEMORY, LONG_TERM_WRITE_KIND, PROPOSE_MEMORY, WRITE_RULES, eligibleLongTermText,
@@ -141,8 +141,7 @@ async function commitMemory(original, reply, decisions, signal, report) {
         sources: [{ ...source, evidence }],
         ...(turn.sensitiveTopics?.length && { sensitiveTopics: turn.sensitiveTopics }) };
       if (operation === 'MERGE') {
-        row.source_turn_ids = [...new Set([...(current.source_turn_ids || []), turn.id])];
-        row.sources = [...(current.sources || []), ...row.sources];
+        Object.assign(row, mergeSourceFields(current, row));
         if (current.legacy) row.legacy = current.legacy;
       }
       if (current?.user_locked || current?.user_edited || (current && row.injection_mode === 'manual_only')) {

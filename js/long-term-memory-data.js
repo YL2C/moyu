@@ -3,6 +3,21 @@ export const PENDING_MEMORY_KEY = 'deeptalk.v1.longTerm.pending';
 export const MEMORY_TOMBSTONES_KEY = 'deeptalk.v1.longTerm.tombstones';
 export const LONG_TERM_KEYS = [LONG_TERM_KEY, PENDING_MEMORY_KEY, MEMORY_TOMBSTONES_KEY];
 export const LEGACY_MEMORY_KEY = 'deeptalk.v1.memory';
+export const sourceTurnIds = row => [...new Set([...(row.source_turn_ids || []),
+  ...(row.sources || []).map(source => source.turnId)].filter(Boolean))];
+
+// The first copy preserves the captured snapshot when a source is replayed.
+export function mergeSourceFields(...rows) {
+  if (!rows.some(row => row?.sources)) return {};
+  const sources = new Map();
+  for (const row of rows) {
+    for (const source of row?.sources || []) {
+      const key = JSON.stringify([source.turnId, source.replyId, source.evidence]);
+      if (!sources.has(key)) sources.set(key, source);
+    }
+  }
+  return { sources: [...sources.values()], source_turn_ids: [...new Set(rows.filter(Boolean).flatMap(sourceTurnIds))] };
+}
 
 export function memoryFingerprint(content) {
   let hash = 0xcbf29ce484222325n;
@@ -54,7 +69,7 @@ function copyFields(target, source, keys) {
 }
 
 function mergeEntry(local, incoming) {
-  const merged = { ...incoming, ...local };
+  const merged = { ...incoming, ...local, ...mergeSourceFields(local, incoming) };
   const localTime = contentUpdatedAt(local);
   const incomingTime = contentUpdatedAt(incoming);
   const body = isNewer(incomingTime, localTime) ? incoming : local;
@@ -97,10 +112,13 @@ export function mergeLongTermRecords(local, incoming) {
     const other = saved.get(row.id);
     saved.set(row.id, other ? mergeEntry(row, other) : row);
   }
-  const entries = [...saved.values()].filter(row => !removed.has(row.id));
+  const entries = [...saved.values()].filter(row => !removed.has(row.id))
+    .map(row => ({ ...row, ...mergeSourceFields(row) }));
   const confirmed = new Set(entries.map(row => row.id));
   const rejected = new Set(tombstones.map(row => row.fingerprint));
+  const backupPending = byId(incoming.get(PENDING_MEMORY_KEY) || []);
   const pending = [...combined(PENDING_MEMORY_KEY).values()].filter(row => !removed.has(row.id) && !confirmed.has(row.id) &&
-    !(row.type === 'organizer_preference' && rejected.has(memoryFingerprint(row.content))));
+    !(row.type === 'organizer_preference' && rejected.has(memoryFingerprint(row.content))))
+    .map(row => ({ ...row, ...mergeSourceFields(row, backupPending.get(row.id)) }));
   return [[LONG_TERM_KEY, entries], [PENDING_MEMORY_KEY, pending], [MEMORY_TOMBSTONES_KEY, tombstones]];
 }

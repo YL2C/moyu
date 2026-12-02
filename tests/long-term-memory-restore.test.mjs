@@ -27,6 +27,25 @@ async function restoreTwice(local, backup, scope = 'chat') {
   return first;
 }
 
+test('同 ID 来源独立合并、去重和补齐轮次，保留第 4 步正文与生命周期规则', async () => {
+  const source = id => ({ turnId: id, replyId: 'reply-' + id, evidence: id, capturedAt: time(1),
+    userTextHash: 'user-' + id, replyTextHash: 'reply-' + id });
+  const [a, b, c] = ['A', 'B', 'C'].map(source);
+  const aReplay = { ...a, capturedAt: time(2) };
+  const backup = archived(entry('v1', '旧正文', { content_updated_at: time(2), sources: [aReplay, b], source_turn_ids: ['A'] }));
+  for (const sources of [[a], [a, c]]) {
+    const local = entry('v1', '本机新正文', { content_updated_at: time(8), user_edited: true,
+      sources, source_turn_ids: ['A', 'legacy'] });
+    const { entries: [restored] } = await restoreTwice({ entries: [local] }, { entries: [backup] });
+    assert.equal(restored.content, local.content);
+    assert.deepEqual(restored.tags, local.tags);
+    assert.equal(restored.status, 'superseded');
+    assert.equal(restored.replaced_by_id, 'v2');
+    assert.deepEqual(restored.sources, [...sources, b]);
+    assert.deepEqual(new Set(restored.source_turn_ids), new Set(['legacy', ...restored.sources.map(item => item.turnId)]));
+  }
+});
+
 for (const scope of ['chat', 'all']) {
   test(`${scope} 恢复时 tombstone 在两个方向都压过 active、superseded 和同 ID 候选`, async () => {
     const active = entry('v1', '活动正文', { updated_at: time(20) });

@@ -234,4 +234,31 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   await restoreFromVault(config, second, 'chat');
   assert.ok(!(await readLongTermMemory()).pending.some(item => item.id === 'p'));
   await setCloudBackup({ enabled: false });
+
+  const source = id => ({ turnId: id, replyId: 'reply-' + id, capturedAt: 10, evidence: 'private-proof-' + id,
+    userTextHash: 'user-' + id, replyTextHash: 'reply-' + id });
+  const [a, b, c] = ['A', 'B', 'C'].map(source);
+  const shared = { id: 'shared-memory', content: '旧正文', tags: ['旧'], status: 'active',
+    injection_mode: 'normal', content_updated_at: 10 };
+  const [longTermKey] = LONG_TERM_KEYS;
+  const { envelope: currentEnvelope } = await cloudVault(config);
+  const snapshotsBySources = [];
+  for (const [device, sources] of [['source-phone', [a, b]], ['source-tablet', [a, c]]]) {
+    await db.kvSet(longTermKey, [{ ...shared, sources, source_turn_ids: sources.map(item => item.turnId) }]);
+    const rows = (await captureVaultRecords()).filter(item => item.key === longTermKey);
+    snapshotsBySources.push(await publishVaultRecords(config, profile.key, { rows, keyRev: currentEnvelope.rev, device }));
+  }
+  await db.kvSet(longTermKey, [{ ...shared, content: '较新正文', content_updated_at: 20, user_edited: true,
+    source_turn_ids: ['A', 'C'], sources: [a, c] }]);
+  const [phone, tablet] = snapshotsBySources;
+  const readProvenance = async snapshot => (await readVaultItems(config, snapshot, { store: 'kv', keys: [longTermKey] }))[0].value[0].sources;
+  assert.deepEqual(await readProvenance(phone), [a, b]);
+  assert.deepEqual(await readProvenance(tablet), [a, c]);
+  await restoreFromVault(config, phone, 'chat');
+  const { entries: [merged] } = await readLongTermMemory();
+  assert.equal(merged.content, '较新正文');
+  assert.deepEqual(merged.sources, [a, c, b]);
+  assert.deepEqual(merged.source_turn_ids, ['A', 'C', 'B']);
+  await restoreFromVault(config, phone, 'chat');
+  assert.deepEqual((await readLongTermMemory()).entries[0], merged);
 });

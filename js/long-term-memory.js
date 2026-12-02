@@ -4,7 +4,7 @@ import { memoryDay } from './deeptalk-timeline.js';
 import { fitLongTermAlways } from './long-term-memory-recall.js';
 import { digest } from './vault-crypto.js';
 import { LEGACY_MEMORY_KEY, LONG_TERM_KEY, LONG_TERM_KEYS, MEMORY_TOMBSTONES_KEY, PENDING_MEMORY_KEY,
-  contentUpdatedAt, memoryFingerprint, memoryFingerprintTerms, memoryTombstone } from './long-term-memory-data.js';
+  contentUpdatedAt, memoryFingerprint, memoryFingerprintTerms, memoryTombstone, sourceTurnIds } from './long-term-memory-data.js';
 
 export const MEMORY_MODES = { always: '常驻', normal: '普通', manual_only: '仅手动' };
 const SETTINGS_KEY = 'deeptalk.v1.settings';
@@ -101,7 +101,7 @@ export async function readLongTermSources(row) {
   const captured = row.sources || [];
   const legacyId = row.legacy?.turnId;
   const legacyQuote = row.legacy?.quote;
-  const ids = [...new Set([...(row.source_turn_ids || []), legacyId, ...captured.map(source => source.turnId)].filter(Boolean))];
+  const ids = [...new Set([...sourceTurnIds(row), legacyId].filter(Boolean))];
   const turns = await db.kvGetMany(ids.map(id => 'deeptalk.v1.turn.' + id));
   const byId = new Map(ids.map((id, index) => [id, turns[index]]));
   const origins = ids.flatMap(turnId => {
@@ -181,11 +181,11 @@ export async function readLongTermForRecall(memory, state) {
       !row.legacy?.excludedSource && !original?.excludedSource &&
       (!original || !['superseded', 'deleted', 'ignored', 'rejected'].includes(original.status));
   });
-  const sourceIds = [...new Set(eligible.flatMap(row => row.source_turn_ids || []))];
+  const sourceIds = [...new Set(eligible.flatMap(sourceTurnIds))];
   const sourceTurns = await db.kvGetMany(sourceIds.map(id => 'deeptalk.v1.turn.' + id));
   const turns = new Map(sourceTurns.filter(Boolean).map(turn => [turn.id, turn]));
   const longTerm = eligible.flatMap(row => {
-    const sources = (row.source_turn_ids || []).map(id => turns.get(id)).filter(Boolean);
+    const sources = sourceTurnIds(row).map(id => turns.get(id)).filter(Boolean);
     if (sources.some(turn => turn.excludeContext)) return [];
     const original = old.get(row.id);
     const topics = [...new Set([...(original?.sensitiveTopics || []), ...(row.sensitiveTopics || []),

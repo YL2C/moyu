@@ -2,6 +2,7 @@
 import { MIGRATION_STORES, readMigrationDatabase, replaceMigrationDatabase } from './db.js';
 import { DB_NAME } from './personal.js';
 import { bytesToBase64, attachmentBytes } from './attachments.js';
+import { LONG_TERM_KEY, PENDING_MEMORY_KEY, mergeSourceFields } from './long-term-memory-data.js';
 
 export const MIGRATION_PASSWORD_LENGTH = 12;
 export const MIGRATION_NOTICE_KEY = DB_NAME + '.migrationNotice';
@@ -161,7 +162,12 @@ export async function restoreMigration({ stores, local, files }, options) {
   const extras = stores.extras.map(({ pending, ...extra }) => ({
     ...extra, versions: (extra.versions || []).map(portableChapter),
   }));
-  const kv = [...values].map(([key, value]) => [key, portableValue(key, value, values)]);
+  const kv = [...values].map(([key, value]) => [
+    key,
+    (key === LONG_TERM_KEY || key === PENDING_MEMORY_KEY) && Array.isArray(value)
+      ? value.map(row => ({ ...row, ...mergeSourceFields(row) }))
+      : portableValue(key, value, values),
+  ]);
   await replaceMigrationDatabase({ ...stores, kv, nodes, extras }, options);
   try { window.dispatchEvent(new Event('moyu:story-index-refresh')); } catch {}
 

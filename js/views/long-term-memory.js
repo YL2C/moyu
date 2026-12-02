@@ -82,7 +82,10 @@ export function longTermMemoryPanel(initial, { onCarry, onClose, settings }) {
     dialog.body.append(status);
     try {
       const sources = await readLongTermSources(row);
-      status.replaceWith(...(sources.length ? sources.map(sourceSection) : [muted('手动添加，无聊天来源')]));
+      const sections = sources.map(sourceSection);
+      if (sections.length && row.user_edited)
+        sections.unshift(muted('当前记忆后来经过手动编辑，以下来源为历史写入依据。'));
+      status.replaceWith(...(sections.length ? sections : [muted('手动添加，无聊天来源')]));
     } catch {
       status.textContent = '暂时无法读取来源，请重新打开查看。';
     }

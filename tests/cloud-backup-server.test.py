@@ -1,5 +1,7 @@
 from contextlib import closing
+from base64 import b64encode
 import gzip
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
@@ -19,6 +21,43 @@ ORIGIN = 'https://yl2c.github.io'
 
 
 class BackupTest(unittest.TestCase):
+    def test_vault_keeps_two_devices_provenance_snapshots_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'vault.sqlite3'
+            with backup.init_server(db_path, '127.0.0.1', 0, TOKEN, {ORIGIN}):
+                with closing(backup.connect(db_path)) as db:
+                    def write(route, body):
+                        with db:
+                            status, result = backup.vault_write(db, route, body)
+                        self.assertEqual(status, 200, result)
+                        return result
+
+                    def packed_bytes(label):
+                        # Stand-ins for opaque encryption output. The Node vault test sends real ciphertext.
+                        value = sha256(label.encode()).digest()
+                        return sha256(value).hexdigest(), b64encode(value).decode('ascii')
+
+                    envelope = dict(version=1, rev='rev', keyId='key', salt=b64encode(bytes(16)).decode('ascii'),
+                                    wrapped=b64encode(bytes(60)).decode('ascii'))
+                    write('vault/key', dict(expected=None, envelope=envelope))
+                    expected = {}
+                    for device, provenance in [('phone', 'A+B'), ('tablet', 'A+C')]:
+                        record = packed_bytes('shared-memory:' + provenance)
+                        manifest = packed_bytes('manifest:' + device)
+                        self.assertEqual(write('vault/objects', dict(objects=[list(record), list(manifest)]))['ack'],
+                                         [record[0], manifest[0]])
+                        snapshot = dict(id='snapshot-' + device, device=device, manifest=manifest[0], parent=None,
+                                        objects=[record[0]], keyRev=envelope['rev'])
+                        self.assertEqual(write('vault/commit', snapshot), write('vault/commit', snapshot))
+                        expected[device] = (record, manifest)
+
+                    self.assertEqual({item['device']: item['manifest'] for item in backup.vault_read(db, 'vault', {})['snapshots']},
+                                     {device: manifest[0] for device, (_, manifest) in expected.items()})
+                    for record, manifest in expected.values():
+                        for key, encoded in [record, manifest]:
+                            self.assertEqual(backup.vault_read(db, 'vault/object', {'id': [key]}),
+                                             {'ciphertext': encoded})
+
     def test_http_replay_soft_delete_and_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

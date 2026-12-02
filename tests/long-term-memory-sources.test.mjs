@@ -8,6 +8,7 @@ import { buildDeepTalkContext } from '../js/deeptalk-context.js';
 import { LONG_TERM_KEY } from '../js/long-term-memory-data.js';
 import { changeLongTermMemory, memorySourceHash, readLongTermForRecall, readLongTermMemory, readLongTermSources } from '../js/long-term-memory.js';
 import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
+import { restoreMigration } from '../js/migration.js';
 import { longTermMemoryPanel } from '../js/views/long-term-memory.js';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://test.example/' });
@@ -152,4 +153,42 @@ test('同一条记忆多来源各自显示，证据随备份保留且不依赖�
   assert.match(sources[0].textContent, /固定记录进度。/);
   assert.match(sources[1].textContent, /Ａ表/);
   assert.ok([...sources].every(source => source.textContent.includes('原始聊天记录已不可用')));
+});
+
+test('重复导入补齐逐来源轮次并去重，召回使用所有来源的日期、敏感和排除状态', async () => {
+  const first = await fixture('import-first');
+  const second = await fixture('import-second');
+  const later = { ...second.saved, at: at + 86_400_000, utcOffsetMinutes: 480, manualOnly: true };
+  const record = { ...first.record, sources: [first.source, second.source, { ...second.source, capturedAt: at + 1000 }] };
+  const stores = { kv: [[LONG_TERM_KEY, [record]], [key(first.saved.id), { ...first.saved, utcOffsetMinutes: 480 }],
+    [key(second.saved.id), later]], stories: [], nodes: [], extras: [], connections: [] };
+  const importData = { stores, local: [], files: [] };
+  await restoreMigration(importData);
+  const before = await readLongTermMemory();
+  await restoreMigration(importData);
+  assert.deepEqual(await readLongTermMemory(), before);
+  assert.deepEqual(before.entries[0].sources, [first.source, second.source]);
+  assert.deepEqual(before.entries[0].source_turn_ids, [first.saved.id, second.saved.id]);
+  const recall = async entry => (await readLongTermForRecall({}, { ...before, entries: [entry] })).longTerm;
+  const [manual] = await recall(before.entries[0]);
+  assert.equal(manual.injection_mode, 'manual_only');
+  assert.deepEqual(manual.sourceDays, ['2026-12-02', '2026-12-03']);
+  await db.kvSet(key(second.saved.id), { ...later, manualOnly: false, sensitiveTopics: ['private'] });
+  const [sensitive] = await recall(record); // The compatibility ID is missing in this preexisting copy.
+  assert.equal(sensitive.injection_mode, 'manual_only');
+  assert.deepEqual(sensitive.sensitiveTopics, ['private']);
+  await setTurnExcluded(second.saved.id, true);
+  assert.deepEqual(await recall(record), []);
+});
+
+test('手动编辑正文和标签后，来源面板说明证据属于历史写入', async () => {
+  const { record } = await fixture('edited-sources');
+  await db.kvSet(LONG_TERM_KEY, [record]);
+  await changeLongTermMemory(record.id, 'edit', { content: '手动改后的正文。', tags: '新标签' });
+  const [edited] = (await readLongTermMemory()).entries;
+  assert.equal(edited.user_edited, true);
+  assert.deepEqual(edited.sources, record.sources);
+  const dialog = await openSource(edited);
+  assert.match(dialog.textContent, /当前记忆后来经过手动编辑，以下来源为历史写入依据。/);
+  assert.match(dialog.textContent, /固定记录进度。/);
 });
