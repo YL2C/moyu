@@ -4,8 +4,27 @@ import { parseReply } from './parse.js';
 import { uid } from './util.js';
 
 const SNAPSHOT_LIMIT = 1450;
+// Charge UTF-8 bytes, including the separator before each fixed block.
+export const GUEST_FIXED_LIMIT = 6000;
+export const GUEST_FIXED_TOTAL = 12000;
+const fixedEncoder = new TextEncoder();
+export const guestFixedCost = text => text ? fixedEncoder.encode('\n\n' + text).length : 0;
 const fold = value => String(value || '').normalize('NFKC').trim().toLowerCase();
-const clip = (text, size) => Array.from(text || '').slice(0, size).join('');
+const textLength = text => Array.from(text).length;
+const cardSections = text => text.split(text.startsWith('【角色卡·')
+  ? /\n(?=〔)/u : /\n(?=名字：|性别：|当前·|写到主角时)|\n{2,}/u).filter(Boolean);
+
+function frozenCard(text) {
+  const sections = [];
+  let size = 0;
+  for (const section of cardSections(text)) {
+    const cost = textLength(section) + (sections.length ? 1 : 0);
+    if (size + cost > SNAPSHOT_LIMIT) continue;
+    sections.push(section);
+    size += cost;
+  }
+  return sections.join('\n');
+}
 const cleanNames = names => [...new Set(names.map(value => String(value || '').trim()).filter(Boolean))];
 const explicitNames = row => cleanNames([row.name, ...(row.aliases || [])]);
 const belongsTo = (name, names) => names.some(value => fold(value) === fold(name));
@@ -141,7 +160,7 @@ function experiences(path, memory, entity) {
   const chapters = path.filter(isGuestChapter);
   const rows = [...(memory?.irreversible || []), ...chapters.slice(-16).map(node => parseReply(node.text).title)];
   return cleanNames(rows.filter(value => typeof value === 'string' && matches(value, entity.names).length))
-    .slice(-5).map(value => clip(value, 56));
+    .filter(value => textLength(value) <= 56).slice(-5);
 }
 
 export function freezeGuest(source, entityId, previous) {
@@ -173,7 +192,7 @@ export function freezeGuest(source, entityId, previous) {
     sourceUnfinishedNodeIds: path.filter(node => node.role === 'assistant' && node.kind !== 'ooc' && !completed(node)).map(node => node.id),
     entities: frozenEntities,
     mappings: Object.fromEntries(Object.entries(previous?.mappings || {}).filter(([id]) => frozenEntities.some(item => item.id === id))),
-    snapshot: { text: clip(text, SNAPSHOT_LIMIT), keyExperiences },
+    snapshot: { text: frozenCard(text), keyExperiences },
     pendingConflicts: [],
   };
 }
@@ -223,7 +242,7 @@ export function guestDisplayName(guest) {
   return entity ? sourceName(entity, guest.mappings) : '客串角色';
 }
 
-export function guestFixedBlock(story, guest) {
+export function guestFixedBlock(story, guest, remaining = GUEST_FIXED_LIMIT) {
   const entity = guest.entities.find(item => item.id === guest.sourceEntityId);
   if (!entity || !guest.enabled) return { text: '', conflicts: [] };
   const title = mapGuestMaterial(guest.sourceTitle, story, guest);
@@ -233,13 +252,41 @@ export function guestFixedBlock(story, guest) {
   const unresolved = guestConflicts(story, guest).filter(item => item.id === entity.id);
   if (unresolved.length || !fixed.text) return { text: '', conflicts: [...conflicts, ...unresolved] };
   const display = guestDisplayName(guest);
-  const mappings = guest.entities.filter(item => guest.mappings[item.id]?.name && !belongsTo(guest.mappings[item.id].name, localNames(story)))
-    .map(item => '来源中的「' + item.name + '」在当前故事称为「' + guest.mappings[item.id].name + '」');
-  const index = experiences.map(row => row.text).filter(Boolean);
-  const text = [
+  const local = localNames(story);
+  const limit = Math.min(remaining, GUEST_FIXED_LIMIT);
+  const mappings = guest.entities.flatMap(item => {
+    const name = guest.mappings[item.id]?.name;
+    return name && !belongsTo(name, local)
+      ? [{ id: item.id, name, line: '来源中的「' + item.name + '」在当前故事称为「' + name + '」' }]
+      : [];
+  });
+  const headings = [
     '【只读客串资料｜' + (title.text || '独立来源故事') + '】',
     '来访角色：' + display + '。资料截至第 ' + guest.sourceCutoffTurn + ' 章。来源经历属于独立故事，当前故事中发生的事只属于当前故事。',
-    ...mappings, clip(fixed.text, SNAPSHOT_LIMIT), ...(index.length ? ['关键经历：' + clip(index.join('；'), 320)] : []),
-  ].join('\n');
+  ];
+  const names = mappings.map(row => row.name);
+  const card = [];
+  const index = [];
+  const assemble = (sections, evidence) => {
+    const used = matches([...headings, ...sections, ...evidence].join('\n'), names).map(span => span.name);
+    const legend = mappings.filter(row => row.id === entity.id || belongsTo(row.name, used)).map(row => row.line);
+    return [...headings, ...legend, ...sections,
+      ...(evidence.length ? ['关键经历：' + evidence.join('；')] : [])].join('\n');
+  };
+  let text = assemble(card, index);
+  if (guestFixedCost(text) > limit) return { text: '', conflicts };
+  for (const section of cardSections(fixed.text)) {
+    const next = assemble([...card, section], index);
+    if (guestFixedCost(next) > limit) continue;
+    card.push(section);
+    text = next;
+  }
+  for (const { text: experience } of experiences) {
+    if (!experience) continue;
+    const next = assemble(card, [...index, experience]);
+    if (guestFixedCost(next) > limit) continue;
+    index.push(experience);
+    text = next;
+  }
   return { text, conflicts };
 }

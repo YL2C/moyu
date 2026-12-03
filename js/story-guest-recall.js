@@ -2,7 +2,7 @@ import { db } from './db.js';
 import { parseReply } from './parse.js';
 import { stripReasoning } from './reasoning.js';
 import { requestStoryExcerpts } from './story-recall.js';
-import { guestCheckpoint, guestDisplayName, guestEntities, guestFixedBlock, guestPackages, guestPath, guestQuery,
+import { guestCheckpoint, guestDisplayName, guestEntities, guestFixedBlock, guestFixedCost, guestPackages, guestPath, guestQuery, GUEST_FIXED_TOTAL,
   isGuestChapter, mapGuestMaterial, readGuestSource } from './story-guests.js';
 
 const PER_SOURCE = 360;
@@ -118,11 +118,20 @@ function persistConflicts(storyId, updates) {
   });
 }
 
+function addFixedBlock(story, guest, fixed) {
+  const block = guestFixedBlock(story, guest, fixed.remaining);
+  if (block.text) {
+    fixed.parts.push(block.text);
+    fixed.remaining -= guestFixedCost(block.text);
+  }
+  return block;
+}
+
 export async function storyGuestContext({ story, input, recent = '', conn, signal }) {
   const scope = value => JSON.stringify([guestEntities(value), guestPackages(value), value?.recallConnectionId]);
   const initialScope = scope(story);
   const packages = guestPackages(story).filter(guest => guest.enabled && guest.sourceStoryId !== story.id);
-  const fixed = [];
+  const fixed = { parts: [], remaining: GUEST_FIXED_TOTAL };
   const batches = [];
   const rows = new Map();
   const sources = new Map();
@@ -135,9 +144,8 @@ export async function storyGuestContext({ story, input, recent = '', conn, signa
     updates.set(guest.id, { guest, conflicts: [...seen, ...fresh] });
   }
   for (const guest of packages) {
-    const block = guestFixedBlock(story, guest);
+    const block = addFixedBlock(story, guest, fixed);
     note(guest, block.conflicts);
-    if (block.text) fixed.push(block.text);
     if (!conn || !block.text || signal?.aborted) continue;
     if (!sources.has(guest.sourceStoryId)) {
       sources.set(guest.sourceStoryId, readGuestSource(guest.sourceStoryId).catch(() => ({ status: 'history_changed' })));
@@ -204,10 +212,12 @@ export async function storyGuestContext({ story, input, recent = '', conn, signa
   const fresh = await db.get('stories', story.id);
   if (!fresh) return { fixed: '', dynamic: '', statuses };
   if (scope(fresh) !== initialScope) {
-    const current = guestPackages(fresh).filter(guest => guest.enabled && guest.sourceStoryId !== fresh.id)
-      .map(guest => guestFixedBlock(fresh, guest).text).filter(Boolean);
-    return { fixed: current.join('\n\n'), dynamic: '', statuses };
+    const current = { parts: [], remaining: GUEST_FIXED_TOTAL };
+    for (const guest of guestPackages(fresh).filter(row => row.enabled && row.sourceStoryId !== fresh.id)) {
+      addFixedBlock(fresh, guest, current);
+    }
+    return { fixed: current.parts.join('\n\n'), dynamic: '', statuses };
   }
   if (!signal?.aborted) await Promise.resolve(persistConflicts(story.id, updates)).catch(() => {});
-  return { fixed: fixed.join('\n\n'), dynamic: signal?.aborted ? '' : dynamic.join('\n\n'), statuses };
+  return { fixed: fixed.parts.join('\n\n'), dynamic: signal?.aborted ? '' : dynamic.join('\n\n'), statuses };
 }

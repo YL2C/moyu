@@ -4,7 +4,7 @@ import 'fake-indexeddb/auto';
 import { db, exportStory } from '../js/db.js';
 import { buildContext } from '../js/prompt.js';
 import { storyGuestContext, buildGuestCandidates } from '../js/story-guest-recall.js';
-import { freezeGuest, guestFixedBlock, guestPath, guestQuery, mapGuestMaterial, readGuestSource, validateGuest } from '../js/story-guests.js';
+import { freezeGuest, guestFixedBlock, guestFixedCost, GUEST_FIXED_LIMIT, GUEST_FIXED_TOTAL, guestPath, guestQuery, mapGuestMaterial, readGuestSource, validateGuest } from '../js/story-guests.js';
 
 let namespace = 0;
 const helper = { id: 'helper', model: 'deepseek-chat', format: 'openai', apiKey: 'fixture', baseUrl: 'https://helper.example/v1' };
@@ -244,4 +244,78 @@ test('尚未写完的来源节点即使复用 ID 补完，也不能给既有客�
   const result = await storyGuestContext({ story: a, input: '蓝皮盒子里的最终口令是什么？', conn: helper });
   assert.equal(result.dynamic, '');
   assert.doesNotMatch(JSON.stringify(sent), /蓝皮盒子里的最终口令来自/);
+});
+
+test('9、121、241 条映射的固定预算只保留实际涉及的名称映射', async t => {
+  const { a, first } = await fixture();
+  let previous;
+  for (const count of [9, 121, 241]) {
+    const guest = structuredClone(first);
+    for (let i = 0; i < count - 2; i++) {
+      const id = 'card:extra-' + i;
+      const name = '来源配角' + i;
+      guest.entities.push({ id, name, names: [name] });
+      guest.mappings[id] = { name: '客串配角' + i, aliases: [] };
+    }
+    validateGuest(a, guest);
+    const snapshot = structuredClone(guest.mappings);
+    const { text } = guestFixedBlock(a, guest);
+    assert.ok(guestFixedCost(text) <= GUEST_FIXED_LIMIT);
+    assert.match(text, /来源中的「兰瓷」在当前故事称为「小a」/);
+    assert.match(text, /来源中的「颜令」在当前故事称为「颜令B」/);
+    assert.match(text, /与小a和颜令B一起守着信物/);
+    assert.doesNotMatch(text, /来源配角|客串配角/);
+    assert.deepEqual(guest.mappings, snapshot);
+    if (previous) assert.equal(text, previous);
+    previous = text;
+    t.diagnostic(count + ' 条映射 · 固定块 ' + Array.from(text).length + ' 字符 / ' + guestFixedCost(text) + ' 字节（含分隔符）');
+  }
+});
+
+test('完整厚卡和关键经历取舍，不截断正文、标题或名称映射', async () => {
+  const { a, first } = await fixture();
+  const large = '梁源的长篇铺陈。'.repeat(800);
+  first.snapshot.text += '\n〔过长资料〕\n' + large + '\n〔可用资料〕\n兰瓷托付颜令保管信物。';
+  first.snapshot.keyExperiences = [large, '兰瓷与颜令约在冬至归还。'];
+  const { text } = guestFixedBlock(a, first);
+  assert.ok(guestFixedCost(text) <= GUEST_FIXED_LIMIT);
+  assert.doesNotMatch(text, /过长资料|长篇铺陈/);
+  assert.match(text, /〔可用资料〕\n小a托付颜令B保管信物。/);
+  assert.match(text, /关键经历：小a与颜令B约在冬至归还。/);
+  const oversized = structuredClone(first);
+  oversized.sourceTitle = '标题。'.repeat(3000);
+  assert.equal(guestFixedBlock(a, oversized).text, '');
+});
+
+test('全轮固定预算含分隔符，无法放下最小身份块的客串不进入检索或动态注入', async t => {
+  const { a, first, second } = await fixture();
+  const d = { id: a.id + '-d', title: '程野线', headId: a.id + '-d:cut', cards: [card('visitor', '程野')] };
+  await db.put('stories', d);
+  await db.put('nodes', chapter(d.id, 'cut', null, '程野珍藏赤玉戒指，答应三月在石桥上归还。'));
+  const third = freezeGuest(await readGuestSource(d.id), 'card:visitor');
+
+  for (const guest of [first, second]) {
+    const prefix = guest.snapshot.text + '\n〔补充〕\n完整资料。';
+    guest.snapshot.text = prefix;
+    const available = GUEST_FIXED_LIMIT - guestFixedCost(guestFixedBlock(a, guest).text);
+    guest.snapshot.text = prefix + '🌲'.repeat(Math.floor(available / 4)) + 'A'.repeat(available % 4);
+    assert.equal(guestFixedCost(guestFixedBlock(a, guest).text), GUEST_FIXED_LIMIT);
+  }
+
+  a.guestPackages = [first, second, third];
+  await db.put('stories', a);
+  const sent = request(t);
+  const result = await storyGuestContext({ story: a,
+    input: '梁源和小a的银色胸针，梁言和小c的白色石英，还有程野的赤玉戒指都在哪里？', conn: helper });
+  assert.equal(guestFixedCost(result.fixed), GUEST_FIXED_TOTAL);
+  assert.equal(result.fixed, [guestFixedBlock(a, first).text, guestFixedBlock(a, second).text].join('\n\n'));
+  assert.doesNotMatch(result.fixed, /程野/);
+  assert.deepEqual((await db.get('stories', a.id)).guestPackages.map(row => row.id), [first.id, second.id, third.id]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].length, 2);
+  assert.ok(sent[0].flatMap(source => source.candidates).every(row => !/程野|赤玉戒指/.test(row.text)));
+  assert.match(result.dynamic, /小a送的银色胸针/);
+  assert.match(result.dynamic, /小c送的白色石英/);
+  assert.doesNotMatch(result.dynamic, /程野|赤玉戒指/);
+  t.diagnostic('三名客串保留两名 · 固定合计 ' + guestFixedCost(result.fixed) + ' 字节（含分隔符）');
 });
