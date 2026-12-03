@@ -291,6 +291,10 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
     const select = el('select', { 'aria-label': '日常记忆整理 API' },
       el('option', { value: '' }, '暂不选择'), connections.map(conn => el('option', { value: conn.id }, `${connLabel(conn)} · ${conn.model}`)));
     select.value = connections.some(conn => conn.id === settings.memoryConnectionId) ? settings.memoryConnectionId : '';
+    const webConnections = connections.filter(conn => conn.model === 'perplexity/sonar');
+    const webSearch = el('select', { 'aria-label': '网页搜索 API' },
+      el('option', { value: '' }, '暂不选择'), webConnections.map(conn => el('option', { value: conn.id }, connLabel(conn))));
+    webSearch.value = webConnections.some(conn => conn.id === settings.webSearchConnectionId) ? settings.webSearchConnectionId : '';
     const automatic = el('input', { type: 'checkbox', checked: !!select.value && settings.autoMemory, disabled: !select.value });
     const topics = el('input', { type: 'checkbox', checked: !!select.value && settings.autoTopics, disabled: !select.value });
     const storyRecall = el('input', { type: 'checkbox', checked: !!select.value && settings.autoStoryRecall });
@@ -336,7 +340,7 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
       if (!inputBudget.reportValidity() || !contextMinimum.reportValidity()) throw new Error('请检查输入预算和保底轮数。');
       if (!writeRequests.reportValidity() || !writeInput.reportValidity()) throw new Error('请检查本轮请求和累计输入上限。');
       if (!alwaysBudget.reportValidity()) throw new Error('请检查长期记忆常驻额度。');
-      return saveDeepTalkSettings({ memoryConnectionId: select.value,
+      return saveDeepTalkSettings({ memoryConnectionId: select.value, webSearchConnectionId: webSearch.value,
         autoMemory: !!select.value && automatic.checked, autoTopics: !!select.value && topics.checked,
         autoStoryRecall: storyRecall.checked, autoSearchMemory: searchMemory.checked,
         autoWriteLongTermMemory: autoWrite.checked, longTermWriteRequests: Number(writeRequests.value),
@@ -408,6 +412,8 @@ export function openDeepTalkLibrary({ onCarry, onOrganize, onBackfill, onClose, 
       el('label', { class: 'deeptalk-field' }, '近期对话保底轮数', contextMinimum),
       el('p', { class: 'deeptalk-subtle' }, '最多带 30 轮完整问答。输入预算涵盖常驻资料、记忆和本轮发言。长消息优先保留保底轮次，仍受接口硬上限约束。'),
       el('label', { class: 'deeptalk-field' }, '日常记忆整理 API', select),
+      el('label', { class: 'deeptalk-field' }, '网页搜索 API', webSearch),
+      el('p', { class: 'deeptalk-subtle' }, '请选择配置为 perplexity/sonar 的 Requesty 连接。网页搜索使用这条连接直连。'),
       el('p', { class: 'deeptalk-subtle' }, '可选用与跑团相同的 API。整理只读取符合条件的旧发言，涉及敏感记忆的条目默认为仅手动带入。'),
       ...(!connections.length ? [button('前往 API 连接设置', () => { panel.close(); go('settings/connections'); })] : []),
       el('label', { class: 'deeptalk-check' }, automatic, '满约 20 轮或间隔 6 小时后自动整理'),

@@ -46,6 +46,7 @@ export function chatInputCalibration(history, connection, format) {
   const ratios = [];
   for (const turn of history.slice().reverse()) {
     for (const reply of (turn.replies || []).slice().reverse()) {
+      if (reply.webSearch) continue;
       const base = reply.contextWindow?.baseInputTokens;
       const actual = Object.hasOwn(reply.contextWindow || {}, 'actualInputTokens')
         ? reply.contextWindow.actualInputTokens : reply.memorySearch ? null : reply.usage?.input;

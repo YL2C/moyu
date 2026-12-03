@@ -6,7 +6,7 @@ import { runLongTermWriter } from './long-term-writer.js';
 import { estimateWriterInput, LONG_TERM_WRITE_KIND, longTermWriteLimits } from './long-term-write-rules.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
 import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
-import { cancelRelayJob, getRelay } from './relay.js';
+import { cancelRelayJob } from './relay.js';
 import { normalizeUsage, computeCost, recordUsage, getRequestLog, CUR } from './cost.js';
 import { uid, APP_VERSION } from './util.js';
 import { buildDeepTalkContext, formatChatTimeContext, isRecallFeedback, recallContextKey, sensitiveTopics } from './deeptalk-context.js';
@@ -16,6 +16,7 @@ import { editMaterial, mergeMaterials } from './deeptalk-materials.js';
 import { appendTimeline, memoryDay, migrateTimeline, TIMELINE_VERSION } from './deeptalk-timeline.js';
 import { findHistoryHits, formatHistoryHits, historyExpansionInput, historyExpansionTerms, HISTORY_MISS,
   planHistoryRecall } from './deeptalk-history.js';
+import { searchWeb, webSearchCall, WEB_SEARCH_KIND, WEB_SEARCH_TOOL } from './deeptalk-web-search.js';
 import { MEMORY_SEARCH_TOOL, memorySearchCall, memorySearchLimit } from './deeptalk-search-tool.js';
 import { TOPIC_RECALL_KIND, canSelectTopic, readStoryKeywordVariants, readTopicChoices, storyKeywordExpansionInput,
   topicSelectionInput } from './deeptalk-topics.js';
@@ -45,15 +46,16 @@ const REPEAT_LABEL = '重写 / 重试';
 const MEMORY_LABEL = '整理记忆';
 const AUXILIARY_LABELS = { [MEMORY_KIND]: MEMORY_LABEL, [TOPIC_RECALL_KIND]: TOPIC_RECALL_KIND,
   [STORY_INDEX_KIND]: STORY_INDEX_KIND, [STORY_ROUTE_KIND]: '路由', [STORY_RESEARCH_KIND]: STORY_RESEARCH_KIND,
-  [HISTORY_RESEARCH_KIND]: HISTORY_RESEARCH_KIND, [LONG_TERM_WRITE_KIND]: LONG_TERM_WRITE_KIND };
+  [HISTORY_RESEARCH_KIND]: HISTORY_RESEARCH_KIND, [LONG_TERM_WRITE_KIND]: LONG_TERM_WRITE_KIND, [WEB_SEARCH_KIND]: WEB_SEARCH_KIND };
 const REQUEST_LABELS = {
   [CHAT_KIND]: CHAT_LABEL, [REWRITE_KIND]: '重写回复', [RETRY_KIND]: '重试回复',
   [RESUME_KIND]: '接回回复', [HISTORY_TOOL_KIND]: '检索后作答', ...AUXILIARY_LABELS,
 };
 export const MAX_USER_CHARS = 24_000;
 const RECALL_LIMIT = 30_000;
+const WEB_TOOL_RESERVE = 8000; // Tool schemas, query, bounded summary and source URLs.
 const turnKey = id => PREFIX + 'turn.' + id;
-const defaultSettings = { connectionId: '', efforts: {}, memoryConnectionId: '', autoMemory: false, autoTopics: false,
+const defaultSettings = { connectionId: '', efforts: {}, memoryConnectionId: '', webSearchConnectionId: '', autoMemory: false, autoTopics: false,
   autoStoryRecall: false, autoSearchMemory: true, autoWriteLongTermMemory: true, storyRecallScope: 'all', storyRecallIds: [] };
 
 export const deepTalkSettings = async () => ({ ...defaultSettings, ...await db.kvGet(SETTINGS_KEY, {}) });
@@ -771,7 +773,7 @@ function priorStoryAnchor(turn) {
 }
 
 export async function generateDeepTalk({ text, turnId = '', resume = false, deeper = false, manualKeys = [], signal,
-  onSearching = () => {}, onStart = () => {}, onWindowPressure = () => {}, onMemoryUpdate = () => {},
+  onSearching = () => {}, onToolPending = () => {}, onStart = () => {}, onWindowPressure = () => {}, onMemoryUpdate = () => {},
   onText = () => {}, onThinking = () => {} }) {
   const submitted = new Date();
   return generationLock(async () => {
@@ -837,8 +839,14 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         !context.used.some(ref => ref.story) && !isRecallFeedback(prompt) && writeLimits.requests > 1 &&
         context.contextWindow.estimatedInputTokens * 2 + 2000 <= writeLimits.input) {
       toolLimit = memorySearchLimit(conn, context.contextWindow, prompt);
-      if (toolLimit && conn.viaRelay && (await getRelay()).on) toolLimit = 0;
     }
+    const searchConnection = connections.find(item => item.id === settings.webSearchConnectionId);
+    const window = context?.contextWindow;
+    const webAllowed = searchConnection && window && !historyMiss && !context.activeSensitive?.length &&
+      guessFormat(conn) === 'openai' && conn.stream !== false && writeLimits.requests > 1 &&
+      window.estimatedInputTokens * 2 + WEB_TOOL_RESERVE <= writeLimits.input &&
+      (!window.hardLimit || window.estimatedInputTokens + WEB_TOOL_RESERVE + (Number(conn.maxTokens) || 8000) <= Math.floor(window.hardLimit * .9));
+    const tools = [...(toolLimit ? MEMORY_SEARCH_TOOL : []), ...(webAllowed ? WEB_SEARCH_TOOL : [])];
     if (signal?.aborted) return null;
     const recallReport = historyRecall && {
       status: historyRecall.status, hits: historyRecall.hits, days: historyRecall.days, ms: historyRecall.ms, expanded: historyRecall.expanded,
@@ -867,6 +875,14 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let lastCheckpoint = 0;
     let toolReceipt;
     let toolReport;
+    let webSearch;
+    let selectionJob;
+    let toolPending = false;
+    const setToolPending = value => {
+      if (toolPending === value) return;
+      toolPending = value;
+      onToolPending(value);
+    };
     const postedInputs = [];
     const foreground = usage => {
       const estimatedInput = postedInputs.reduce((sum, input) => sum + input, 0);
@@ -904,9 +920,12 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const ordinaryOptions = { retries: 0, requestKind: resume ? RESUME_KIND : kind };
       let result;
       let finalContext = context;
-      if (!toolLimit) result = await streamWithRetry(conn, request, ordinaryOptions);
+      if (!tools.length) result = await streamWithRetry(conn, request, ordinaryOptions);
       else {
-        const toolRequest = { ...request, tools: MEMORY_SEARCH_TOOL, onText: undefined };
+        setToolPending(true);
+        // Selection jobs are never persisted as resumable answers.
+        const toolRequest = { ...request, tools, parallelToolCalls: false, onText: undefined,
+          onJob: (id, server) => { selectionJob = { id, server }; } };
         const onePost = { ...ordinaryOptions, allowCompatibilityRetry: false };
         finalContext = toolRequest;
         try { result = await streamWithRetry(conn, toolRequest, onePost); }
@@ -914,18 +933,24 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           const unsupported = error.kind === 'badreq' && [400, 422].includes(error.status) &&
             /(?:\btools?\b|tool_calls?|tool_choice|functions?|parallel_tool_calls)/i.test(error.detail || '');
           if (signal?.aborted || error.receivedOutput || (!unsupported && error.kind !== 'no_stream_options')) throw error;
+          selectionJob = null; // The server returned a complete rejection.
+          setToolPending(false);
           toolReport = { status: 'unavailable', count: 0 };
           finalContext = context;
           result = await streamWithRetry(conn, { ...request, onText: historyMiss ? undefined : request.onText }, onePost);
         }
+        signal?.throwIfAborted();
+        selectionJob = null;
         if (!result.flagged && (result.toolCalls?.length || result.finish === 'tool_calls')) {
           toolReceipt = await recordDeepTalkUsage(conn, result, toolRequest, reply.id + ':lookup', null, CHAT_KIND);
           const at = previousTurn?.at ?? +submitted;
           const offset = previousTurn ? previousTurn.utcOffsetMinutes : -submitted.getTimezoneOffset();
-          const call = memorySearchCall(result.toolCalls, prompt, at, offset);
+          const call = toolLimit && memorySearchCall(result.toolCalls, prompt, at, offset);
+          const web = webAllowed && webSearchCall(result.toolCalls);
+          const executable = result.finish === 'tool_calls' && !result.truncated && !signal?.aborted;
           toolReport = { status: 'invalid', count: 0 };
           let toolMessages;
-          if (call && !result.truncated && !signal?.aborted) {
+          if (call && executable) {
             onSearching('memory-tool');
             const currentMemory = await deepTalkMemory().catch(() => null);
             const blocked = new Set((currentMemory?.mutedContexts || []).filter(item => item.context === context.contextKey)
@@ -937,21 +962,36 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
             toolReport = { status: found.status, count: found.count, ...(found.longTermCount && { longTermCount: found.longTermCount }) };
             toolMessages = [call.message, { role: 'tool', tool_call_id: call.id, content: JSON.stringify(found.text
               ? { status: 'hit', excerpts: found.text } : { status: found.status, excerpts: '' }) }];
+          } else if (web && executable) {
+            toolReport = undefined;
+            onSearching('web');
+            try {
+              signal?.throwIfAborted();
+              const found = await searchWeb(searchConnection, web.query, { signal,
+                reportUsage: (connection, response, input, ms) =>
+                  recordDeepTalkUsage(connection, response, input, reply.id + ':web', ms, WEB_SEARCH_KIND).catch(() => {}) });
+              webSearch = found.report;
+              await putReply(turn.id, reply.id, { webSearch }, true);
+              toolMessages = [web.message, { role: 'tool', tool_call_id: web.id, content: JSON.stringify(found.data) }];
+            } finally { onSearching('web-done'); }
           }
-          const follow = { ...request, onText: historyMiss && toolReport.status !== 'hit' ? undefined : request.onText,
-            ...(toolMessages && { tools: MEMORY_SEARCH_TOOL, toolMessages, toolChoice: 'none' }) };
+          signal?.throwIfAborted();
+          setToolPending(false);
+          const follow = { ...request, onText: historyMiss && toolReport?.status !== 'hit' ? undefined : request.onText,
+            tools, toolMessages, toolChoice: 'none' };
           finalContext = follow;
           result = await streamWithRetry(conn, follow, { ...onePost, requestKind: HISTORY_TOOL_KIND });
         }
-        toolReport ||= { status: 'not_used', count: 0 };
-        if (historyMiss && toolReport.status !== 'hit')
+        setToolPending(false);
+        if (toolLimit && !webSearch) toolReport ||= { status: 'not_used', count: 0 };
+        if (historyMiss && toolReport?.status !== 'hit')
           result = { ...result, text: HISTORY_MISS, truncated: false };
         request.onText('', result.text);
       }
       const finalReceipt = await recordDeepTalkUsage(conn, result, finalContext, reply.id, Date.now() - started, CHAT_KIND, reply.inputChars);
       const receipt = combinedToolReceipt(toolReceipt, finalReceipt);
       const firstUsage = (toolReceipt || finalReceipt).usage;
-      const diagnostics = context && toolLimit && { ...context.contextWindow,
+      const diagnostics = context && tools.length && { ...context.contextWindow,
         ...(firstUsage?.est === false && firstUsage.input > 0 && { actualInputTokens: firstUsage.input }) };
       turn = await putReply(turn.id, reply.id, { status: result.truncated ? 'partial' : 'done', text: result.text,
         error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', ...receipt,
@@ -962,6 +1002,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         toolReport?.status !== 'unavailable' && settings.autoWriteLongTermMemory &&
         !isRecallFeedback(prompt) && !manualKeys.length;
     } catch (error) {
+      if (selectionJob) void cancelRelayJob(selectionJob.id, selectionJob.server).catch(() => {});
       const stopped = signal?.aborted || error.kind === 'aborted';
       const canResume = relayJob && (!stopped || ['leave', 'reconnect'].includes(signal?.reason)) &&
         /^(?:relay_network|relay_throttled|network|timeout|aborted)$/.test(error.kind || '');
@@ -972,12 +1013,13 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         text: visible, relayJob: canResume ? relayJob : '', relayServer: canResume ? relayServer : '',
         error: stopped ? '已停止' : error.kind === 'toolong'
           ? '接口拒绝了这一轮的上下文。可以在此连接填入已知的上下文硬上限后重试，或换上下文更长的连接。原文已保留。'
-          : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
+          : selectionJob ? '工具选择请求中断，可以重试。'
+            : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
         ...(toolReceipt && { contextWindow: { ...context.contextWindow,
           actualInputTokens: toolReceipt.usage?.est === false ? toolReceipt.usage.input : null } }),
         ...(toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
-    }
+    } finally { setToolPending(false); }
     if (writeAfterReply) void runLongTermWriter({ turn, replyId: reply.id, conn, history,
       foreground: turn.replies.find(item => item.id === reply.id)?.requestMetrics,
       onUpdate: onMemoryUpdate, reportUsage: (result, context, id, elapsed) =>

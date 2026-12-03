@@ -77,7 +77,8 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
     fitness: { original: { text: 'fitness' }, editions: [] } });
   await db.kvSet('deeptalk.v1.memory', { items: [{ id: 'memory', text: 'memory' }] });
   await db.kvSet('deeptalk.v1.thread', ['turn']);
-  await db.kvSet('deeptalk.v1.turn.turn', { id: 'turn', replies: [{ id: 'reply', text: 'reply' }] });
+  const webSearch = { status: 'hit', query: 'cloud test query', sources: [{ kind: 'web', url: 'https://example.test/' }], count: 1, ms: 105 };
+  await db.kvSet('deeptalk.v1.turn.turn', { id: 'turn', replies: [{ id: 'reply', text: 'reply', webSearch }] });
   await db.kvSet('font1', new Blob([new Uint8Array([0, 128, 255])], { type: 'font/woff2' }));
   await db.kvSet('prefs', { theme: 'paper' });
   await changeLongTermMemory(undefined, 'add', { content: 'private-long-term-memory', tags: '长期' });
@@ -151,6 +152,7 @@ test('encrypted snapshots are incremental, recover in a fresh profile and surviv
   assert.equal((await db.kvGet('deeptalk.v1.materials')).profile.editions[0].text, 'version');
   assert.equal((await db.kvGet('deeptalk.v1.materials')).fitness.original.text, 'edited');
   assert.equal((await db.kvGet('deeptalk.v1.memory')).items[0].text, 'memory');
+  assert.deepEqual((await db.kvGet('deeptalk.v1.turn.turn')).replies[0].webSearch, webSearch);
   assert.deepEqual(await readLongTermMemory(), savedLongTerm);
   assert.equal((await db.kvGet('disc.test')).messages[0].content, '/secret discussion');
   assert.equal((await db.kvGet('prefs')).theme, 'paper');

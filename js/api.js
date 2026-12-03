@@ -313,6 +313,7 @@ function checkConn(conn) {
 /**
  * 流式生成。
  * onText(delta, full) 每收到一段正文调用；onThinking() 收到思考内容时调用。
+ * onStreamEvent(event) 可选，读取 SSE JSON 事件，null 表示收到 [DONE]。
  * 返回 { text, finish, usage, truncated, flagged }。
  * 出错时抛 ApiError，已收到的正文在 err.partial 里。
  */
@@ -372,7 +373,7 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
   if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
   const format = guessFormat(conn);
@@ -513,12 +514,14 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
       const handle = (line) => {
         if (!line.startsWith('data:')) return;
         const d = line.slice(5).trim();
-        if (!d || d === '[DONE]') return;
+        if (!d) return;
+        if (d === '[DONE]') { onStreamEvent?.(null); return; }
         sawData = true;
         let j;
         try { j = JSON.parse(d); } catch { return; }
         const errorEvent = Array.isArray(j) ? j.find((item) => item?.error) : j;
         if (errorEvent?.error || errorEvent?.type === 'error') throw streamError(errorEvent, text);
+        onStreamEvent?.(j);
         if (format === 'anthropic') {
           if (j.type === 'content_block_delta') {
             if (j.delta?.type === 'text_delta' && j.delta.text) { text += j.delta.text; onText(j.delta.text, text); }

@@ -23,8 +23,11 @@ const template = { id: 'api-1', name: '正文', model: 'fixture-model',
 const vertex = { id: 'api-2', format: 'vertex', apiKey: '{"private_key":"fictional-vertex-for-test"}' };
 const relay = { on: true, token: 'fictional-relay-for-test', url: 'https://relay.example.test' };
 const font = new File([new Uint8Array([0, 1, 200, 255])], '测试字体.woff2', { lastModified: 1234, type: 'font/woff2' });
+const webSearch = { status: 'failed', query: 'migration fixture', sources: [], count: 0, ms: 30000, error: 'timeout' };
 const base = {
   kv: [
+    ['deeptalk.v1.thread', ['web']],
+    ['deeptalk.v1.turn.web', { id: 'web', replies: [{ id: 'reply', text: '搜索暂不可用。', status: 'done', webSearch }] }],
     ['relay', relay], ['defaultConn', template.id], ['extraConnectionId', vertex.id],
     ['prefs', { theme: 'patent', patentFont: 'local-font-test' }],
     ['readingFonts', [{ id: 'local-font-test', name: '测试字体' }]], ['local-font-test', font],
@@ -75,6 +78,7 @@ test('迁移包可恢复 API、转发、档案、讨论附件和本地阅读字�
   assert.deepEqual(await db.all('extras'), base.extras);
   assert.deepEqual(await db.all('connections'), base.connections);
   assert.deepEqual(await db.kvGet('relay'), relay);
+  assert.deepEqual((await db.kvGet('deeptalk.v1.turn.web')).replies[0].webSearch, webSearch);
   assert.equal(await db.kvGet('defaultConn'), template.id);
   assert.equal(await db.kvGet('extraConnectionId'), vertex.id);
   assert.equal((await db.kvGet('disc.discussion')).messages[0].attachments[0].original, 'AAHI/w==');

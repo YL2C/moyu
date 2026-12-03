@@ -266,3 +266,40 @@ test('并行裁决最多两次变更，后续阶段参数不合法时整批不�
   assert.equal(report.changed.length, 2);
   assert.equal(report.requests, 2);
 });
+
+test('联网轮次保留用户原话证据，当前及较早的网页回复不进 writer', async t => {
+  const text = userText + '顺便帮我查东京花期。';
+  await setup({ webSearchConnectionId: 'writer-sonar' });
+  await db.put('connections', { ...conn, id: 'writer-sonar', model: 'perplexity/sonar', baseUrl: 'https://requesty.test/v1' });
+  await db.kvSet('deeptalk.v1.thread', ['old-web']);
+  await db.kvSet('deeptalk.v1.turn.old-web', { id: 'old-web', text: '以前我问过东京花期。', at: Date.now() - 60_000,
+    replies: [{ id: 'r', text: '从网页来的旧资料。', status: 'done', webSearch: { status: 'failed' } }], selectedId: 'r' });
+  const writer = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const request = JSON.parse(init.body);
+    if (url.startsWith('https://requesty.test/')) {
+      return sse({ content: 'Sonar 搜索原文。', annotations: [{ url_citation: { url: 'https://example.test/' } }] }, 'stop');
+    }
+    if (request.tools?.[0].function.name === 'save_long_term_memory') {
+      writer.push(request);
+      if (writer.length === 1) return tool(propose(), propose('将网页内容错误当作用户事实。', '当前网页生成的正文。'));
+      return tool(decide('CREATE'));
+    }
+    if (request.tool_choice === 'auto') return sse({ tool_calls: [{ index: 0, id: 'web-0', type: 'function',
+      function: { name: 'web_search', arguments: '{"query":"Tokyo cherry blossom forecast"}' } }] }, 'tool_calls');
+    return reply('当前网页生成的正文。');
+  });
+  const { response, settled } = await generate(text);
+  assert.equal(selectedReply(response).webSearch.status, 'hit');
+  const { report } = await settled;
+  assert.equal(report.status, 'saved');
+  assert.equal(writer.length, 2);
+  assert.match(writer[0].messages[1].content, /先听我把话说完/);
+  assert.match(writer[0].messages[1].content, /以前我问过东京花期/);
+  assert.doesNotMatch(JSON.stringify(writer[0]), /当前网页生成的正文|从网页来的旧资料|Sonar 搜索原文|time_context/);
+  assert.equal(JSON.parse(writer[1].messages.at(-1).content).status, 'skip');
+  const { entries } = await readLongTermMemory();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].content, content);
+  assert.equal(entries[0].sources[0].evidence, userText);
+});

@@ -107,7 +107,7 @@ function unchangedSource(turn, original, replyId) {
 
 function writerRound(turn, current = false) {
   const reply = activeChatReply(turn);
-  const assistant = !turn.sensitiveTopics?.length && !reply.refs?.length && reply.memorySearch?.status !== 'hit'
+  const assistant = !turn.sensitiveTopics?.length && !reply.refs?.length && !reply.webSearch && reply.memorySearch?.status !== 'hit'
     ? stripReasoning(reply.text) : '';
   return { ...(current ? { current_user: turn.text } : { user: turn.text }), ...(assistant && { assistant }) };
 }

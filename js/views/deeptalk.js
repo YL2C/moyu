@@ -1,3 +1,4 @@
+import { webSourceUrl } from '../deeptalk-web-search.js';
 import { el, sheet, toast, menu, autoGrow } from '../util.js';
 import { connLabel, getCurrentStory, go } from '../state.js';
 import { supportsReasoningEffort } from '../api.js';
@@ -370,6 +371,18 @@ export async function render(root) {
           recall.hits?.length ? el('p', { class: 'deeptalk-quote' }, recall.hits.map(hit => hit.day || '日期未知').join('\n')) :
             recall.days?.length ? el('p', { class: 'deeptalk-subtle' }, '搜索日期 · ' + recall.days.join('、')) : el('span'));
       }
+      if (preview?.webSearch) {
+        const search = preview.webSearch;
+        const reason = { timeout: '搜索超时', aborted: '搜索已停止', empty: '搜索未返回内容',
+          missing_summary: '搜索未返回正文', missing_sources: '搜索未返回可用来源', interrupted: '搜索流中断' };
+        const urls = (search.sources || []).map(source => webSourceUrl(source.url)).filter(Boolean);
+        const status = search.status === 'hit' ? '已取得网页来源' : reason[search.error] || '联网搜索未完成';
+        panel.body.append(el('h3', {}, '网页搜索'),
+          el('p', { class: 'deeptalk-subtle' }, [search.query, status,
+            Number.isFinite(search.ms) ? (search.ms / 1000).toFixed(1) + ' 秒' : ''].filter(Boolean).join(' · ')));
+        if (urls.length) panel.body.append(el('ul', {}, urls.map(url =>
+          el('li', {}, el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, url)))));
+      }
       if (preview?.memorySearch) {
         const search = preview.memorySearch;
         const matches = [search.count > 0 && `${search.count} 处旧聊天`,
@@ -509,7 +522,8 @@ export async function render(root) {
   }
 
   function resumeOrganization() {
-    if (ownerDocument.visibilityState !== 'hidden') void organize({ automatic: true, resumeOnly: true });
+    if (ownerDocument.visibilityState === 'hidden') stopToolOnLeave();
+    else void organize({ automatic: true, resumeOnly: true });
   }
 
   async function run(turnId = '', resume = false) {
@@ -531,8 +545,13 @@ export async function render(root) {
     let pressureStarted = false;
     try {
       const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
+        onToolPending: pending => {
+          running.toolPending = pending;
+          if (ownerDocument.visibilityState === 'hidden') stopToolOnLeave();
+        },
         onSearching: stage => {
-          running.message = stage === 'history' || stage === 'memory-tool' ? '正在查聊天原文…'
+          running.message = stage === 'web' ? '正在搜索网页…' : stage === 'web-done' ? '正在连接…'
+            : stage === 'history' || stage === 'memory-tool' ? '正在查聊天原文…'
             : stage === 'history-expand' ? '正在用相关词补查…' : '正在回忆…';
           sync();
         },
@@ -585,18 +604,21 @@ export async function render(root) {
     } catch (error) { toast(error.message); }
   }
 
+  const stopToolOnLeave = () => { if (running?.toolPending) running.controller.abort('leave'); };
   updateModels(); renderConversation();
+  ownerDocument.defaultView?.addEventListener('pagehide', stopToolOnLeave);
   ownerDocument.addEventListener('visibilitychange', resumeOrganization);
   const close = () => {
     disposed = true;
     clearTimeout(organizeTimer);
     ownerDocument.removeEventListener('visibilitychange', resumeOrganization);
+    ownerDocument.defaultView?.removeEventListener('pagehide', stopToolOnLeave);
     drawer?.close();
   };
   close.mounted = () => { scrollBottom(); resumeOrganization(); };
   close.show = refresh;
   close.busy = busy;
-  close.background = () => drawer?.close();
+  close.background = () => { stopToolOnLeave(); drawer?.close(); };
   close.onIdle = callback => { idleListeners.add(callback); return () => idleListeners.delete(callback); };
   return close;
 }
