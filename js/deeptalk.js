@@ -843,8 +843,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const searchConnection = connections.find(item => item.id === settings.webSearchConnectionId);
     const window = context?.contextWindow;
     const webAllowed = searchConnection && window && !historyMiss && !context.activeSensitive?.length &&
-      guessFormat(conn) === 'openai' && conn.stream !== false && writeLimits.requests > 1 &&
-      window.estimatedInputTokens * 2 + WEB_TOOL_RESERVE <= writeLimits.input &&
+      guessFormat(conn) === 'openai' && conn.stream !== false &&
       (!window.hardLimit || window.estimatedInputTokens + WEB_TOOL_RESERVE + (Number(conn.maxTokens) || 8000) <= Math.floor(window.hardLimit * .9));
     const tools = [...(toolLimit ? MEMORY_SEARCH_TOOL : []), ...(webAllowed ? WEB_SEARCH_TOOL : [])];
     if (signal?.aborted) return null;
@@ -997,7 +996,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', ...receipt,
         ...(result.flagged && { flagged: true }),
         requestMetrics: foreground(receipt.usage),
-        ...(diagnostics && { contextWindow: diagnostics }), ...(toolReport && { memorySearch: toolReport }) });
+        ...(diagnostics && { contextWindow: diagnostics }), ...(toolLimit && toolReport && { memorySearch: toolReport }) });
       writeAfterReply = !turnId && !historyMiss && !result.flagged && !result.truncated &&
         toolReport?.status !== 'unavailable' && settings.autoWriteLongTermMemory &&
         !isRecallFeedback(prompt) && !manualKeys.length;
@@ -1017,7 +1016,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
             : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
         ...(toolReceipt && { contextWindow: { ...context.contextWindow,
           actualInputTokens: toolReceipt.usage?.est === false ? toolReceipt.usage.input : null } }),
-        ...(toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
+        ...(toolLimit && toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
     } finally { setToolPending(false); }
     if (writeAfterReply) void runLongTermWriter({ turn, replyId: reply.id, conn, history,

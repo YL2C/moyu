@@ -41,7 +41,7 @@ async function setup({ relay = false, settings = {} } = {}) {
   await db.kvSet('deeptalk.v1.memoryUsage', []);
   await db.kvSet('usageLog', []);
   await saveDeepTalkSettings({ connectionId: main.id, webSearchConnectionId: sonar.id, autoSearchMemory: true,
-    autoWriteLongTermMemory: false, ...settings });
+    autoWriteLongTermMemory: false, longTermWriteRequests: 4, longTermWriteInputTokens: 80_000, ...settings });
 }
 
 function requestHarness(t, { relay = false, phases = [], search = result } = {}) {
@@ -197,6 +197,7 @@ for (const relay of [false, true]) {
     assert.equal(auth, 'Bearer ' + sonar.apiKey);
     assert.equal(body.messages.length, 1);
     assert.ok(body.messages[0].content.endsWith(query));
+    assert.match(body.messages[0].content, /先给结论和关键日期、数字，控制在约 1500 字以内/);
     assert.doesNotMatch(body.messages[0].content, /<time_context>|帮我查一下|用户发言/);
     const spend = (await getDeepTalkSpend()).all.byKind['网页搜索'];
     assert.equal(spend.total, 75);
@@ -228,6 +229,34 @@ test('relay 下 search_memory 仍可检索原话，工具 ID 只用于一次最�
   assert.equal(last.messages.at(-1).role, 'tool');
   assert.match(last.messages.at(-1).content, /编号是乙七/);
   assert.doesNotMatch(last.messages.at(-1).content, /time_context/);
+});
+
+for (const [setting, value] of [['longTermWriteRequests', 1], ['longTermWriteInputTokens', 1000]]) {
+  test(setting + ' 设为最小值时仍能联网，原有记忆检索门禁继续生效', async t => {
+    await setup({ settings: { [setting]: value } });
+    await db.put('connections', { ...main, contextLimitTokens: 24_000 });
+    const h = requestHarness(t, { phases: [() => tool(call()), () => answer('联网结果。')] });
+    const reply = selectedReply(await generateDeepTalk({ text: '帮我查一下东京 2027 年 3 月樱花预测。' }));
+    assert.deepEqual(h.mainPosts[0].tools.map(item => item.function.name), ['web_search']);
+    assert.equal(h.sonarPosts.length, 1);
+    assert.equal(reply.webSearch.status, 'hit');
+    assert.equal(reply.memorySearch, undefined);
+  });
+}
+
+test('只开放网页搜索时，非法工具调用安全收尾且不记录记忆检索诊断', async t => {
+  await setup({ settings: { autoSearchMemory: false } });
+  const h = requestHarness(t, { phases: [() => tool(call('web_search', { query: '' })), () => answer('普通回答。')] });
+  const reply = selectedReply(await generateDeepTalk({ text: '查一下邮票价格。' }));
+  assert.equal(reply.status, 'done');
+  assert.equal(reply.text, '普通回答。');
+  assert.equal(reply.memorySearch, undefined);
+  assert.equal(reply.webSearch, undefined);
+  assert.equal(h.sonarPosts.length, 0);
+  assert.equal(h.mainPosts.length, 2);
+  assert.deepEqual(h.mainPosts[0].tools.map(item => item.function.name), ['web_search']);
+  assert.equal(h.mainPosts[1].tool_choice, 'none');
+  assert.ok(h.mainPosts[1].messages.every(item => item.role !== 'tool' && !item.tool_calls));
 });
 
 test('普通聊天不用 Sonar，敏感轮次不提供 web_search，私人历史缺失不由网页补写', async t => {
