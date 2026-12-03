@@ -100,6 +100,12 @@ export async function runStoryRecall({ story, path, context, extra, conn, signal
   if (signal?.aborted) return '';
   const selection = buildStoryRecall(story, path, context, extra);
   if (!selection) return '';
+  return requestStoryExcerpts({ conn, signal, storyId: story.id, messages: selection.messages,
+    select: text => selectStoryExcerpts(text, selection) });
+}
+
+export async function requestStoryExcerpts({ conn, signal, storyId, messages, select, guide = GUIDE, kind = KIND }) {
+  if (signal?.aborted) return '';
   const controller = new AbortController();
   let finishWaiting;
   const stopWaiting = new Promise(resolve => { finishWaiting = () => { controller.abort(); resolve(''); }; });
@@ -107,20 +113,20 @@ export async function runStoryRecall({ story, path, context, extra, conn, signal
   const timer = setTimeout(finishWaiting, WAIT_MS);
   try {
     const request = streamWithRetry({ ...conn, stream: false }, {
-      system: GUIDE, messages: selection.messages, maxTokens: 650, signal: controller.signal,
+      system: guide, messages, maxTokens: 650, signal: controller.signal,
       firstByteMs: WAIT_MS, retainErrorUsage: true,
-    }, { retries: 0, requestKind: KIND, storyId: story.id }).then(result => {
+    }, { retries: 0, requestKind: kind, storyId }).then(result => {
       if (result.usage || !controller.signal.aborted) {
         const usage = normalizeUsage(result.usage, {
-          inChars: GUIDE.length + selection.messages[0].content.length, outChars: result.text.length,
+          inChars: guide.length + messages[0].content.length, outChars: result.text.length,
         });
-        void recordUsage({ kind: KIND, storyId: story.id, model: conn.model, usage, cost: computeCost(usage, conn) }).catch(() => {});
+        void recordUsage({ kind, storyId, model: conn.model, usage, cost: computeCost(usage, conn) }).catch(() => {});
       }
-      return result.flagged || result.truncated || controller.signal.aborted ? '' : selectStoryExcerpts(result.text, selection);
+      return result.flagged || result.truncated || controller.signal.aborted ? '' : select(result.text);
     }).catch(error => {
       if (error.usage) {
         const usage = normalizeUsage(error.usage);
-        void recordUsage({ kind: KIND, storyId: story.id, model: conn.model, usage, cost: computeCost(usage, conn) }).catch(() => {});
+        void recordUsage({ kind, storyId, model: conn.model, usage, cost: computeCost(usage, conn) }).catch(() => {});
       }
       return '';
     });

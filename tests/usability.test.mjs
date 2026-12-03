@@ -1713,3 +1713,73 @@ test('归档主角建议可在后续章节审阅，字段变化默认取消勾�
     finally { disposeBranch(); }
   } finally { dispose(); }
 });
+
+test('角色页创建客串先处理撞名；游玩用可变后缀读取已冻结来源', async () => {
+  const { story, nodes } = await seedStory();
+  const originalFact = '苏遥把林舟送的银色怀表装进蓝布袋，约定立秋归还。';
+  const source = { id: 'guest-source', title: '南岸线', headId: 'guest-chapter',
+    protagonist: { name: '林舟', aliases: '阿舟' },
+    cards: [{ id: 'visitor', name: '苏遥', base: '苏遥一直珍视林舟送的怀表。' }] };
+  await db.put('stories', { ...story, connectionId: 'qa-conn', recallConnectionId: 'guest-helper' });
+  await db.put('stories', source);
+  await db.put('nodes', { id: 'guest-chapter', storyId: source.id, parentId: null,
+    role: 'assistant', status: 'done', kind: 'play', text: originalFact, createdAt: 1 });
+  await db.put('connections', { id: 'guest-helper', name: '检索助手', baseUrl: 'https://guest-helper.example/v1',
+    format: 'openai', model: 'deepseek-chat', apiKey: 'fixture', stream: false });
+  const disposeChars = await chars.render(root, { id: story.id });
+  try {
+    button('编辑', root).click();
+    const protagonistDialog = document.querySelector('[role="dialog"]');
+    protagonistDialog.querySelector('[aria-label="主角别名"]').value = '阿舟';
+    button('保存', protagonistDialog).click();
+    await wait(() => !protagonistDialog.isConnected);
+    assert.equal((await db.get('stories', story.id)).protagonist.aliases, '阿舟');
+    button('＋ 添加客串', root).click();
+    await wait(() => document.querySelector('[aria-label="来源故事"] option[value="guest-source"]'));
+    const dialog = document.querySelector('[role="dialog"]');
+    changeValue(dialog.querySelector('[aria-label="来源故事"]'), source.id);
+    changeValue(dialog.querySelector('[aria-label="来源角色"]'), 'card:visitor');
+    button('查看冻结资料', dialog).click();
+    await wait(() => button('确认冻结', dialog));
+    const mapping = dialog.querySelector('[aria-label="林舟的当前故事称呼"]');
+    assert.ok(mapping);
+    button('确认冻结', dialog).click();
+    await wait(() => dialog.textContent.includes('请先设置当前故事称呼'));
+    assert.equal((await db.get('stories', story.id)).guestPackages, undefined);
+    mapping.value = '南岸林舟';
+    button('确认冻结', dialog).click();
+    await wait(() => !dialog.isConnected);
+    assert.match(root.textContent, /林舟 → 南岸林舟/);
+  } finally { disposeChars(); }
+
+  const parent = await db.get('stories', story.id);
+  assert.equal(parent.guestPackages[0].sourceCutoffNodeId, source.headId);
+  const regularFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes('guest-helper.example')) return regularFetch(url, init);
+    const body = JSON.parse(init.body);
+    requests.push({ url, body });
+    const sources = JSON.parse(body.messages.at(-1).content).sources;
+    const found = sources.flatMap(row => row.candidates).find(row => row.text.includes(originalFact));
+    assert.ok(found);
+    return Response.json({ choices: [{ message: { content: JSON.stringify([{ id: found.id, quote: originalFact }]) }, finish_reason: 'stop' }] });
+  };
+  const disposePlay = await play.render(root, { id: story.id });
+  try {
+    const textarea = root.querySelector('.composer textarea');
+    const message = '苏遥，南岸林舟送的银色怀表后来放在哪里？';
+    textarea.value = message;
+    button('发送', root.querySelector('.composer')).click();
+    await wait(() => requests.some(row => row.body.model === 'test'));
+    const host = requests.find(row => row.body.model === 'test');
+    const prefix = buildContext(parent, [...nodes, { role: 'user', kind: 'play', text: message }]).cachePrefix;
+    const system = host.body.messages[0].content;
+    assert.ok(system.includes(prefix));
+    assert.ok(system.indexOf('【只读客串资料') >= system.indexOf(prefix) + prefix.length);
+    assert.doesNotMatch(prefix, /客串|南岸林舟/);
+    assert.match(host.body.messages[0].content, /苏遥一直珍视南岸林舟送的怀表/);
+    assert.match(host.body.messages[0].content, /苏遥把南岸林舟送的银色怀表装进蓝布袋/);
+    assert.deepEqual(await db.get('stories', source.id), source);
+    await wait(async () => (await db.byStory(story.id)).some(node => node.role === 'assistant' && node.id !== nodes[1].id && node.status === 'done'));
+  } finally { globalThis.fetch = regularFetch; disposePlay(); }
+});

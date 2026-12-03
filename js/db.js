@@ -106,10 +106,42 @@ async function readStoryLookup(storyId) {
   });
 }
 
+async function readStoryPath(storyId) {
+  const database = await open();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(['stories', 'nodes', BACKUP_META], 'readonly');
+    const nodes = tx.objectStore('nodes');
+    const story = tx.objectStore('stories').get(storyId);
+    const meta = tx.objectStore(BACKUP_META);
+    const reset = meta.get(STORY_LOOKUP_RESET);
+    const revision = meta.get(storyLookupKey(storyId));
+    const seen = new Set();
+    const path = [];
+    let complete = true;
+    function visit(id) {
+      if (!id) return;
+      if (seen.has(id)) { complete = false; return; }
+      seen.add(id);
+      const request = nodes.get(id);
+      request.onsuccess = () => {
+        const node = request.result;
+        if (!node || node.storyId !== storyId) { complete = false; return; }
+        path.push(node);
+        visit(node.parentId);
+      };
+    }
+    story.onsuccess = () => visit(story.result?.headId);
+    tx.oncomplete = () => resolve({ story: story.result, path: path.reverse(), complete,
+      stamp: (reset.result || '') + '/' + (revision.result || '') });
+    tx.onabort = () => reject(tx.error || new Error('无法读取来源故事路径'));
+  });
+}
+
 export const db = {
   get: (store, key) => run(store, 'readonly', (os) => os.get(key)),
   all: (store) => run(store, 'readonly', (os) => os.getAll()),
   byStory: (storyId) => run('nodes', 'readonly', (os) => os.index('storyId').getAll(storyId)),
+  storyPathSnapshot: readStoryPath,
   storyLookupCatalog: () => readStoryLookup(),
   storyLookupSnapshot: async id => (await readStoryLookup(id))[0],
   storyLookupStamp: async id => (await readStoryLookup(id))[0]?.stamp,

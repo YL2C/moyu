@@ -7,6 +7,7 @@ import { clearTask, getTask, resumeTask, startTask, stopTask, taskPending } from
 import { latestCheckpoint, memoryText, splitNames } from '../prompt.js';
 import { chaptersOf } from '../fanwai.js';
 import { loadStoryState } from '../discuss.js';
+import { storyGuestSettings } from './story-guests.js';
 import { protagonistState, PROTAGONIST_FIELDS, reviewProtagonistChanges, pendingProtagonistChanges, applyProtagonistChanges } from '../protagonist.js';
 
 function pathTo(nodes, nodeId) {
@@ -334,6 +335,8 @@ export async function render(root, { id }) {
     const s = editor('主角（你）');
     let usedDraft = false;
     const name = el('input', { type: 'text', placeholder: '填写主角名字' }); name.value = p.name || '';
+    const aliases = el('input', { type: 'text', 'aria-label': '主角别名', placeholder: '用于客串名称识别，可用顿号分开' });
+    aliases.value = p.aliases || '';
     const gender = el('select');
     for (const g of ['', '女', '男', '其他']) gender.append(el('option', { value: g }, g || '不指定'));
     gender.value = p.gender || '';
@@ -344,6 +347,7 @@ export async function render(root, { id }) {
     s.body.append(
       el('div', { class: 'row', style: { margin: '0 0 10px' } }, aiBtn), aiStatus,
       el('div', { class: 'field' }, el('label', { text: '名字' }), name),
+      el('label', { class: 'field' }, el('span', {}, '别名'), aliases),
       el('div', { class: 'field' }, el('label', { text: '性别' }), gender, genderHint),
       el('div', { class: 'field' }, el('label', { text: '其他' }), note));
 
@@ -392,7 +396,7 @@ export async function render(root, { id }) {
     }
     s.foot.append(el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
       el('button', { class: 'btn primary', onclick: async () => {
-        story.protagonist = { ...(story.protagonist || {}), name: name.value.trim(), gender: gender.value, note: note.value.trim() };
+        story.protagonist = { ...(story.protagonist || {}), name: name.value.trim(), aliases: aliases.value.trim(), gender: gender.value, note: note.value.trim() };
         if (!await saveNow()) return;
         if (usedDraft) await discard('initial');
         s.close(); toast('已保存'); draw();
@@ -421,6 +425,10 @@ export async function render(root, { id }) {
         el('button', { class: 'btn', onclick: () => aiSplit() }, '让 AI 从设定和剧情里拆角色卡')),
       el('div', { class: 'hint', style: { marginTop: '12px' } },
         '“常驻”的角色每轮都发给模型；其他角色只在最近的剧情或你的输入里被提到时才发。在场角色的禁止清单会贴在每轮最后提醒模型。游玩时某一章“⋯ → 这不像他”会把纠正写进禁止清单。剧情里新登场、会反复出现的角色，整理前情时会自动建卡（标“AI 新加”）。'));
+    wrap.append(storyGuestSettings(story, editor, current => {
+      story.guestPackages = current.guestPackages;
+      draw();
+    }));
   }
   const redraw = draw;
   const onCards = (e) => {
@@ -440,7 +448,7 @@ export async function render(root, { id }) {
     }).catch(report);
   };
   window.addEventListener('moyu:checkpoint', onCheckpoint);
-  const unwatch = watchStory(story, null, PLAY_KEYS);
+  const unwatch = watchStory(story, draw, [...PLAY_KEYS, 'guestPackages', 'recallConnectionId']);
 
   function editCard(existing) {
     const isNew = !existing;

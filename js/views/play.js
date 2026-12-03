@@ -7,6 +7,8 @@ import { streamWithRetry, ApiError, holdStoryJob, releaseStoryJob } from '../api
 import { cancelRelayJob } from '../relay.js';
 import { buildContext, CONTINUE_MSG, rewriteMsg, directorBlock, splitNames, latestCheckpoint } from '../prompt.js';
 import { runStoryRecall } from '../story-recall.js';
+import { guestPackages } from '../story-guests.js';
+import { storyGuestContext } from '../story-guest-recall.js';
 import { pendingChapters, runArchivist, archivingNow } from '../memory.js';
 import { DEFAULT_EVERY } from './memory.js';
 import { getPacks } from '../tavern.js';
@@ -834,6 +836,21 @@ export async function render(root, { id }) {
           ctx.info.systemChars += excerpt.length + 2;
           ctx.info.totalChars += excerpt.length + 2;
           ctx.info.parts.push({ label: '旧剧情摘录', chars: excerpt.length, text: excerpt, kind: 'recall' });
+        }
+      }
+      if (!resumeJob && !isOoc(a) && guestPackages(story).some(guest => guest.enabled)) {
+        const guestRecallId = story.recallConnectionId;
+        const guestConn = guestRecallId && guestRecallId !== conn?.id
+          ? (await getConnections().catch(() => [])).find(item => item.id === guestRecallId) : null;
+        const recent = ctx.messages.findLast(message => message.role === 'assistant')?.content?.slice(-220);
+        const guestContext = await storyGuestContext({ story, input: [userNode.text, userNode.director, extraDirector].filter(Boolean).join('\n'),
+          recent, conn: canUseMemoryConnection(guestConn) ? guestConn : null, signal: ctrl.signal }).catch(() => null);
+        const guestText = [guestContext?.fixed, guestContext?.dynamic].filter(Boolean).join('\n\n');
+        if (guestText && !ctrl.signal.aborted && story.headId === a.id) {
+          ctx.system += '\n\n' + guestText;
+          ctx.info.systemChars += guestText.length + 2;
+          ctx.info.totalChars += guestText.length + 2;
+          ctx.info.parts.push({ label: '客串资料', chars: guestText.length, text: guestText, kind: 'guest' });
         }
       }
       const r = await streamWithRetry(conn, {
