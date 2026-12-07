@@ -2,7 +2,7 @@
 
 import { db } from '../db.js';
 import { el, uid, toast, menu, sheet, promptText, ago, approxTokens } from '../util.js';
-import { getConnections, connLabel, getModules, go, setCurrentStory, watchStory, PLAY_KEYS, getPrefs, usesPatentTheme } from '../state.js';
+import { getConnections, connLabel, getModules, resolveMemoryConnection, canUseMemoryConnection, go, setCurrentStory, watchStory, PLAY_KEYS, getPrefs, usesPatentTheme } from '../state.js';
 import { inlineText } from '../inline.js';
 import { streamWithRetry, ApiError, guessFormat } from '../api.js';
 import { extraConnection, connectionSelect, personPicker, companionPicker, castSummary } from '../extra-options.js';
@@ -12,7 +12,9 @@ import { recoverableOutput, stripReasoning } from '../reasoning.js';
 import { playbookOf, layoutOf, FIC_AXES } from '../extra-playbooks.js';
 import { cancelRelayJob } from '../relay.js';
 import { normalizeUsage, computeCost, fmtMoney, fmtTokens, recordUsage } from '../cost.js';
-import { getTemplates, getBase, buildExtraContext, chaptersOf, extraBlocks, SCOPES, LENGTHS, lengthOf } from '../fanwai.js';
+import { getTemplates, getBase, buildExtraContext, chaptersOf, fixedExtraChapters, extraBlocks, SCOPES, LENGTHS, lengthOf } from '../fanwai.js';
+
+import { extraChapterBoundary, runExtraRecall } from '../extra-recall.js';
 
 const SCOPE_SHORT = { all: '全知', public: '只知道公开的事', char: '视角角色所知' };
 
@@ -105,7 +107,7 @@ async function newExtra(story, nodes) {
   const templates = await getTemplates();
   const modules = [...(await getModules()), ...(story.localModules || [])];
   const enabledAlways = modules.filter((m) => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]);
-  const chapters = chaptersOf(pathTo(nodes, story.headId));
+  const chapters = chaptersOf(pathTo(nodes, story.headId), { verifyExtra: true }).filter(c => c.eligible);
   const s = sheet({ title: usesPatentTheme() ? '新建附录' : '写一篇番外' });
   s.panel.classList.add('document-extra-form');
 
@@ -120,9 +122,12 @@ async function newExtra(story, nodes) {
   const companions = companionPicker(story);
   const apiSelect = await connectionSelect();
   const anchorSel = el('select');
-  anchorSel.append(el('option', { value: String(chapters.length) }, chapters.length ? `当前进度（第 ${chapters.length} 章之后）` : '正史还没开始'));
-  [...chapters].reverse().slice(1).forEach((c) => anchorSel.append(el('option', { value: String(c.no) }, `第 ${c.no} 章之后${c.title ? ' · ' + c.title : ''}`)));
+  const anchorOptions = [...chapters].reverse();
+  anchorOptions.forEach((c, i) => anchorSel.append(el('option', { value: String(c.no) },
+    i === 0 ? `当前进度（第 ${c.no} 章之后）` : `第 ${c.no} 章之后${c.title ? ' · ' + c.title : ''}`)));
+  anchorSel.append(el('option', { value: '0' }, '正史开始前'));
   const recent = el('input', { type: 'number', min: '0', max: '20', step: '1' }); recent.value = '6';
+  const autoRecall = el('input', { type: 'checkbox', checked: true });
   const pinBox = el('div');
   const pinChecks = chapters.map((c) => {
     const cb = el('input', { type: 'checkbox', value: String(c.no) });
@@ -179,8 +184,11 @@ async function newExtra(story, nodes) {
     el('div', { class: 'field' }, el('label', { text: '要求（可留空）' }), req),
     owner.el, reporter.el, companions.el,
     el('div',{class:'field'},el('label',{text:'番外 API'}),apiSelect,el('div',{class:'hint',text:'单独选择并记住，不跟随正文 API。'})),
-    el('div', { class: 'field' }, el('label', { text: '时间点' }), anchorSel, el('div', { class: 'hint', text: '时间点之后的正史一律不发给模型，番外就不会提前写到。' })),
+    el('div', { class: 'field' }, el('label', { text: '时间点' }), anchorSel, el('div', { class: 'hint', text: '只附带时间点以前的正史章节。世界设定和角色卡沿用当前内容。' })),
     el('div', { class: 'field' }, el('label', { text: '带上时间点前最近几章的原文' }), recent, el('div', { class: 'hint', text: '让模型熟悉人物口吻和最近发生的事。更早的剧情可以在下面单独指定。' })),
+    el('div', { class: 'field' },
+      el('label', { class: 'switch-row', style: { justifyContent: 'flex-start', gap: '10px' } }, autoRecall, '自动补充相关旧剧情'),
+      el('div', { class: 'hint', text: '从这个时间点以前的正史中，按本次番外要求、人物和剧情关系寻找相关旧事。' })),
     chapters.length ? el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer' }, text: '额外指定章节作素材（可选）' }), pinBox) : null,
     el('div', { class: 'field', style: { marginTop: '12px' } }, el('label', { text: '知情范围' }), scopeSel),
     el('div', { class: 'field' }, el('label', { text: '篇幅' }), lenSeg, lenCustom, el('div', { class: 'hint', text: '很长的番外模型可能一次写不完，写完后点“接着写”可以续上。' })),
@@ -211,6 +219,7 @@ async function newExtra(story, nodes) {
           request: req.value.trim(), cast, pov: ['show','chat','fic','report'].includes(layout) ? '' : cast.owner?.name || '', connectionId:apiSelect.value,
           scope: scopeSel.value, anchorId: anchorCh ? anchorCh.id : null, anchorNo,
           recentN: Math.max(0, Math.min(20, Number(recent.value) || 0)),
+          autoRecall: autoRecall.checked,
           pinned: pinChecks.filter((c) => c.checked).map((c) => Number(c.value)),
           length, withModules: enabledAlways.length ? withMods.input.checked : false,
           versions: [], cur: 0, pending: true,
@@ -236,7 +245,7 @@ async function renderReader(root, story, nodes, extraId) {
     v.error = { ...v.error, message: '旧版番外任务无法接回', hint: '这次任务没有保存后台任务编号，无法取回原任务。已有文字保留，可续写；没有内容时需重新生成一个版本。更新后的新任务支持自动接回。' };
   }
 
-  const st = { streaming: null, lastCtx: null, frame: 0, raw: null };
+  const st = { streaming: null, recall: null, recallStatus: '', frame: 0, raw: null };
   let destroyed = false;
   const titleEl = el('div', { class: 'title' });
   const apiButton = el('button',{class:'btn small extra-api-btn',onclick:()=>chooseApi(),'aria-label':'选择番外 API','aria-haspopup':'dialog'},'番外 API');
@@ -290,6 +299,7 @@ async function renderReader(root, story, nodes, extraId) {
       g.append(el('div', { class: 'thinking', style: { marginTop: '14px' }, text: v?.thinking ? '模型思考中' : '正在构思' }));
     }
     content.append(g);
+    if (st.recallStatus) content.append(el('div', { class: 'note', role: 'status', text: st.recallStatus }));
     lineNumbers.observe();
     if (!live && v) {
       if (v.stopped && v.text?.trim()) content.append(el('div', { class: 'note', text: '已停止，这篇没写完。' }));
@@ -297,7 +307,7 @@ async function renderReader(root, story, nodes, extraId) {
       if (v.error) content.append(errorBox(v));
     }
     const tools = el('div', { class: 'tools', style: { margin: '14px 0 30px' } });
-    if (live) tools.append(el('button', { class: 'btn small danger', onclick: () => st.streaming?.ctrl.abort('user') }, '停止'));
+    if (live) tools.append(el('button', { class: 'btn small danger', onclick: () => (st.streaming?.ctrl || st.recall)?.abort('user') }, '停止'));
     else {
       if ((x.versions?.length || 0) > 1) {
         const i = x.cur ?? 0;
@@ -396,16 +406,70 @@ async function renderReader(root, story, nodes, extraId) {
     await db.kvSet('extraConnectionId',selected); await save(); draw();
   }
 
-  async function buildCtx(request = x.request) {
-    const modules = x.withModules ? [...(await getModules()), ...(story.localModules || [])].filter((m) => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]) : [];
+  async function readBranch() {
+    const current = await db.get('stories', story.id);
+    if (!current) throw new Error('找不到这个故事');
+    const freshNodes = new Map((await db.byStory(current.id)).map(n => [n.id, n]));
+    return { current, freshNodes, boundary: extraChapterBoundary(current, freshNodes, x) };
+  }
+
+  async function chooseAnchor() {
+    if (jobs || st.streaming || pendingVersion()) return;
+    const { current, freshNodes } = await readBranch();
+    const chapters = chaptersOf(pathTo(freshNodes, current.headId), { verifyExtra: true }).filter(c => c.eligible);
+    const target = await menu('重新选择番外时间点', [
+      ...chapters.slice().reverse().map(c => ({ key: c.id, label: `第 ${c.no} 章之后`, hint: c.title })),
+      { key: 'before', label: '正史开始前' },
+    ], { selected: x.anchorId || 'before' });
+    if (!target || jobs || st.streaming || pendingVersion()) return;
+    const next = chapters.find(c => c.id === target);
+    const old = extraChapterBoundary({ ...current, headId: x.anchorId }, freshNodes, x)?.chapters || [];
+    const pinned = new Set(old.filter(c => c.eligible && x.pinned?.includes(c.no)).map(c => c.id));
+    x.anchorId = next?.id || null;
+    x.anchorNo = next?.no || 0;
+    x.pinned = chapters.filter(c => c.no <= x.anchorNo && pinned.has(c.id)).map(c => c.no);
+    await save();
+    draw();
+  }
+
+  async function buildCtx(request = x.request, { signal, writer } = {}) {
+    const modules = x.withModules ? [...(await getModules()), ...(story.localModules || [])].filter(m => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]) : [];
     const base = await getBase();
-    const path = x.anchorId ? pathTo(nodes, x.anchorId) : [];
-    const chapters = chaptersOf(path);
-    return buildExtraContext(story, {
-      chapters, anchorNo: chapters.length, recentN: x.recentN, pinned: x.pinned || [],
-      template: { name: x.tplName, text: x.tplText, scope: x.tplScope, layout:x.layout }, variant:x.variant, cast:x.cast, request, scope: x.scope, pov: x.pov,
-      length: x.length, modules, base,
-    });
+    const opts = { recentN: x.recentN, pinned: x.pinned || [],
+      template: { name: x.tplName, text: x.tplText, scope: x.tplScope, layout: x.layout }, variant: x.variant, cast: x.cast, request,
+      scope: x.scope, pov: x.pov, length: x.length, modules, base };
+    const invalidAnchor = () => new Error('原时间点已不在当前正史分支，请从右上角「⋯」重新选择时间点。');
+    const wantsRecall = signal && x.autoRecall !== false;
+    let { current, boundary } = await readBranch();
+    if (!boundary) throw invalidAnchor();
+    let recall;
+    const available = conn => canUseMemoryConnection(conn) && conn.id !== writer?.id &&
+      !(conn.model === writer?.model && conn.baseUrl === writer?.baseUrl);
+    if (wantsRecall && boundary.chapters.length) {
+      const recallId = current.recallConnectionId;
+      const conn = await (async () => {
+        const configured = recallId ? await db.get('connections', recallId) : null;
+        if (available(configured)) return configured;
+        const memory = await resolveMemoryConnection();
+        return available(memory) ? memory : null;
+      })().catch(() => null);
+      const fixed = fixedExtraChapters(boundary.chapters, { ...opts, anchorNo: boundary.anchorNo });
+      const stamp = value => JSON.stringify(value?.chapters.filter(c => c.eligible) || null);
+      const expected = stamp(boundary);
+      try {
+        recall = await runExtraRecall({ ...boundary, options: { ...opts, story: current, anchorNo: boundary.anchorNo }, fixed,
+          conn, signal,
+          stillCurrent: async () => stamp((await readBranch()).boundary) === expected,
+          onStage: value => { st.recallStatus = value; if (!destroyed) draw(); },
+        });
+      } catch {
+        recall = { status: 'fallback', anchorNo: boundary.anchorNo, candidates: 0, selected: 0, coverage: 0, missing: [], evidence: [] };
+      }
+      ({ current, boundary } = await readBranch());
+      if (!boundary) throw invalidAnchor();
+      if (stamp(boundary) !== expected) recall = { ...recall, status: 'fallback', anchorNo: boundary.anchorNo, selected: 0, missing: [], evidence: [] };
+    }
+    return buildExtraContext(current, { ...opts, ...boundary, recall });
   }
 
   let jobs = 0;
@@ -454,7 +518,7 @@ async function renderReader(root, story, nodes, extraId) {
     draw();
     try { return await generateInner(mode, note); }
     catch (e) { toast('生成失败：' + (e?.message || e), 4000); }
-    finally { jobs--; if (!destroyed) draw(); if (reconnectRequested && !destroyed) { reconnectRequested = false; void resumePending(false); } if (!jobs) idleCbs.forEach((f) => { try { f(); } catch {} }); }
+    finally { st.recall = null; st.recallStatus = ''; jobs--; if (!destroyed) draw(); if (reconnectRequested && !destroyed) { reconnectRequested = false; void resumePending(false); } if (!jobs) idleCbs.forEach((f) => { try { f(); } catch {} }); }
   }
   async function generateInner(mode, note) {
     // 先固定当前版本，异步读取连接和素材时不能串到另一个版本。
@@ -467,8 +531,14 @@ async function renderReader(root, story, nodes, extraId) {
     const resumeJob = resuming ? v.relayJob : null;
     const conn = resuming ? saved?.connection : await extraConnection(v?.connectionId || x.connectionId);
     if (!conn) { toast('这篇番外的 API 未选择或已被删除，请点右上角选择番外 API'); return; }
-    const ctx = v?.context || await buildCtx(v?.request ?? x.request);
-    st.lastCtx = ctx;
+    const ctrl = new AbortController();
+    if (!v) st.recall = ctrl;
+    const ctx = v?.context || await buildCtx(v?.request ?? x.request, v ? {} : { signal: ctrl.signal, writer: conn });
+    if (ctrl.signal.aborted || destroyed) {
+      if (x.pending) { delete x.pending; await save(); }
+      return;
+    }
+    st.recallStatus = ctx.info.recall && !ctx.info.recall.evidence.length ? '未找到额外旧剧情，已按现有素材继续。' : '';
     let base = stripReasoning(saved?.base,{streaming:true});
     const continuation = resuming ? saved.mode === 'continue' : mode === 'continue';
     const previousText = stripReasoning(v?.text,{streaming:true});
@@ -488,8 +558,8 @@ async function renderReader(root, story, nodes, extraId) {
     delete v.retryAfter;
     delete x.pending;
     await save();
-    const ctrl = new AbortController();
     st.streaming = { ctrl, version: v };
+    st.recall = null;
     draw();
     let usageRaw = null;
     let lastSave = 0;
@@ -566,6 +636,7 @@ async function renderReader(root, story, nodes, extraId) {
       v ? { key: 'edit', label: '修改文字' } : null,
       v ? { key: 'copy', label: '复制全文' } : null,
       { key: 'ctx', label: '查看发给模型的内容', hint: '这篇用了哪几章、哪些角色卡' },
+      { key: 'anchor', label: '重新选择时间点', hint: '用于下一次生成，已保存的版本继续保留原素材' },
       v && x.versions.length > 1 ? { key: 'delv', label: '删除当前这个版本', danger: true } : null,
       { key: 'del', label: '删除这篇番外', danger: true },
     ]);
@@ -578,14 +649,26 @@ async function renderReader(root, story, nodes, extraId) {
       s.foot.append(el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
         el('button', { class: 'btn primary', onclick: async () => { v.text = area.value; v.edited = true; await save(); s.close(); toast('已修改'); draw(); } }, '保存'));
     } else if (k === 'ctx') {
-      const ctx = st.lastCtx || await buildCtx();
+      let ctx;
+      try { ctx = v?.context || await buildCtx(); }
+      catch (error) { toast(error.message); return; }
+      const recall = ctx.info.recall;
+      const chaptersText = list => list?.length ? '第 ' + list.join('、') + ' 章' : '无';
       const s = sheet({ title: '这篇番外发给模型的内容' });
       s.body.append(
         el('div', { class: 'hint', style: { marginTop: 0, marginBottom: '10px' } }, `共约 ${ctx.info.totalChars.toLocaleString()} 字（粗估约 ${approxTokens(ctx.info.totalChars).toLocaleString()} token）。正史素材：${ctx.info.chapters.length ? '第 ' + ctx.info.chapters.join('、') + ' 章' : '无'}；角色卡：${ctx.info.cards.join('、') || '无'}。`),
+        el('div', { class: 'hint', text: `最近章节：${chaptersText(ctx.info.recentChapters)}；手动指定：${chaptersText(ctx.info.pinnedChapters)}；模板快照：${chaptersText(ctx.info.snapshotChapters)}。` }),
+        recall ? el('details', { class: 'card', open: true },
+          el('summary', {}, '番外检索诊断'),
+          el('div', { class: 'hint', text: `合法范围：当前分支第 1–${recall.anchorNo} 章。初筛候选 ${recall.candidates}，第一轮采用 ${recall.selected}，覆盖补检 ${recall.coverage ? '1 次' : '未触发'}，最终采用 ${recall.evidence.length}。` }),
+          ...recall.evidence.map(row => el('div', {}, el('strong', { text: `第 ${row.chapter} 章${row.reason ? ' · ' + row.reason : ''}` }),
+            el('pre', { class: 'raw', text: row.text }))),
+          recall.missing?.length ? el('div', { class: 'hint', text: '未找到可靠证据：' + recall.missing.join('、') }) : null) : null,
         ...ctx.info.parts.map((p) => el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: `${p.label} · ${p.chars.toLocaleString()} 字` }), el('pre', { class: 'raw', text: p.text }))),
         el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: '最后的要求' }), el('pre', { class: 'raw', text: ctx.messages[0].content })));
       s.foot.append(el('button', { class: 'btn primary', onclick: () => s.close() }, '关闭'));
-    } else if (k === 'delv') {
+    } else if (k === 'anchor') await chooseAnchor();
+    else if (k === 'delv') {
       if (!confirm('删除当前这个版本？')) return;
       x.versions.splice(x.cur, 1); x.cur = Math.max(0, Math.min(x.cur, x.versions.length - 1)); await save(); draw();
     } else if (k === 'del') {
@@ -609,7 +692,7 @@ async function renderReader(root, story, nodes, extraId) {
   if (pendingVersion()) void resumePending(false);
   else if (x.pending) generate('new');
   const unwatch = watchStory(story, null, PLAY_KEYS);
-  const destroy = () => { destroyed = true; lineNumbers.disconnect(); unwatch(); clearTimeout(relayTimer); clearTimeout(retryTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); if (st.streaming) st.streaming.ctrl.abort('leave'); };
+  const destroy = () => { destroyed = true; lineNumbers.disconnect(); unwatch(); clearTimeout(relayTimer); clearTimeout(retryTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); if (st.streaming) st.streaming.ctrl.abort('leave'); st.recall?.abort('leave'); };
   destroy.busy = () => jobs > 0;
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
   // 只有已经拿到服务器任务编号的请求才能安全脱离页面；直连请求保持原来的驻留逻辑。

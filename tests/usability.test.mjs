@@ -692,7 +692,8 @@ test('番外先保存后台任务，断线后重进自动接回；不重建任�
 });
 
 test('番外续写返回前台重连保留原文，重放不重复追加，切走不停止后台任务',async()=>{
-  const context={system:'设定',messages:[{role:'user',content:'日记要求'}],info:{totalChars:10,parts:[],chapters:[],cards:[]}};
+  const context={system:'设定与旧剧情证据',messages:[{role:'user',content:'日记要求'}],
+    info:{totalChars:14,parts:[],chapters:[],cards:[],recall:{evidence:[{ chapter: 1, text: '旧剧情证据' }]}}};
   const story=await seedRelayExtra({pending:false,versions:[{text:'原本的日记。',status:'done',context,usageN:{input:5,output:4,cached:0}}]});
   let streams=0;
   const calls=extraRelayMock(init=>extraSSE(++streams===1?'续写片段':'续写片段，完整结尾。',{signal:init.signal,hang:streams===1}));
@@ -702,6 +703,8 @@ test('番外续写返回前台重连保留原文，重放不重复追加，切�
     assert.equal(dispose.busy(),true);
     document.dispatchEvent(new Event('visibilitychange'));
     await wait(()=>!dispose.busy());
+    assert.deepEqual((await db.get('extras','relay-extra')).versions[0].context, context);
+    assert.ok(calls.every(call => call.url.startsWith('https://relay.qa.example/')));
     const v=(await db.get('extras','relay-extra')).versions[0];
     assert.equal(v.text,'原本的日记。续写片段，完整结尾。');assert.equal(v.usageN.input,25);assert.equal(v.usageN.output,12);
     assert.equal(calls.filter(c=>c.method==='POST').length,1);assert.equal(calls.filter(c=>c.method==='DELETE').length,0);
@@ -1782,4 +1785,56 @@ test('角色页创建客串先处理撞名；游玩用可变后缀读取已冻�
     assert.deepEqual(await db.get('stories', source.id), source);
     await wait(async () => (await db.byStory(story.id)).some(node => node.role === 'assistant' && node.id !== nodes[1].id && node.status === 'done'));
   } finally { globalThis.fetch = regularFetch; disposePlay(); }
+});
+
+test('番外新建和重写重检，续写复用已保存证据，真实写作请求保留 recent、pin 和合法引文', async () => {
+  const { longExtraStory } = await import('./fixtures/extra-recall-story.mjs');
+  const { story, nodes } = longExtraStory();
+  await db.put('stories', { ...story, recallConnectionId: 'extra-lookup' });
+  await db.putMany('nodes', [...nodes.values()]);
+  await db.put('connections', { id: 'extra-lookup', format: 'openai', model: 'selector', apiKey: 'test-only',
+    baseUrl: 'https://lookup.qa.example/v1', stream: false, mt8000: true });
+  await db.put('extras', { id: 'extra-search-qa', storyId: story.id, request: '想写她以前收到后一直留着的「星形钥匙」。',
+    tplName: '小说体', length: 'short', anchorId: 'a70', anchorNo: 70, recentN: 6, pinned: [28], connectionId: 'qa-conn',
+    pending: true, cur: 0, versions: [] });
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url, body });
+    let content = '[MOYU_FINAL]\n# 钥匙\n\n这是一篇番外。\n[/MOYU_FINAL]';
+    if (body.model === 'selector') {
+      const data = JSON.parse(body.messages.at(-1).content);
+      assert.doesNotMatch(JSON.stringify(data), /未来隔离|晨星印记|旧分支独有|当前角色状态/);
+      const row = data.candidates.find(c => c.segments.some(s => s.text.includes('星形钥匙')));
+      const n = row.segments.find(s => s.text.includes('星形钥匙')).n;
+      content = JSON.stringify({ selected: [{ id: row.id, start: n, end: n, reason: '展示用理由' }], gaps: [] });
+    }
+    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 80, completion_tokens: 20 } });
+  };
+  const dispose = await extras.render(root, { id: story.id, extraId: 'extra-search-qa' });
+  try {
+    await wait(() => !dispose.busy());
+    assert.deepEqual(requests.map(r => r.body.model), ['selector', 'test']);
+    const system = requests[1].body.messages[0].content;
+    assert.match(system, /第28章[^\n]*（指定素材）/);
+    assert.match(system, /钟楼雨夜|第二个雨夜/);
+    assert.match(system, /【自动检索旧剧情】[\s\S]*星形钥匙送给许秋/);
+    assert.doesNotMatch(system, /展示用理由|未来隔离|晨星印记|旧分支独有/);
+    const saved = await db.get('extras', 'extra-search-qa');
+    assert.deepEqual(saved.versions[0].context.info.recentChapters, [65, 66, 67, 68, 69, 70]);
+    assert.equal(saved.versions[0].context.info.recall.evidence[0].reason, '展示用理由');
+    await db.put('nodes', { ...nodes.get('a17'), text: '# 已校对\n\n林舟把星形钥匙送给许秋，她把钥匙系在深蓝色绳上。' });
+    button('接着当前版本写').click();
+    await wait(() => !dispose.busy() && requests.length === 3);
+    assert.equal(requests[2].body.messages[0].content, system);
+    button('重新生成一个版本').click();
+    await wait(() => !dispose.busy() && requests.length === 5);
+    assert.deepEqual(requests.map(r => r.body.model), ['selector', 'test', 'test', 'selector', 'test']);
+    assert.match(requests[4].body.messages[0].content, /深蓝色绳/);
+    await db.put('stories', { ...story, headId: 'old-branch' });
+    button('重新生成一个版本').click();
+    await wait(() => !dispose.busy());
+    assert.equal(requests.length, 5);
+    assert.match(document.querySelector('#toast').textContent, /重新选择时间点/);
+    assert.match(root.textContent, /这是一篇番外/);
+  } finally { dispose(); }
 });
