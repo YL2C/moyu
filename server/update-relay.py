@@ -10,11 +10,11 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.2"
-COMMIT = "bb59599daad04872d132cfcf9d01aeba0de8fa47"
+VERSION = "1.0.3"
+COMMIT = "56fbcd26cf9db0629907354bb7b057ce60ed6859"
 FILES = {
     "vertex-policy.mjs": "50789ad085cba4a1eb57a772e772eef49476c62e1b5244e77a46b544c257aa3f",
-    "relay.mjs": "fc3bff4389dae9c352d3a1601e38abcd87362708cd052eb1d0fcfef7b506e904",
+    "relay.mjs": "3c45ae429576de7f7f223506f5b772ea3c74e6c342400314e681418eca2070fb",
 }
 
 
@@ -172,8 +172,8 @@ def main():
         if old == VERSION:
             print("无需更新 /health  ok=true  version=" + VERSION)
             return
-        if old not in ("1.0.0", "1.0.1"):
-            raise RuntimeError("未发现健康的 relay 1.0.0 或 1.0.1，未改动服务")
+        if old not in ("1.0.0", "1.0.1", "1.0.2"):
+            raise RuntimeError("未发现健康的 relay 1.0.0、1.0.1 或 1.0.2，未改动服务")
         folder, command = docker_service() or host_service()
         backups = Path("/var/backups")
         backups.mkdir(exist_ok=True)
