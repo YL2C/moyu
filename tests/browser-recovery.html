@@ -31,7 +31,11 @@ window.fetch = async (url, init = {}) => {
   if (!String(url).startsWith('https://relay.test')) return realFetch(url, init);
   requests.push({ url: String(url), method: init.method || 'GET' });
   if (String(url).endsWith('/health')) return json({ ok: true });
-  if (String(url).endsWith('/jobs')) { creates++; return json({ id: 'created-job' }, 201); }
+  if (String(url).endsWith('/jobs')) {
+    check(JSON.parse(init.body).backgroundRetry === true, '正文创建任务时请求后台长效重试');
+    creates++;
+    return json({ id: 'created-job', backgroundRetry: true }, 201);
+  }
   if (init.method === 'DELETE') return json({ state: 'error' });
   if (String(url).includes('/stream?')) {
     if (mode === 'offline') throw new TypeError('网络断开');

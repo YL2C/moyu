@@ -190,7 +190,7 @@ test('Vertex 每个任务最多三次，失败结果可重放，第四条只在�
     assert.equal(await res.text(), '{"error":"busy"}');
   }
   const meta = await (await req(path)).json();
-  assert.deepEqual(meta.relay, { version: '1.0.2', running: 0, cached: 1 });
+  assert.deepEqual(meta.relay, { version: '1.0.3', running: 0, cached: 1 });
   assert.equal(meta.trace.exhausted, true);
   assert.deepEqual(meta.trace.attempts.map(a => a.slot), [0, 1, 2]);
   assert.deepEqual(sent.map(r => r.token), ['Bearer private-key', 'Bearer secret-1', 'Bearer secret-2']);
@@ -260,7 +260,7 @@ test('满额时先清理失败，再清理成功、无订阅和有订阅任务�
   for (const res of [live, alsoLive, alsoWatching]) await res.body.cancel().catch(() => {});
 });
 
-test('默认成功结果保留十分钟，失败和取消保留一分钟', async t => {
+test('默认成功结果保留 24 小时，失败和取消保留 30 分钟', async t => {
   let time = 0;
   const { create, req, calls } = await fixture(t, { now: () => time });
   const job = await create();
@@ -268,10 +268,62 @@ test('默认成功结果保留十分钟，失败和取消保留一分钟', async
   await (await req('/jobs/' + job + '/stream')).text();
   const stopped = await create();
   await req('/jobs/' + stopped, { method: 'DELETE' });
-  time = 60000;
+  time = 30 * 60_000;
   assert.equal((await req('/jobs/' + stopped)).status, 404);
-  time = 599999;
+  time = 24 * 60 * 60_000 - 1;
   assert.equal((await req('/jobs/' + job)).status, 200);
   time++;
   assert.equal((await req('/jobs/' + job)).status, 404);
+});
+
+async function startBackground(post, count = 1) {
+  const res = await post({ ...vertexPayload(count), backgroundRetry: true });
+  assert.equal(res.status, 201);
+  const data = await res.json();
+  assert.equal(data.backgroundRetry, true);
+  return '/jobs/' + data.id;
+}
+
+test('后台轮换处理 429 和 5xx，等待期间不触发单次无响应超时，成功后仍从原任务接回', async t => {
+  const { post, req, sent } = await vertexFixture(t, [429, 503, 502, 429, 200], {
+    backoff: [25, 35, 55], attemptIdleMs: 20, retryWindowMs: 1000,
+  });
+  const job = await startBackground(post);
+  const state = await (await req(job)).json();
+  assert.ok(state.backgroundRetry);
+  assert.equal(state.state, 'running');
+  assert.equal(state.upstreamStatus, null);
+  assert.ok(state.trace.waitUntil);
+  assert.equal(await (await req(job + '/stream')).text(), '成功');
+  assert.equal(await (await req(job + '/stream')).text(), '成功');
+  assert.deepEqual(sent.map(s => s.url), ['one', 'two', 'one', 'two', 'one'].map(p => vertexUrl(p)));
+  const done = await (await req(job)).json();
+  assert.equal(done.trace.count, 5);
+  assert.deepEqual(done.trace.attempts.map(a => a.status), [429, 503, 502, 429, 200]);
+});
+
+test('后台重试窗口结束保留最后 HTTP 错误，遇到 403 立即结束', async t => {
+  for (const [statuses, expected, exhausted] of [[[503], '503', true], [[403, 200], '403', false]]) {
+    const { post, req, sent } = await vertexFixture(t, statuses, { retryWindowMs: 10, backoff: [30] });
+    const job = await startBackground(post);
+    const res = await req(job + '/stream');
+    assert.equal(res.headers.get('X-Upstream-Status'), expected);
+    await res.text();
+    assert.equal(sent.length, 1);
+    assert.equal(!!(await (await req(job)).json()).trace.exhausted, exhausted);
+  }
+});
+
+test('后台任务的独立总超时可以中止退避，单次无响应有单独的错误', async t => {
+  const backoff = [150];
+  const { post, req, sent } = await vertexFixture(t, [503], { backoff, maxRunMs: 35 });
+  const job = await startBackground(post);
+  assert.match((await (await req(job + '/stream')).text()) || (await (await req(job)).json()).error, /后台任务超过/);
+  assert.equal(sent.length, 1);
+
+  const { create, req: second, calls } = await fixture(t, { attemptIdleMs: 25, maxRunMs: 2000 });
+  const id = await create();
+  await (await second('/jobs/' + id + '/stream')).text();
+  assert.match((await (await second('/jobs/' + id)).json()).error, /单次上游请求/);
+  assert.ok(calls[0].signal.aborted);
 });

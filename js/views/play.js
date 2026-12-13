@@ -4,7 +4,7 @@ import { db, exportStory } from '../db.js';
 import { el, uid, toast, menu, promptText, sheet, saveFile, autoGrow, insertAtCursor, approxTokens } from '../util.js';
 import { resolveConnection, resolveMemoryConnection, canUseMemoryConnection, MEMORY_CONNECTION_HINT, getConnections, connLabel, getPrefs, go, getModules, setCurrentStory, getGlobalMemo, watchStory, usesPatentTheme } from '../state.js';
 import { streamWithRetry, ApiError, holdStoryJob, releaseStoryJob } from '../api.js';
-import { slotName } from '../vertex-routes.js';
+import { retryStatus, slotName } from '../vertex-routes.js';
 import { cancelRelayJob } from '../relay.js';
 import { buildContext, CONTINUE_MSG, rewriteMsg, directorBlock, splitNames, latestCheckpoint } from '../prompt.js';
 import { runStoryRecall } from '../story-recall.js';
@@ -822,13 +822,13 @@ export async function render(root, { id }) {
     let usageRaw = null;
     let cacheMode = saved?.cacheMode || '';
     let countdown;
-    const progress = ({ slot, count, waitUntil }) => {
+    const progress = state => {
+      const { waitUntil } = state;
       clearInterval(countdown);
       const paint = () => {
         if (st.streaming?.id !== a.id) return;
         const seconds = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1000));
-        st.streaming.progress = seconds ? `连接 ${slotName(slot)} 限流，${seconds} 秒后自动重试`
-          : count > 1 || slot ? `正在使用连接 ${slotName(slot)} · 第 ${count}/3 次` : '';
+        st.streaming.progress = retryStatus(state);
         if (!seconds) clearInterval(countdown);
         updateLive(a);
       };
@@ -876,7 +876,7 @@ export async function render(root, { id }) {
         cachePrefix: ctx.cachePrefix,
         cacheScope: JSON.stringify([story.id, ctxPath[0]?.id, latestCheckpoint(ctxPath)?.node.id]),
         resumeJob, relayServer: saved?.server || '', routeSnapshot: saved?.routes,
-        onProgress: progress,
+        backgroundRetry: true, onProgress: progress,
         onModelChange: resumeJob && previousText.length > base.length ? null : async next => {
           if (a.relayJob) releaseStoryJob(a.relayJob);
           delete a.relayJob; delete a.relayContext;
@@ -939,7 +939,7 @@ export async function render(root, { id }) {
         autoResume = err.kind === 'relay_network';
         a.error = err.kind === 'relay_throttled'
           ? { ...err, hint: '请稍等再手动接回，原任务仍可取回。' }
-          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；完成后最多保留 10 分钟，满额时可能提前清理。' };
+          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；成功后最多保留 24 小时，满额时可能提前清理。' };
       } else if (err.kind === 'aborted') {
         a.stopped = hasText;
         a.status = hasText ? 'partial' : 'error';

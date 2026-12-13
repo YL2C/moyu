@@ -23,7 +23,7 @@ function snapshot(conn, slot) {
   return { slot, id, region, model, priceMode, pricePerCall, priceIn, priceOut, priceCache, priceCacheWrite, currency };
 }
 
-export async function prepareRoutes(primary, signal) {
+export async function prepareRoutes(primary, signal, backgroundRetry = false) {
   const ids = Array.isArray(primary.vertexBackups) ? primary.vertexBackups.slice(0, 3) : [];
   const list = ids.length ? await db.all('connections') : [];
   const candidates = [primary, ...ids.map(id => list.find(c => c.id === id))];
@@ -32,7 +32,7 @@ export async function prepareRoutes(primary, signal) {
   for (const [slot, conn] of candidates.entries()) {
     if (slot && (!sameVertexModel(primary, conn) || !conn.apiKey)) continue;
     const info = snapshot(conn, slot);
-    if (cooling(info)) continue;
+    if (!backgroundRetry && cooling(info)) continue;
     try {
       const sa = parseServiceAccount(conn.apiKey);
       const url = vertexBaseUrl(sa, conn.region) + '/chat/completions';
@@ -53,7 +53,7 @@ export async function prepareRoutes(primary, signal) {
     signal?.addEventListener('abort', abort, { once: true });
     try {
       signal?.throwIfAborted();
-      return (await resolveVertex(conn, ctrl.signal)).apiKey;
+      return (await resolveVertex(conn, ctrl.signal, backgroundRetry ? 32 * 60 : undefined)).apiKey;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
@@ -77,9 +77,10 @@ export function reportRoute(stats, trace, relay, onProgress) {
     stats.relay = { version: relay.version, running: Number(relay.running), cached: Number(relay.cached) };
   }
   if (!Array.isArray(trace?.attempts)) return;
-  const attempts = trace.attempts.slice(0, 3).filter(a => Number.isInteger(a?.slot) && a.slot >= 0 && a.slot < 4);
+  const attempts = trace.attempts.slice(-8).filter(a => Number.isInteger(a?.slot) && a.slot >= 0 && a.slot < 4);
   if (!attempts.length) return;
   stats.attempts = attempts.map(({ slot, status }) => ({ slot, status: Number(status) || 0 }));
+  stats.retryEnded = trace.retryEnded === true;
   stats.exhausted = trace.exhausted === true;
   stats.hard = trace.hard === true;
   const last = attempts.at(-1);
@@ -97,7 +98,14 @@ export function reportRoute(stats, trace, relay, onProgress) {
       } catch {}
     }
   }
-  if (onProgress && (!last.status || trace.waitUntil)) onProgress({ slot: last.slot, count: attempts.length, waitUntil: Number(trace.waitUntil) || 0 });
+  if (onProgress) onProgress({ slot: last.slot, status: last.status,
+    count: Number(trace.count) || attempts.length, waitUntil: Number(trace.waitUntil) || 0 });
+}
+
+export function retryStatus({ slot, status, count, waitUntil }) {
+  const seconds = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1000));
+  if (seconds) return '连接 ' + slotName(slot) + ' · HTTP ' + status + ' · ' + seconds + ' 秒后自动重试';
+  return count > 1 || slot ? '正在使用连接 ' + slotName(slot) + ' · 第 ' + count + ' 次' : '';
 }
 
 export function diagnostic(conn, stats, error) {

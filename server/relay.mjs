@@ -8,9 +8,10 @@ import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
 import { Readable } from 'node:stream';
-import { tryVertex, vertexEndpoint, MAX_ATTEMPTS } from './vertex-policy.mjs';
+import { setTimeout as pause } from 'node:timers/promises';
+import { tryVertex, vertexEndpoint, limitInfo, MAX_ATTEMPTS } from './vertex-policy.mjs';
 
-export const VERSION = '1.0.2';
+export const VERSION = '1.0.3';
 const denied = new BlockList();
 for (const [ip, mask] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
@@ -79,18 +80,68 @@ function decoded(upstream) {
 }
 
 // 暂存拒绝响应，直到确定要把哪次结果交给所有订阅者。
-async function readLimit(upstream, maxBytes) {
+async function readLimit(upstream, maxBytes, onData) {
   const parts = [];
   let bytes = 0;
   for await (const part of decoded(upstream)) {
+    onData();
     bytes += part.length;
     if (bytes > maxBytes) { upstream.destroy(); throw new Error('limit'); }
     parts.push(part);
   }
   const replay = Object.assign(Readable.from(parts), {
-    statusCode: 429, headers: { 'content-type': upstream.headers['content-type'] },
+    statusCode: upstream.statusCode, headers: { 'content-type': upstream.headers['content-type'] },
   });
   return { raw: Buffer.concat(parts).toString(), retryAfter: upstream.headers['retry-after'], replay };
+}
+
+// 显式失败的请求可以安全换线路。成功响应一开始就交给原来的流读取器。
+async function retryGeneration(routes, send, readFailure, {
+  signal, report, now, deadline, backoff,
+}) {
+  const availableAt = new Map();
+  const attempts = [];
+  for (let count = 1, cursor = 0; ; count++) {
+    signal.throwIfAborted();
+    const route = routes[cursor];
+    const attempt = { slot: route.slot, status: 0 };
+    attempts.push(attempt);
+    if (attempts.length > 8) attempts.shift();
+    report({ attempts, count });
+
+    const upstream = await send(route);
+    attempt.status = upstream.statusCode;
+    if (attempt.status !== 429 && (attempt.status < 500 || attempt.status > 599)) {
+      report({ attempts, count });
+      return upstream;
+    }
+
+    const { raw, retryAfter, replay } = await readFailure(upstream);
+    const at = now();
+    const { hard, delay } = limitInfo(raw, retryAfter, at);
+    if (attempt.status === 429 && hard) {
+      report({ attempts, count, hard: true });
+      return replay;
+    }
+    availableAt.set(route, at + delay);
+    const nextAt = Math.max(at + backoff[Math.min(count - 1, backoff.length - 1)],
+      Math.min(...routes.map(candidate => availableAt.get(candidate) || 0)));
+    if (nextAt >= deadline) {
+      report({ attempts, count, exhausted: true, retryEnded: true });
+      return replay;
+    }
+    report({ attempts, count, waitUntil: nextAt });
+    // 等待不占用单次请求的计时器，取消任务可直接中断等待。
+    await pause(nextAt - at, undefined, { signal });
+    if (now() >= deadline) {
+      report({ attempts, count, exhausted: true, retryEnded: true });
+      return replay;
+    }
+    replay.destroy();
+    do {
+      cursor = (cursor + 1) % routes.length;
+    } while ((availableAt.get(routes[cursor]) || 0) > nextAt);
+  }
 }
 
 async function vertexRoutes(input, target, headers, lookup) {
@@ -122,8 +173,9 @@ async function vertexRoutes(input, target, headers, lookup) {
 export function createRelayServer({
   token, origins = ['https://lishbuwe.github.io'], lookup = dnsLookup,
   requestUpstream = upstreamRequest, log = (entry) => console.info(JSON.stringify(entry)),
-  now = Date.now, ttl = 10 * 60_000, failedTtl = Math.min(ttl, 60_000), maxJobs = 20, maxBytes = 5 * 1024 * 1024,
-  maxBody = 2 * 1024 * 1024, maxRunMs = 5 * 60_000, retryMs = 10_000,
+  now = Date.now, ttl = 24 * 60 * 60_000, failedTtl = Math.min(ttl, 30 * 60_000), maxJobs = 20, maxBytes = 5 * 1024 * 1024,
+  maxBody = 2 * 1024 * 1024, maxRunMs = 30 * 60_000, attemptIdleMs = 5 * 60_000,
+  retryWindowMs = 25 * 60_000, backoff = [15_000, 30_000, 60_000], retryMs = 10_000,
 } = {}) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('RELAY_TOKEN 必须是至少 32 位的随机口令');
   const jobs = new Map();
@@ -166,36 +218,57 @@ export function createRelayServer({
     finally { listener.pumping = false; }
   };
   const run = async (job, target, headers, body, routes, limit) => {
-    job.timer = setTimeout(() => { finish(job, '生成超过 5 分钟，已停止'); job.abort.abort(); }, maxRunMs);
+    job.timer = setTimeout(() => { finish(job, '后台任务超过 30 分钟，已停止'); job.abort.abort(); }, maxRunMs);
     job.timer.unref();
+    let attemptTimer;
+    const signal = job.abort.signal;
+    const armAttempt = () => {
+      clearTimeout(attemptTimer);
+      attemptTimer = setTimeout(() => {
+        finish(job, '单次上游请求超过 5 分钟无响应，已停止');
+        job.abort.abort();
+      }, attemptIdleMs);
+      attemptTimer.unref();
+    };
     try {
-      const signal = job.abort.signal;
-      const send = route => {
+      const send = async route => {
+        signal.throwIfAborted();
         job.host = route.target.url.hostname;
+        armAttempt();
         return requestUpstream(route.target, route.headers, body, signal);
+      };
+      const readFailure = async res => {
+        try { return await readLimit(res, maxBytes, armAttempt); }
+        finally { clearTimeout(attemptTimer); }
       };
       const report = trace => {
         job.trace = trace;
+        if (job.backgroundRetry) return;
         const last = trace.attempts.at(-1);
         const key = routes.find(r => r.slot === last.slot).key;
         if (last.coolUntil) cooldown.set(key, Math.max(cooldown.get(key) || 0, last.coolUntil));
-        // 同一任务等候后重试成功，仅解除本任务触发的冷却。
         if (last.status >= 200 && last.status < 300 && trace.attempts.some(a =>
           a.slot === last.slot && a.coolUntil && a.coolUntil === cooldown.get(key))) cooldown.delete(key);
       };
-      const upstream = routes
-        ? await tryVertex(routes, send, res => readLimit(res, maxBytes), { signal, report, now, retryMs, maxAttempts: limit })
-        : await send({ target, headers });
+      const primary = { target, headers, slot: 0 };
+      const upstream = job.backgroundRetry
+        ? await retryGeneration(routes || [primary], send, readFailure, {
+          signal, report, now, deadline: job.createdAt + retryWindowMs, backoff,
+        })
+        : routes ? await tryVertex(routes, send, readFailure, { signal, report, now, retryMs, maxAttempts: limit })
+          : await send(primary);
       if (job.state !== 'running') { upstream.destroy(); return; }
       job.upstreamStatus = upstream.statusCode;
       job.contentType = upstream.headers['content-type'] || 'application/octet-stream';
       if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
         upstream.destroy(); finish(job, '上游要求重定向，请填写最终 API 地址'); return;
       }
+      armAttempt();
       job.readyResolve();
       const source = decoded(upstream);
       for await (const data of source) {
         if (job.state !== 'running') break;
+        armAttempt();
         const chunk = Buffer.from(data);
         if (job.bytes + chunk.length > maxBytes) {
           finish(job, '返回内容超过 5 MB，已停止'); job.abort.abort(); upstream.destroy(); return;
@@ -204,7 +277,8 @@ export function createRelayServer({
         for (const listener of job.listeners) void pump(job, listener);
       }
       finish(job);
-    } catch { finish(job, '上游连接失败或生成中途断开'); }
+    } catch { finish(job, '上游连接失败或生成中途断开'); job.abort.abort(); }
+    finally { clearTimeout(attemptTimer); }
   };
   const failed = job => job.state === 'error' || job.upstreamStatus >= 400;
   const remove = job => {
@@ -266,27 +340,28 @@ export function createRelayServer({
         if (!input || input.method !== 'POST' || typeof input.body !== 'string') throw problem(400, '只接受 POST 和字符串 body');
         const headers = requestHeaders(input.headers);
         const target = await checkedTarget(input.url, lookup);
+        const backgroundRetry = input.backgroundRetry === true;
         let routes;
         if (input.vertex) {
           routes = await vertexRoutes(input, target, headers, lookup);
-          routes = routes.filter(route => !(cooldown.get(route.key) > now()));
+          if (!backgroundRetry) routes = routes.filter(route => !(cooldown.get(route.key) > now()));
           if (!routes.length) throw problem(429, '备用连接均在冷却中');
         }
         // 校验包括所有备用目标，之后同步腾位并登记，避免并发请求挤占同一位置。
         makeRoom();
-        const job = { id: randomUUID(), state: 'running', upstreamStatus: null, contentType: '', chunks: [], bytes: 0,
+        const job = { id: randomUUID(), backgroundRetry, state: 'running', upstreamStatus: null, contentType: '', chunks: [], bytes: 0,
           createdAt: now(), endedAt: null, error: null, abort: new AbortController(), listeners: new Set(), waiters: 0, host: target.url.hostname };
         job.ready = new Promise((resolve) => { job.readyResolve = resolve; });
         jobs.set(job.id, job);
         // 启动上游不依赖订阅连接；手机断开不取消此任务。
         void run(job, target, headers, input.body, routes, input.vertex?.limit);
-        json(res, 201, { id: job.id, relay: summary() }); return;
+        json(res, 201, { id: job.id, relay: summary(), backgroundRetry }); return;
       }
       const match = /^\/jobs\/([a-zA-Z0-9-]+)(\/stream)?$/.exec(path.pathname);
       const job = match && jobs.get(match[1]);
       if (!job) throw problem(404, '转发任务不存在或已过期');
       if (req.method === 'GET' && !match[2]) {
-        json(res, 200, { relay: summary(), trace: job.trace, state: job.state, upstreamStatus: job.upstreamStatus, contentType: job.contentType, bytes: job.bytes, error: job.error }); return;
+        json(res, 200, { relay: summary(), trace: job.trace, backgroundRetry: job.backgroundRetry, state: job.state, upstreamStatus: job.upstreamStatus, contentType: job.contentType, bytes: job.bytes, error: job.error }); return;
       }
       if (req.method === 'DELETE' && !match[2]) {
         finish(job, '已取消'); job.abort.abort(); json(res, 200, { state: job.state }); return;

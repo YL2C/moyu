@@ -10,6 +10,7 @@ import { documentLines, documentStatus } from './document-reader.js';
 import { renderExtraLayout } from '../extra-layout.js';
 import { recoverableOutput, stripReasoning } from '../reasoning.js';
 import { playbookOf, layoutOf, FIC_AXES } from '../extra-playbooks.js';
+import { retryStatus } from '../vertex-routes.js';
 import { cancelRelayJob } from '../relay.js';
 import { normalizeUsage, computeCost, fmtMoney, fmtTokens, recordUsage } from '../cost.js';
 import { getTemplates, getBase, buildExtraContext, chaptersOf, fixedExtraChapters, extraBlocks, SCOPES, LENGTHS, lengthOf } from '../fanwai.js';
@@ -296,7 +297,7 @@ async function renderReader(root, story, nodes, extraId) {
         else blocks.forEach((b, i) => g.append(el('p', { class: [b.includes('\n') ? 'fw' : '', live && i === blocks.length - 1 ? 'cursor' : ''].filter(Boolean).join(' ') || null }, inlineText(b, getPrefs().emphasis !== false, getPrefs().dialogueColor !== false))));
       }
     } else if (live) {
-      g.append(el('div', { class: 'thinking', style: { marginTop: '14px' }, text: v?.thinking ? '模型思考中' : '正在构思' }));
+      g.append(el('div', { class: 'thinking', style: { marginTop: '14px' }, text: st.streaming?.progress || (v?.thinking ? '模型思考中' : '正在构思') }));
     }
     content.append(g);
     if (st.recallStatus) content.append(el('div', { class: 'note', role: 'status', text: st.recallStatus }));
@@ -574,6 +575,14 @@ async function renderReader(root, story, nodes, extraId) {
       const r = await streamWithRetry(conn, {
         system: ctx.system, messages, signal: ctrl.signal, maxTokens: Number(conn.maxTokens) || Math.min(8000, Math.ceil(lengthOf(x.length)[1] * 2) + 1500),
         resumeJob, relayServer: saved?.server || '',
+        backgroundRetry: true,
+        onProgress: state => {
+          if (st.streaming?.version !== v) return;
+          const status = retryStatus(state);
+          if (st.streaming.progress === status) return;
+          st.streaming.progress = status;
+          if (!destroyed && !v.text) draw({ stick: true });
+        },
         outputBoundary,
         routeSnapshot: saved?.routes,
         onModelChange: resuming && previousText.length > base.length ? null : async next => {
@@ -593,6 +602,7 @@ async function renderReader(root, story, nodes, extraId) {
           // 后台从头重放时，追上现有文字前不回退，也不重复追加。
           if (resuming && base.length + full.length < previousText.length) return;
           v.text = base + full; v.thinking = false;
+          st.streaming.progress = '';
           if (!st.frame) st.frame = requestAnimationFrame(() => { st.frame = 0; if (!destroyed) draw({ stick: true }); });
           const now = Date.now(); if (now - lastSave > 1500) { lastSave = now; save(); }
         },
@@ -614,7 +624,7 @@ async function renderReader(root, story, nodes, extraId) {
         v.status = 'streaming'; autoResume = err.kind === 'relay_network';
         v.error = err.kind === 'relay_throttled'
           ? { ...err, hint: '请稍等再手动接回，原任务仍可取回。' }
-          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。完成后最多保留 10 分钟，满额时可能提前清理。' };
+          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。成功后最多保留 24 小时，满额时可能提前清理。' };
       } else if (err.kind === 'aborted') { v.stopped = has; v.status = has ? 'partial' : 'error'; v.error = has ? null : { message: '已停止', hint: '还没写出内容就停下了，可以点“重写”。' }; }
       else { v.status = has ? 'partial' : 'error'; v.error = err; if (!resuming) v.retryAfter = Date.now() + 10000; }
     } finally {

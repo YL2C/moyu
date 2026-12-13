@@ -648,14 +648,19 @@ async function seedRelayExtra({pending=true, versions=[]}={}) {
   return story;
 }
 let extraBoundary=false;
-function extraRelayMock(stream) {
+function extraRelayMock(stream, job = () => ({ state: 'done' })) {
   extraBoundary=false;const calls=[];
   globalThis.fetch=async(url,init={})=>{
     calls.push({url,method:init.method});
-    if(url.endsWith('/jobs')){extraBoundary=JSON.parse(JSON.parse(init.body).body).messages[0]?.content.includes('正文边界协议');return new Response(JSON.stringify({id:'extra-task'}),{status:201});}
+    if(url.endsWith('/jobs')){
+      const payload = JSON.parse(init.body);
+      calls.at(-1).backgroundRetry = payload.backgroundRetry;
+      extraBoundary = JSON.parse(payload.body).messages[0]?.content.includes('正文边界协议');
+      return Response.json({ id:'extra-task', backgroundRetry: payload.backgroundRetry === true }, { status: 201 });
+    }
     if(init.method==='DELETE')return new Response('{}');
     if(url.includes('/stream?'))return stream(init,calls);
-    return new Response(JSON.stringify({state:'done'}));
+    return Response.json(job());
   };
   return calls;
 }
@@ -668,18 +673,24 @@ function extraSSE(text,{signal,hang=false}={}) {
 
 test('番外先保存后台任务，断线后重进自动接回；不重建任务、不依赖原连接密钥',async()=>{
   const story=await seedRelayExtra();let fail=true;
+  const retry = () => fail ? {
+    backgroundRetry: true, state: 'running', upstreamStatus: null,
+    trace: { attempts: [{ slot: 0, status: 503 }], count: 4, waitUntil: Date.now() + 60_000 },
+  } : { backgroundRetry: true, state: 'done' };
   const calls=extraRelayMock(async()=>{
     const saved=(await db.get('extras','relay-extra')).versions[0];
     assert.equal(saved.relayJob,'extra-task');assert.equal(saved.relayContext.connection.model,'test');
     assert.ok(!JSON.stringify(saved.relayContext).includes('virtual-key'));
-    if(fail)throw new TypeError('offline');return extraSSE('重新接回的完整日记。');
-  });
+    return extraSSE('重新接回的完整日记。');
+  }, retry);
   let dispose=await extras.render(root,{id:story.id,extraId:'relay-extra'});
   try{
-    await wait(()=>!dispose.busy()&&button('接回后台生成'));
+    await wait(()=>root.textContent.includes('秒后自动重试'));
+    assert.equal(calls.find(c=>c.method==='POST').backgroundRetry,true);
+    assert.ok(!calls.some(c=>c.url.includes('/stream?')));
     assert.equal(button('重新生成一个版本'),undefined);
     assert.equal(((await db.kvGet('usageLog',[]))||[]).length,0);
-    dispose();root.replaceChildren();fail=false;
+    dispose();await wait(()=>!dispose.busy());root.replaceChildren();fail=false;
     await db.del('connections','qa-conn');
     dispose=await extras.render(root,{id:story.id,extraId:'relay-extra'});
     await wait(()=>!dispose.busy());

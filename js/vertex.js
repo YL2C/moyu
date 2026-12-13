@@ -39,11 +39,11 @@ async function importKey(pem) {
 const tokens = new Map(); // client_email|key id → { token, exp }
 
 /** 拿访问令牌（有效期内复用，快过期时重新换） */
-export async function getAccessToken(sa, signal) {
+export async function getAccessToken(sa, signal, minLifetime = 120) {
   const k = sa.client_email + '|' + (sa.private_key_id || '');
   const hit = tokens.get(k);
   const now = Math.floor(Date.now() / 1000);
-  if (hit && hit.exp - 120 > now) return hit.token;
+  if (hit && hit.exp - minLifetime > now) return hit.token;
   const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
   const head = b64url(utf8(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: sa.private_key_id })));
   const claims = b64url(utf8(JSON.stringify({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud: tokenUri, iat: now, exp: now + 3600 })));
@@ -84,9 +84,9 @@ export function vertexBaseUrl(sa, region) {
 }
 
 /** 把 Vertex 连接换成一条可以直接用的 OpenAI 兼容连接 */
-export async function resolveVertex(conn, signal) {
+export async function resolveVertex(conn, signal, minLifetime) {
   const sa = parseServiceAccount(conn.apiKey);
-  const token = await getAccessToken(sa, signal);
+  const token = await getAccessToken(sa, signal, minLifetime);
   const m = String(conn.model || '').trim();
   return { ...conn, format: 'openai', baseUrl: vertexBaseUrl(sa, conn.region), apiKey: token, model: m.includes('/') ? m : 'google/' + m };
 }

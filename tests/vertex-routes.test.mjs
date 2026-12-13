@@ -173,7 +173,7 @@ test('真实本地 relay 对接前端，离开后后台换线路，重新订阅�
   await assert.rejects(streamWithRetry({ model: a.model, format: 'vertex' }, recovery), e => {
     assert.equal(e.status, 429);
     assert.ok(e.exhausted);
-    assert.match(e.diagnostic, /personal.74.*Relay 1.0.2.*carbon.*A 429 → B 429 → C 429.*运行 0.*缓存 1/);
+    assert.match(e.diagnostic, /personal.75.*Relay 1.0.3.*carbon.*A 429 → B 429 → C 429.*运行 0.*缓存 1/);
     assert.doesNotMatch(e.diagnostic, /first|second|projects|short-|example.test/);
     return true;
   });

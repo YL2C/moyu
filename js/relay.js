@@ -1,7 +1,7 @@
 import { db } from './db.js';
 
 const HINT = '检查设置里的服务器地址和口令；也可以在连接里关掉“经服务器转发”改直连。';
-const EXPIRED_HINT = '转发结果最多保留 10 分钟，缓存满时旧结果可能提前清理。已收到的文字已保留，可以续写或重新生成。';
+const EXPIRED_HINT = '成功结果最多保留 24 小时，失败或取消保留 30 分钟。缓存满时旧结果可能提前清理。已收到的文字已保留，可以续写或重新生成。';
 export class RelayError extends Error {
   constructor(kind, message, { hint = HINT, status = 0 } = {}) { super(message); this.kind = kind; this.hint = hint; this.status = status; }
 }
@@ -59,7 +59,22 @@ export async function cancelRelayJob(id, server) {
 }
 
 /** 返回 fetch 形状的 Response；重放从 0 开始，继续复用原有模型解析器。 */
-export async function relayFetch(url, init, { config, resumeJob = null, relayServer = '', onJob = () => {}, onSubmit = () => {}, vertex, onReport, watchProgress = false } = {}) {
+function waitForStatus(signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, 3000);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+export async function relayFetch(url, init, { config, resumeJob = null, relayServer = '', onJob = () => {}, onSubmit = () => {}, vertex, backgroundRetry = false, onReport, onWaiting, watchProgress = false } = {}) {
   config ||= await getRelay();
   if (!config.on || !config.url || !config.token) throw new RelayError('relay_config', '请先在设置里启用服务器转发');
   if (relayServer && relayUrl(config.url) !== relayUrl(relayServer)) throw new RelayError('relay_config', '这一章在另一台转发服务器上，请恢复原来的服务器设置后接回');
@@ -91,11 +106,12 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
     return job;
   };
   try {
+    let polling = false;
     if (!id) {
       onSubmit();
       // 创建请求发出后须先拿到编号，才能在用户恰好点停止时取消服务器上的任务。
       const res = await call(config, '/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body, vertex }),
+        body: JSON.stringify({ url, method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body, vertex, ...(backgroundRetry && { backgroundRetry: true }) }),
         signal: AbortSignal.timeout(30_000) });
       if (!res.ok) {
         const error = await res.json().catch(() => ({}));
@@ -111,6 +127,7 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
       const created = await res.json();
       onReport?.(null, created.relay);
       id = created.id;
+      polling = created.backgroundRetry === true;
       if (typeof id !== 'string' || !id) throw new RelayError('relay_network', '转发服务器没有返回任务编号');
       if (signal?.aborted) {
         onAbort();
@@ -119,7 +136,17 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
       try { await onJob(id, relayUrl(config.url)); } catch (e) { cancelJob(); throw e; }
       if (signal?.aborted) { onAbort(); signal.throwIfAborted(); }
     }
-    // 只在等待首个上游响应时查询进度。接回、轮询都不会创建新任务。
+    // 新版任务用短请求等候上游，避免长退避时被反向代理切断。
+    if (polling || resumeJob && backgroundRetry) {
+      let job = await state();
+      polling = job.backgroundRetry === true;
+      while (polling && job.state === 'running' && !job.upstreamStatus) {
+        onWaiting?.();
+        await waitForStatus(signal);
+        job = await state();
+      }
+    }
+    // 旧版只在等待首个上游响应时查询进度。接回、轮询都不会创建新任务。
     let poll;
     let waiting = true;
     const progress = async () => {
@@ -131,7 +158,7 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
       } catch { /* 进度查询失败不影响原订阅 */ }
       if (waiting && !signal?.aborted) poll = setTimeout(progress, 2000);
     };
-    if (watchProgress) poll = setTimeout(progress, 1500);
+    if (watchProgress && !polling) poll = setTimeout(progress, 1500);
     let res;
     try {
       res = await call(config, '/jobs/' + encodeURIComponent(id) + '/stream?from=0', { signal });
@@ -150,12 +177,12 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
     if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已无法取回', { status: 404, hint: EXPIRED_HINT });
     if (res.status === 429) throw new RelayError('relay_throttled', '转发服务器暂时限制接回', { status: 429 });
     if (!res.ok) throw new RelayError('relay_network', '连不上转发服务器的生成任务', { status: res.status });
-    if (res.headers.get('X-Job-State') === 'error') {
+    const status = Number(res.headers.get('X-Upstream-Status'));
+    if (res.headers.get('X-Job-State') === 'error' && (status < 200 || status >= 300)) {
       const job = await state();
       await res.body?.cancel();
       throw new RelayError('relay_job', job.error || '后台生成失败', { hint: '已收到的部分会保留，可以续写或重试。' });
     }
-    const status = Number(res.headers.get('X-Upstream-Status'));
     if (!Number.isInteger(status) || status < 200 || status > 599) throw new RelayError('relay_network', '转发服务器返回的状态不正确');
     reader = res.body.getReader();
     const stream = new ReadableStream({

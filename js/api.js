@@ -375,16 +375,17 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, onProgress, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, onProgress, backgroundRetry = false, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
   if (!resumeJob) checkConn(conn);
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
   if (requestStats) requestStats.viaRelay = viaRelay;
+  if (backgroundRetry && viaRelay) idleMs = Math.max(idleMs, 310_000);
   let routes;
   if (!resumeJob) {
     if (vertex && requestStats?.enableVertex) {
-      try { routes = await prepareRoutes(conn, signal); }
+      try { routes = await prepareRoutes(conn, signal, viaRelay && backgroundRetry); }
       catch (error) {
         if (signal?.aborted) throw new ApiError('aborted', '已停止');
         throw new ApiError('auth', error.message, { hint: error.hint });
@@ -423,6 +424,8 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
       const plan = routed ? { slot: routes[0].slot, limit,
         backups: routes.slice(1).map(({ slot, url, token }) => ({ slot, url, token })) } : undefined;
       return relayFetch(target, init, { config, ...relayOptions, onSubmit, vertex: plan, onReport: report,
+        backgroundRetry: backgroundRetry && type === 'generation',
+        onWaiting: () => arm(firstByteMs),
         watchProgress: !!onProgress && (routed || !!resumeJob && vertex) });
     }
     if (routed) return directVertex(routes, init, onSubmit, report, limit);
@@ -437,7 +440,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
     const target = vertex ? vertexCacheTarget(url, conn.model) : null;
     if (target) {
       cacheMode = 'vertex-implicit';
-      if (conn.promptCache === true && !(routes?.length > 1) && (!requestStats || requestStats.posts === 0)) {
+      if (conn.promptCache === true && !(backgroundRetry && viaRelay) && !(routes?.length > 1) && (!requestStats || requestStats.posts === 0)) {
         let cacheLimit;
         const acquired = await acquireVertexCache(target, {
           prefix: cachePrefix, scope: cacheScope, signal: ctrl.signal,
@@ -520,6 +523,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
   }
 
   try {
+    arm(idleMs);
     if (!res.ok) {
       const raw = await res.text();
       throw httpError(res.status, raw, url);
@@ -647,7 +651,7 @@ export function holdStoryJob(id) {
   if (detachedStoryJobs.has(id)) return;
   let release;
   const done = new Promise((resolve) => { release = resolve; });
-  const timer = setTimeout(() => releaseStoryJob(id), 15 * 60 * 1000);
+  const timer = setTimeout(() => releaseStoryJob(id), 31 * 60 * 1000);
   detachedStoryJobs.set(id, { done, release, timer });
 }
 
@@ -689,7 +693,7 @@ export function streamWithRetry(conn, opts, settings = {}) {
     try {
       return await runRequest(conn, opts, settings);
     } catch (error) {
-      if (!error.exhausted || !opts.onModelChange || opts.signal?.aborted) throw error;
+      if (!error.exhausted || conn?.format !== 'vertex' || !opts.onModelChange || opts.signal?.aborted) throw error;
       const alternative = await chooseAnotherModel(conn, opts.signal);
       if (opts.signal?.aborted) throw new ApiError('aborted', '已停止');
       if (!alternative) throw error;
@@ -732,7 +736,7 @@ async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnP
           onConnPatch({ usageOpt: false });
           if (available && allowCompatibilityRetry && !(stats.attempts?.length > 1)) continue;
         }
-        if (stats.enableVertex || !available || retries < 1 || !transientErrors.has(error.kind)) throw error;
+        if (stats.enableVertex || stats.retryEnded || !available || retries < 1 || !transientErrors.has(error.kind)) throw error;
         onRetry(error, 1);
         await retryDelay(opts.signal);
       }
@@ -746,7 +750,8 @@ async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnP
         if (error.hint?.includes(error.url)) error.hint = '请核对 Vertex 项目、模型名和地区。';
         error.url = '';
       }
-      error.exhausted = stats.exhausted && error.status === 429 && !error.receivedOutput && !error.partial;
+      error.exhausted = stats.exhausted && (error.status === 429 || stats.retryEnded && error.status >= 500) && !error.receivedOutput && !error.partial;
+      if (stats.retryEnded) error.message = '后台自动重试已结束，上游仍暂不可用';
       if (stats.hard) error.message = '请检查 Vertex 项目配额和计费状态';
     }
     throw error;

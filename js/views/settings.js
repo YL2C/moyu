@@ -215,7 +215,7 @@ export async function render(root, { section }) {
         el('div', { class: 'field' }, el('label', { text: '转发口令' }), relayToken),
         el('div', { class: 'field' }, el('label', { text: '服务器地区' }), relayRegion),
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '启用服务器转发'), el('label', { class: 'switch' }, relayOn, el('span'))),
-        el('div', { class: 'hint', text: '切走或关掉网页后，正文仍可在服务器生成；完成后保留 10 分钟。普通备份不带口令。大陆服务器建议只转发国内可访问的中转站。' }),
+        el('div', { class: 'hint', text: '切走或关掉网页后，正文和番外仍可在服务器生成。成功后最多保留 24 小时。普通备份不带口令。大陆服务器建议只转发国内可访问的中转站。' }),
         el('div', { class: 'row' }, relayTest, el('button', { class: 'btn primary', onclick: async () => {
           try { await saveRelay(readRelay()); relayResult.textContent = '已保存。每个连接可以单独开关转发。'; toast('转发设置已保存'); }
           catch (e) { relayResult.textContent = e.message; }
@@ -573,7 +573,7 @@ export async function render(root, { section }) {
     regionField.append(vertexUrl);
     const backupFields = el('div', { class: 'field' },
       el('label', { text: '同模型备用连接' }),
-      el('div', { class: 'hint', text: '主连接为 A。遇到 429 按顺序切换，跳过冷却中的连接，含主连接最多尝试 3 次。经转发时会一并发送候选连接的临时令牌。多条线路可用时仅用隐式缓存。' }));
+      el('div', { class: 'hint', text: '主连接为 A。正文和番外经新版转发时，遇到临时 429 或 5xx 会按顺序轮换，最多重试 25 分钟。直连跳过冷却中的连接，含主连接最多尝试 3 次。经转发时会一并发送候选连接的临时令牌。后台长效重试使用隐式缓存。' }));
     const backups = ['① B', '② C', '③ D'].map(label => {
       const select = el('select', { 'aria-label': '备用 ' + label });
       backupFields.append(el('div', { class: 'field' }, el('label', { text: '备用 ' + label }), select));
