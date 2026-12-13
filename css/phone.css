@@ -1,0 +1,185 @@
+/* Phone inherits the app's visual viewport. All styles are local to its route. */
+#app[data-phone-mode] > .moyu-phone-host {
+  inline-size: 100%;
+  display: flex;
+  justify-content: center;
+  background: #1b2633;
+}
+
+.moyu-phone-root {
+  --phone-ink: #152634;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 430px);
+  height: 100%;
+  overflow: hidden;
+  color: #fff;
+  background: #536d77;
+  font: 15px/1.45 system-ui, sans-serif;
+}
+
+.moyu-phone-root .moyu-phone-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #637e88 url('../assets/phone/wallpaper.jpg') center / cover no-repeat;
+}
+
+.moyu-phone-root .moyu-phone-chrome {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: max(8px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 6px max(14px, env(safe-area-inset-left));
+  background: linear-gradient(#111c2ccc, #111c2c00);
+}
+
+.moyu-phone-root button {
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.moyu-phone-root svg { width: 20px; height: 20px; }
+
+.moyu-phone-root .moyu-phone-back {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  background: #162538b8;
+  padding: 0 12px 0 6px;
+  border-radius: 24px;
+}
+
+.moyu-phone-root .moyu-phone-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 5px #131c29;
+}
+
+.moyu-phone-root .moyu-phone-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.moyu-phone-root .moyu-phone-desktop {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 0 max(16px, env(safe-area-inset-right))
+    calc(18px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+.moyu-phone-root .moyu-phone-clock-stack {
+  text-align: center;
+  margin-block: clamp(12px, 7vh, 68px) auto;
+  text-shadow: 0 1px 8px #15252c, 0 2px 25px #15252c;
+}
+
+.moyu-phone-root .moyu-phone-clock {
+  display: block;
+  font-size: clamp(3rem, 16vw, 5.3rem);
+  font-weight: 400;
+  line-height: 1.04;
+  font-variant-numeric: tabular-nums;
+}
+.moyu-phone-root .moyu-phone-date { margin-top: 8px; font-size: 1rem; }
+.moyu-phone-root .moyu-phone-space { margin-top: 10px; overflow-wrap: anywhere; }
+
+.moyu-phone-root .moyu-phone-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: start;
+  gap: 4px;
+  background: #182d40b3;
+  backdrop-filter: blur(18px);
+  padding: 10px 4px;
+  border: 1px solid #ffffff38;
+  border-radius: 24px;
+}
+
+.moyu-phone-root .moyu-phone-app {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  padding: 3px 0;
+  min-width: 0;
+  background: none;
+  border: 0;
+  font-size: 12px;
+  text-shadow: 0 1px 2px #102232;
+}
+
+.moyu-phone-root .moyu-phone-app-icon {
+  display: grid;
+  place-items: center;
+  width: min(100%, 59px);
+  aspect-ratio: 1;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #fbf9f5;
+  box-shadow: 0 3px 10px #11273844;
+}
+.moyu-phone-root .moyu-phone-app-icon img { width: 100%; height: 100%; object-fit: cover; }
+.moyu-phone-root .moyu-phone-app-icon[data-app="rednote"] { color: white; background: #cf4458; }
+.moyu-phone-root .moyu-phone-app-icon[data-app="rednote"] svg { width: 30px; height: 30px; }
+
+.moyu-phone-root .moyu-phone-panel,
+.moyu-phone-root .moyu-phone-unavailable {
+  flex: 1;
+  color: var(--phone-ink);
+  background: #f6f8fa;
+}
+.moyu-phone-root .moyu-phone-panel header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid #d7e0e8;
+  padding: 6px 12px;
+}
+.moyu-phone-root .moyu-phone-panel h1 { font-size: 1.1rem; margin: 0; }
+.moyu-phone-root .moyu-phone-panel-body,
+.moyu-phone-root .moyu-phone-unavailable { padding: 16px; }
+.moyu-phone-root .moyu-phone-panel-body { display: grid; gap: 12px; }
+.moyu-phone-root .moyu-phone-panel-body label { display: grid; gap: 6px; }
+.moyu-phone-root .moyu-phone-panel input,
+.moyu-phone-root .moyu-phone-panel button,
+.moyu-phone-root .moyu-phone-unavailable button {
+  min-height: 44px;
+  min-width: 0;
+  border: 1px solid #b9c7d3;
+  background: #fff;
+  color: var(--phone-ink);
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 16px;
+}
+.moyu-phone-root .moyu-phone-home {
+  flex: 0 0 auto;
+  width: 100%;
+  border: 0;
+  background: #f6f8fa;
+  padding: 12px 0 calc(10px + env(safe-area-inset-bottom));
+}
+.moyu-phone-root .moyu-phone-home::before {
+  content: '';
+  display: block;
+  width: 80px;
+  height: 4px;
+  border-radius: 999px;
+  margin: auto;
+  background: #334353;
+}
+.moyu-phone-root .moyu-phone-home[hidden] { display: none; }

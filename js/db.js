@@ -6,7 +6,10 @@ import { DB_NAME } from './personal.js';
 import { BACKUP_STORES, BACKUP_META, BACKUP_QUEUE, upgradeBackup, backupChanged, queueChange, trackBackup, CHAT_THREAD, CHAT_TURN, isChatBackupKey, queueChatChange, portableChatValue } from './backup-store.js';
 import { LONG_TERM_KEYS, mergeLongTermRecords } from './long-term-memory-data.js';
 
+import { isPhoneKey, isPhoneTaskKey, PHONE_PREFIX } from './phone/model.js';
+
 const DB_VER = 3;
+const PHONE_MEDIA_CONFIG = 'phoneMediaConfig';
 export const CHAT_ORGANIZE_JOB = 'local.chatOrganizeJob';
 export const SCHEMA = 1; // 存档格式版本，以后升级格式时据此迁移
 
@@ -251,6 +254,27 @@ export const db = {
       request.onerror = () => reject(request.error);
     })));
   },
+  async kvPrefixPage(prefix, { cursor = null, limit = 50 } = {}) {
+    if (typeof prefix !== 'string' || !prefix || cursor !== null && !cursor.startsWith(prefix) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('存储分页参数无效');
+    const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    const database = await open();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction('kv', 'readonly');
+      const scan = tx.objectStore('kv').openCursor(IDBKeyRange.bound(cursor ?? prefix, end, cursor !== null, true));
+      const items = [];
+      let nextCursor = null;
+      scan.onsuccess = () => {
+        const row = scan.result;
+        if (!row || !row.key.startsWith(prefix)) return;
+        if (items.length === limit) { nextCursor = items.at(-1)[0]; return; }
+        items.push([row.key, row.value]);
+        row.continue();
+      };
+      tx.oncomplete = () => resolve({ items, nextCursor });
+      tx.onabort = () => reject(tx.error || new Error('读取存储分页失败'));
+    });
+  },
   // 同一个事务内读改写多个键（记账去重），避免重放或多页并发重复累加。
   async kvUpdate(keys, update) {
     try {
@@ -276,7 +300,7 @@ export const db = {
           };
         }
         tx.oncomplete = () => { resolve(result); backupChanged(); };
-        tx.onerror = () => reject(tx.error);
+        // Wait for the transaction rollback and preserve the original synchronous error.
         tx.onabort = () => reject(failure || tx.error || new Error('事务被中止'));
       }));
     } catch (e) { reportWriteError(e); throw e; }
@@ -293,14 +317,14 @@ export async function readMigrationDatabase() {
     const keys = tx.objectStore('kv').getAllKeys();
     tx.oncomplete = () => {
       const stores = Object.fromEntries(requests.map(([name, request]) => [name, request.result]));
-      stores.kv = keys.result.flatMap((key, index) => key === CHAT_ORGANIZE_JOB ? [] : [[key, stores.kv[index]]]);
+      stores.kv = keys.result.flatMap((key, index) => key === CHAT_ORGANIZE_JOB || isPhoneTaskKey(key) ? [] : [[key, stores.kv[index]]]);
       resolve(stores);
     };
     tx.onabort = () => reject(tx.error || new Error('读取本地存档失败'));
   });
 }
 
-export async function replaceMigrationDatabase(stores, { mergeLongTermMemory = false } = {}) {
+export async function replaceMigrationDatabase(stores, { mergeLongTermMemory = false, replacePhone = false } = {}) {
   const database = await open();
   return new Promise((resolve, reject) => {
     const tx = database.transaction([...MIGRATION_STORES, BACKUP_META, BACKUP_QUEUE], 'readwrite');
@@ -328,6 +352,14 @@ export async function replaceMigrationDatabase(stores, { mergeLongTermMemory = f
         if (name === 'kv') {
           const previous = store.getAllKeys();
           previous.onsuccess = () => queueChatReplacement(tx, previous.result, stores.kv);
+          if (!replacePhone) {
+            const range = globalThis.IDBKeyRange?.bound(PHONE_PREFIX, 'phone.v1/', false, true);
+            const keys = store.getAllKeys(range);
+            const values = store.getAll(range);
+            values.onsuccess = () => {
+              for (const [index, key] of keys.result.entries()) if (isPhoneKey(key)) store.put(values.result[index], key);
+            };
+          }
           if (mergeLongTermMemory) {
             const incoming = new Map(stores.kv);
             const reads = LONG_TERM_KEYS.map(key => [key, store.get(key)]);
@@ -347,7 +379,7 @@ export async function replaceMigrationDatabase(stores, { mergeLongTermMemory = f
         }
         store.clear();
         if (name === 'kv') {
-          for (const [key, value] of stores.kv) store.add(value, key);
+          for (const [key, value] of stores.kv) if (!isPhoneTaskKey(key) && (replacePhone || !isPhoneKey(key))) store.add(value, key);
         } else {
           for (const value of stores[name]) store.add(value);
         }
@@ -626,4 +658,11 @@ export async function restoreChatBackup(archive, { replace = false } = {}) {
 export const vaultLocal = {
   get: () => run(BACKUP_META, 'readonly', store => store.get('encryptedBackup')),
   put: value => run(BACKUP_META, 'readwrite', store => store.put(value, 'encryptedBackup')),
+};
+
+// Device-only credentials. BACKUP_META is never exported as migration data.
+export const phoneMediaLocal = {
+  get: () => run(BACKUP_META, 'readonly', store => store.get(PHONE_MEDIA_CONFIG)),
+  put: value => run(BACKUP_META, 'readwrite', store => value == null
+    ? store.delete(PHONE_MEDIA_CONFIG) : store.put(value, PHONE_MEDIA_CONFIG)),
 };

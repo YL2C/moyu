@@ -1,0 +1,188 @@
+// phone.v1 permanent key grammar. Segments use percent encoding, including dots.
+// meta | host.free | host.story.<story> | space.<space>
+// contact.<space>.<id> | thread.<space>.<id>
+// message.<space>.<thread>.<time16>.<id> | post.<space>.<time16>.<id>
+// index.message.<space>.<id> | index.post.<space>.<id>
+export const PHONE_PREFIX = 'phone.v1.';
+export const PHONE_META = PHONE_PREFIX + 'meta';
+export const isPhoneKey = key => typeof key === 'string' && key.startsWith(PHONE_PREFIX);
+export const isPhoneTaskKey = key => typeof key === 'string' && key.startsWith('background.phone.');
+export const assetPattern = /^[a-f0-9]{48}$/;
+const id = value => {
+  if (typeof value !== 'string' || !value || value.length > 256) throw new Error('Phone 编号无效');
+  return value;
+};
+const segment = value => encodeURIComponent(id(value)).replaceAll('.', '%2E');
+const time = value => {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Phone 时间无效');
+  return value;
+};
+const timeKey = value => String(time(value)).padStart(16, '0');
+const memberKinds = ['contact', 'thread', 'message', 'post'];
+export const hostKey = host => PHONE_PREFIX + (host === null ? 'host.free' : 'host.story.' + segment(host));
+export const identityKey = value => PHONE_PREFIX + 'space.' + segment(value);
+export function recordPrefix(kind, spaceId, threadId) {
+  if (!memberKinds.includes(kind)) throw new Error('Phone 记录类型不正确');
+  const prefix = PHONE_PREFIX + kind + '.' + segment(spaceId) + '.';
+  return kind === 'message' ? prefix + segment(threadId) + '.' : prefix;
+}
+export function recordKey(kind, value) {
+  if (kind === 'space') return identityKey(value.id);
+  const prefix = recordPrefix(kind, value.spaceId, value.threadId);
+  return prefix + (kind === 'message' || kind === 'post' ? timeKey(value.createdAt) + '.' : '') + segment(value.id);
+}
+export function indexKey(kind, value) {
+  if (!['message', 'post'].includes(kind)) throw new Error('Phone 记录类型无索引');
+  return PHONE_PREFIX + 'index.' + kind + '.' + segment(value.spaceId) + '.' + segment(value.id);
+}
+
+const oneOf = (value, options) => {
+  if (!options.includes(value)) throw new Error('Phone 字段取值无效');
+  return value;
+};
+const nullable = (value, check) => value == null ? null : check(value);
+const asset = value => {
+  if (typeof value !== 'string' || !assetPattern.test(value)) throw new Error('Phone 图片编号无效');
+  return value;
+};
+const text = (value, max = 24000) => {
+  if (typeof value !== 'string' || value.length > max) throw new Error('Phone 文本字段无效');
+  return value;
+};
+function object(value) {
+  if (value && Object.getPrototypeOf(value) === Object.prototype) return value;
+  throw new Error('Phone 对象格式无效');
+}
+function array(value, convert, limit = 500) {
+  if (!Array.isArray(value) || value.length > limit) throw new Error('Phone 列表无效');
+  return value.map(convert);
+}
+const names = (value = {}) => Object.fromEntries(Object.entries(object(value)).map(([key, name]) => [id(key), text(name, 256)]));
+function binding(value) {
+  const { sourceStoryId, sourceEntityId, sourceCutoffNodeId, sourceHeadIdAtFreeze, sourceCutoffTurn,
+    sourceCutoffCreatedAt, snapshotRef, mappings } = object(value);
+  return { sourceStoryId: id(sourceStoryId), sourceEntityId: id(sourceEntityId),
+    sourceCutoffNodeId: id(sourceCutoffNodeId), sourceHeadIdAtFreeze: id(sourceHeadIdAtFreeze),
+    sourceCutoffTurn: time(sourceCutoffTurn), sourceCutoffCreatedAt: nullable(sourceCutoffCreatedAt, time),
+    snapshotRef: nullable(snapshotRef, id), mappings: names(mappings) };
+}
+function media({ type, description, ratio, assetId, generationStatus }) {
+  if (ratio != null && (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio <= 0)) throw new Error('Phone 图片比例无效');
+  return { type: text(type, 64), description: text(description ?? ''), ratio: ratio ?? null,
+    assetId: nullable(assetId, asset), generationStatus: nullable(generationStatus, status => text(status, 64)) };
+}
+const mediaList = value => array(value ?? [], media, 20);
+function comment({ id: commentId, author, text: body, createdAt, replyToId }) {
+  return { id: id(commentId), author: id(author), text: text(body), createdAt: time(createdAt), replyToId: nullable(replyToId, id) };
+}
+function postDetails(platform, value) {
+  const details = object(value ?? {});
+  if (platform === 'moments') return { visibility: details.visibility === 'selected'
+    ? 'selected' : oneOf(details.visibility ?? 'all', ['all', 'private']),
+    location: nullable(details.location, text), visibleContactIds: array(details.visibleContactIds ?? [], id) };
+  if (platform === 'weibo') return { reposts: time(details.reposts ?? 0), topics: array(details.topics ?? [], t => text(t, 160)),
+    verified: details.verified === true, hotRank: nullable(details.hotRank, time) };
+  return { title: text(details.title ?? '', 256), tags: array(details.tags ?? [], t => text(t, 160)),
+    gallery: mediaList(details.gallery), collectCount: time(details.collectCount ?? 0) };
+}
+
+export function normalizePhoneRecord(kind, value) {
+  object(value);
+  if (value.schemaVersion !== 1) throw new Error('不支持此 Phone 数据版本');
+  const common = { schemaVersion: 1, id: id(value.id) };
+  if (kind === 'space') {
+    const prefs = object(value.prefs ?? {});
+    return { ...common, hostStoryId: nullable(value.hostStoryId, id), phoneIdentityId: id(value.phoneIdentityId),
+      wallpaperAssetId: nullable(value.wallpaperAssetId, asset),
+      timelineMode: oneOf(value.timelineMode ?? 'story', ['story', 'realtime']),
+      prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }) },
+      createdAt: time(value.createdAt), updatedAt: time(value.updatedAt) };
+  }
+  const spaceId = id(value.spaceId);
+  if (kind === 'contact') {
+    const sourceType = oneOf(value.sourceType, ['card', 'protagonist', 'custom']);
+    const sourceStoryId = sourceType === 'custom' ? nullable(value.sourceStoryId, id) : id(value.sourceStoryId);
+    const sourceEntityId = sourceType === 'protagonist' ? oneOf(value.sourceEntityId, ['protagonist'])
+      : sourceType === 'card' ? id(value.sourceEntityId) : nullable(value.sourceEntityId, id);
+    const sourceBinding = nullable(value.sourceBinding, binding);
+    if (sourceBinding && (sourceBinding.sourceStoryId !== sourceStoryId || sourceBinding.sourceEntityId !== sourceEntityId))
+      throw new Error('Phone 联系人来源与冻结引用不一致');
+    return { ...common, spaceId, displayName: text(value.displayName, 256), avatarAssetId: nullable(value.avatarAssetId, asset),
+      sourceStoryId, sourceType, sourceEntityId, sourceBinding, nameMappings: names(value.nameMappings),
+      relationMode: oneOf(value.relationMode ?? 'story', ['story', 'stranger', 'custom']),
+      relationNote: text(value.relationNote ?? ''), roleConnectionId: nullable(value.roleConnectionId, id) };
+  }
+  if (kind === 'thread') {
+    const type = oneOf(value.type, ['private', 'group']);
+    const memberIds = array(value.memberIds, id);
+    const ownerIdentityId = id(value.ownerIdentityId);
+    if (new Set(memberIds).size !== memberIds.length || !memberIds.includes(ownerIdentityId) ||
+        memberIds.length < 2 || type === 'private' && memberIds.length !== 2)
+      throw new Error('Phone 会话成员或所属身份无效');
+    return { ...common, spaceId, type, memberIds, ownerIdentityId, title: text(value.title ?? '', 256),
+      lastMessageId: nullable(value.lastMessageId, id), lastMessageAt: nullable(value.lastMessageAt, time),
+      unreadCount: time(value.unreadCount ?? 0), roleConnectionId: nullable(value.roleConnectionId, id) };
+  }
+  if (kind === 'message') {
+    const trigger = value.triggerMeta == null ? null : object(value.triggerMeta);
+    return { ...common, spaceId, threadId: id(value.threadId), senderId: id(value.senderId),
+      direction: oneOf(value.direction, ['incoming', 'outgoing', 'system']),
+      narrativeTime: nullable(value.narrativeTime, t => text(t, 256)), createdAt: time(value.createdAt),
+      type: text(value.type, 64), text: text(value.text ?? ''), replyToId: nullable(value.replyToId, id),
+      media: mediaList(value.media), status: text(value.status, 64),
+      origin: oneOf(value.origin, ['user', 'reply', 'proactive', 'system']),
+      ...(trigger && { triggerMeta: { triggerId: nullable(trigger.triggerId, id), anchorNodeId: nullable(trigger.anchorNodeId, id) } }) };
+  }
+  if (kind === 'post') {
+    const platform = oneOf(value.platform, ['moments', 'weibo', 'rednote']);
+    return { ...common, spaceId, platform, author: id(value.author), text: text(value.text ?? ''),
+      media: mediaList(value.media), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
+      comments: array(value.comments ?? [], comment), ...postDetails(platform, value) };
+  }
+  throw new Error('Phone 记录类型不正确');
+}
+
+export function portablePhoneRows(entries) {
+  const rows = new Map(entries.filter(([key]) => isPhoneKey(key)));
+  if (rows.has(PHONE_META) && rows.get(PHONE_META)?.schemaVersion !== 1) throw new Error('Phone 存档版本不正确');
+  const clean = new Map(rows.has(PHONE_META) ? [[PHONE_META, { schemaVersion: 1 }]] : []);
+  for (const [key, value] of rows) {
+    const kind = key.slice(PHONE_PREFIX.length).split('.')[0];
+    if (kind === 'meta' || kind === 'host' || kind === 'index') continue;
+    const record = normalizePhoneRecord(kind, value);
+    if (key !== recordKey(kind, record)) throw new Error('Phone 存档键不匹配');
+    clean.set(key, record);
+    if (kind === 'space') {
+      const host = hostKey(record.hostStoryId);
+      if (clean.has(host)) throw new Error('Phone 宿主空间重复');
+      clean.set(host, record.id);
+    }
+    if (kind === 'message' || kind === 'post') {
+      const index = indexKey(kind, record);
+      if (clean.has(index)) throw new Error('Phone 记录编号重复');
+      clean.set(index, key);
+    }
+  }
+  for (const [key, record] of clean) {
+    const kind = key.slice(PHONE_PREFIX.length).split('.')[0];
+    if (kind === 'space' && !clean.has(recordKey('contact', { spaceId: record.id, id: record.phoneIdentityId })))
+      throw new Error('Phone 空间身份缺失');
+    if (!memberKinds.includes(kind)) continue;
+    if (!clean.has(identityKey(record.spaceId))) throw new Error('Phone 记录空间缺失');
+    const contact = id => clean.has(recordKey('contact', { spaceId: record.spaceId, id }));
+    const message = id => clean.get(clean.get(indexKey('message', { spaceId: record.spaceId, id })));
+    if (kind === 'thread' && (record.memberIds.some(id => !contact(id)) ||
+        (record.lastMessageId ? message(record.lastMessageId)?.threadId !== record.id ||
+          message(record.lastMessageId)?.createdAt !== record.lastMessageAt : record.lastMessageAt !== null)))
+      throw new Error('Phone 会话引用无效');
+    if (kind === 'message') {
+      const thread = clean.get(recordKey('thread', { spaceId: record.spaceId, id: record.threadId }));
+      if (!thread?.memberIds.includes(record.senderId) || !contact(record.senderId) ||
+          record.replyToId && message(record.replyToId)?.threadId !== record.threadId)
+        throw new Error('Phone 消息引用无效');
+    }
+    if (kind === 'post' && [record.author, ...record.likes, ...record.comments.map(row => row.author),
+      ...(record.visibleContactIds ?? [])].some(id => !contact(id))) throw new Error('Phone 帖子引用无效');
+  }
+  return [...clean];
+}

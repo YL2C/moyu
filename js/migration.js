@@ -1,3 +1,4 @@
+import { isPhoneKey, isPhoneTaskKey, PHONE_META, portablePhoneRows } from './phone/model.js';
 // 墨游完整迁移：浏览器端生成和解密迁移包。
 import { MIGRATION_STORES, readMigrationDatabase, replaceMigrationDatabase } from './db.js';
 import { DB_NAME } from './personal.js';
@@ -52,7 +53,7 @@ export async function exportMigration(password) {
       }]);
     } else kv.push([key, value]);
   }
-  stores.kv = kv;
+  stores.kv = [...kv.filter(([key]) => !isPhoneKey(key)), ...phoneSnapshotRows(kv)];
 
   const header = new Uint8Array(headerSize);
   header.set(magic);
@@ -148,10 +149,16 @@ export function portableValue(key, value, values) {
   return { ...value, messages };
 }
 
+export function phoneSnapshotRows(entries) {
+  return portablePhoneRows([...entries.filter(([key]) => key !== PHONE_META),
+    [PHONE_META, { schemaVersion: 1 }]]);
+}
+
 export async function restoreMigration({ stores, local, files }, options) {
   const values = new Map(stores.kv);
   if (values.size !== stores.kv.length) throw new Error('迁移包包含重复的设置记录');
   for (const [key, file] of files) {
+    if (isPhoneKey(key)) throw new Error('Phone 图片仅支持资产引用');
     if (values.has(key)) throw new Error('迁移包包含重复的文件记录');
     const bytes = attachmentBytes(file);
     const options = { type: file.type, lastModified: file.modified };
@@ -162,13 +169,15 @@ export async function restoreMigration({ stores, local, files }, options) {
   const extras = stores.extras.map(({ pending, ...extra }) => ({
     ...extra, versions: (extra.versions || []).map(portableChapter),
   }));
-  const kv = [...values].map(([key, value]) => [
+  const replacePhone = options?.restorePhone !== false && values.has(PHONE_META);
+  const phoneRows = replacePhone ? portablePhoneRows([...values]) : [];
+  const kv = [...values].filter(([key]) => !isPhoneKey(key) && !isPhoneTaskKey(key)).map(([key, value]) => [
     key,
     (key === LONG_TERM_KEY || key === PENDING_MEMORY_KEY) && Array.isArray(value)
       ? value.map(row => ({ ...row, ...mergeSourceFields(row) }))
       : portableValue(key, value, values),
   ]);
-  await replaceMigrationDatabase({ ...stores, kv, nodes, extras }, options);
+  await replaceMigrationDatabase({ ...stores, kv: [...kv, ...phoneRows], nodes, extras }, { ...options, replacePhone });
   try { window.dispatchEvent(new Event('moyu:story-index-refresh')); } catch {}
 
   try {

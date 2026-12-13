@@ -1,0 +1,22 @@
+[Unit]
+Description=Moyu Phone media store
+After=network-online.target
+
+[Service]
+User=moyu-phone-media
+Group=moyu-phone-media
+WorkingDirectory=/opt/moyu-phone-media
+EnvironmentFile=/etc/moyu-phone-media.env
+ExecStart=/usr/bin/node /opt/moyu-phone-media/phone-media.mjs
+StateDirectory=moyu-phone-media
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target

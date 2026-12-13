@@ -1,0 +1,6 @@
+phone-media.example.com {
+    handle /media/* {
+        reverse_proxy 127.0.0.1:8790
+    }
+    respond 404
+}

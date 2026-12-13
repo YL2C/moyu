@@ -31,7 +31,7 @@ function dispose(entry) {
 }
 
 /** 离开一个页面：有生成在跑就停到后台，写完再收掉；否则直接收掉 */
-function retire(entry) {
+function retire(entry, { keepSubscription = false } = {}) {
   if (!entry) return;
   const api = entry.api;
   if (api && typeof api.busy === 'function' && api.busy()) {
@@ -44,7 +44,7 @@ function retire(entry) {
     });
     // 转发任务已经保存任务编号后，切页只断开当前页面的读取连接。
     // 上游仍在服务器继续生成；回到原页后按编号重放，避免移动端掐断隐藏页长连接。
-    try { api.background?.(); } catch {}
+    if (!keepSubscription) { try { api.background?.(); } catch {} }
     return;
   }
   dispose(entry);
@@ -59,6 +59,19 @@ async function route() {
   const params = {};
   if (name === 'play' && arg) { mod = play; params.id = decodeURIComponent(arg); }
   else if (name === 'chat') { mod = deepTalk; }
+  else if (name === 'phone') {
+    mod = await import('./views/phone.js');
+    if (token !== routeToken) return;
+    try { params.storyId = arg ? decodeURIComponent(arg) : null; }
+    catch { params.storyId = arg; }
+    try {
+      const previous = current?.name === 'phone' ? null : current?.key;
+      if (previous !== null && previous !== undefined)
+        sessionStorage.setItem('moyu.phone.return', '#/' + previous);
+      const saved = sessionStorage.getItem('moyu.phone.return');
+      if (/^#\/(?:chat|play\/[^/]+)?$/.test(saved || '')) params.returnTo = saved;
+    } catch {}
+  }
   else if (name === 'discuss') { mod = discussPage; params.id = arg ? decodeURIComponent(arg) : ''; }
   else if (name === 'settings') { mod = settings; params.section = arg || ''; }
   else if (name === 'memory' && arg) { mod = memoryPage; params.id = decodeURIComponent(arg); }
@@ -90,15 +103,14 @@ async function route() {
   }
 
   const container = document.createElement('div');
-  container.className = 'view-host';
+  container.className = name === 'phone' ? 'view-host moyu-phone-host' : 'view-host';
   const c = await mod.render(container, params);
   if (token !== routeToken) { if (typeof c === 'function' && !(c.busy && c.busy())) c(); else if (typeof c === 'function') retire({ key, name, el: container, api: c }); return; }
   const prev = current;
   current = { key, name, el: container, api: c };
-  if (prev) retire(prev);
+  if (prev) retire(prev, { keepSubscription: name === 'phone' && prev.name === 'play' });
   root.insertBefore(container, root.querySelector('#tabbar'));
   placeTabs(name);
-  root.classList.add('has-tabs');
   c?.mounted?.();
 }
 
@@ -114,6 +126,9 @@ window.addEventListener('moyu:theme', () => { if (current) placeTabs(current.nam
 
 function placeTabs(name) {
   const old = root.querySelector('#tabbar');
+  root.toggleAttribute('data-phone-mode', name === 'phone');
+  root.classList.toggle('has-tabs', name !== 'phone');
+  if (name === 'phone') { old?.remove(); return; }
   const bar = tabBar(name);
   if (old) old.replaceWith(bar); else root.append(bar);
 }

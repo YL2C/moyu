@@ -1,0 +1,191 @@
+import { db } from '../db.js';
+import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord } from './model.js';
+
+function readOnly(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) readOnly(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+const requireValue = value => {
+  if (!value) throw new Error('找不到本手机空间的数据');
+  return value;
+};
+const contactKey = (spaceId, id) => recordKey('contact', { spaceId, id });
+const threadKey = (spaceId, id) => recordKey('thread', { spaceId, id });
+const pageKey = (kind, query) => JSON.stringify([query.spaceId, kind, query.threadId ?? null, query.cursor ?? null, query.limit ?? 50]);
+
+export function createPhoneStorageAdapter({ context }) {
+  const spaces = new Map();
+  const pages = new Map();
+  const observers = new Map();
+  const bus = typeof window !== 'undefined' && typeof BroadcastChannel === 'function' ? new BroadcastChannel('moyu.phone.v1') : null;
+  let revision = 0;
+  let disposed = false;
+  function invalidate(spaceId) {
+    revision++;
+    if (spaceId) spaces.delete(spaceId); else spaces.clear();
+    for (const key of pages.keys()) if (!spaceId || JSON.parse(key)[0] === spaceId) pages.delete(key);
+  }
+  async function reload(spaceIds) {
+    const stamp = revision;
+    await Promise.all(spaceIds.map(async id => {
+      const current = await db.kvGet(identityKey(id));
+      if (!disposed && stamp === revision && current) spaces.set(id, readOnly(current));
+    }));
+  }
+  function notify(spaceId) {
+    for (const [id, set] of observers) if (!spaceId || id === spaceId)
+      for (const callback of set) callback();
+  }
+  const onUpdate = ({ data }) => {
+    if (typeof data !== 'string') return;
+    const warm = spaces.has(data) || observers.has(data);
+    invalidate(data);
+    if (warm) void reload([data]).catch(() => {}).finally(() => { if (!disposed) notify(data); });
+  };
+  const onRestore = () => {
+    const spaceIds = [...new Set([...spaces.keys(), ...observers.keys()])];
+    invalidate(null);
+    void reload(spaceIds).catch(() => {}).finally(() => { if (!disposed) notify(null); });
+  };
+  bus?.addEventListener('message', onUpdate);
+  globalThis.window?.addEventListener('moyu:story-index-refresh', onRestore);
+
+  async function warmPage(kind, query, signal) {
+    const stamp = revision;
+    const prefix = recordPrefix(kind, query.spaceId, query.threadId);
+    const page = await db.kvPrefixPage(prefix, query);
+    signal?.throwIfAborted();
+    if (disposed || stamp !== revision) return;
+    pages.set(pageKey(kind, query), readOnly({ items: page.items.map(([, record]) => record), nextCursor: page.nextCursor }));
+  }
+  async function warmSpace({ hostStoryId, signal }) {
+    signal?.throwIfAborted();
+    const mapping = hostKey(hostStoryId);
+    let spaceId = await db.kvGet(mapping);
+    if (!spaceId) {
+      const host = await context.readHost(hostStoryId);
+      if (hostStoryId && !host) throw new Error('找不到宿主故事');
+      const candidate = crypto.randomUUID();
+      const identity = crypto.randomUUID();
+      const now = Date.now();
+      const isProtagonist = !!host?.protagonist;
+      const space = normalizePhoneRecord('space', { schemaVersion: 1, id: candidate, hostStoryId, phoneIdentityId: identity,
+        timelineMode: hostStoryId ? 'story' : 'realtime', createdAt: now, updatedAt: now });
+      const owner = normalizePhoneRecord('contact', { schemaVersion: 1, id: identity, spaceId: candidate,
+        displayName: host?.protagonist?.name || '我', sourceType: isProtagonist ? 'protagonist' : 'custom',
+        sourceStoryId: isProtagonist ? hostStoryId : null, sourceEntityId: isProtagonist ? 'protagonist' : null,
+        relationMode: 'custom' });
+      signal?.throwIfAborted();
+      spaceId = await db.kvUpdate([mapping], stored => stored[mapping] ? { values: {}, result: stored[mapping] } :
+        { values: { [mapping]: candidate, [identityKey(candidate)]: space, [contactKey(candidate, identity)]: owner,
+          [PHONE_META]: { schemaVersion: 1 } }, result: candidate });
+    }
+    const stamp = revision;
+    const [space] = await Promise.all([
+      db.kvGet(identityKey(spaceId)),
+      warmPage('contact', { spaceId }, signal),
+      warmPage('thread', { spaceId }, signal),
+    ]);
+    signal?.throwIfAborted();
+    if (!disposed && stamp === revision) spaces.set(spaceId, readOnly(requireValue(space)));
+    return spaceId;
+  }
+
+  async function commit(spaceId, reads, update) {
+    const key = identityKey(spaceId);
+    let space;
+    const result = await db.kvUpdate([...new Set([key, ...reads])], values => {
+      requireValue(values[key]);
+      const change = update(values);
+      space = change.values[key] ?? values[key];
+      return change;
+    });
+    if (disposed) return result;
+    invalidate(spaceId);
+    spaces.set(spaceId, readOnly(space));
+    notify(spaceId);
+    if (!disposed) bus?.postMessage(spaceId);
+    return result;
+  }
+
+  return {
+    warmSpace, warmPage,
+    getSpace: id => spaces.get(id),
+    getPage: (kind, query) => pages.get(pageKey(kind, query)),
+    subscribe(spaceId, listener) {
+      const set = observers.get(spaceId) ?? new Set();
+      observers.set(spaceId, set);
+      set.add(listener);
+      return () => { set.delete(listener); if (!set.size) observers.delete(spaceId); };
+    },
+    async updateSpace(id, patch) {
+      const key = identityKey(id);
+      return commit(id, [], values => {
+        const prior = values[key];
+        const space = normalizePhoneRecord('space', { ...prior,
+          wallpaperAssetId: Object.hasOwn(patch, 'wallpaperAssetId') ? patch.wallpaperAssetId : prior.wallpaperAssetId,
+          timelineMode: patch.timelineMode ?? prior.timelineMode, prefs: patch.prefs ?? prior.prefs, updatedAt: Date.now() });
+        return { values: { [key]: space }, result: space };
+      });
+    },
+    async put(kind, record) {
+      if (!['contact', 'thread', 'post'].includes(kind)) throw new Error('请使用专用 Phone 写入方法');
+      const row = normalizePhoneRecord(kind, record);
+      const key = recordKey(kind, row);
+      const contacts = kind === 'thread' ? row.memberIds : kind === 'post'
+        ? [row.author, ...row.likes, ...row.comments.map(comment => comment.author), ...(row.visibleContactIds ?? [])] : [];
+      const refs = contacts.map(id => contactKey(row.spaceId, id));
+      const index = kind === 'post' ? indexKey(kind, row) : null;
+      return commit(row.spaceId, [key, ...refs, ...(index ? [index] : [])], values => {
+        for (const ref of refs) requireValue(values[ref]);
+        if (index && values[index] && values[index] !== key) throw new Error('Phone 帖子时间不能改变');
+        if (kind === 'thread') {
+          const previous = values[key];
+          if (previous && previous.memberIds.some(id => !row.memberIds.includes(id)))
+            throw new Error('会话历史仍可能引用这些成员');
+          row.lastMessageId = previous?.lastMessageId ?? null;
+          row.lastMessageAt = previous?.lastMessageAt ?? null;
+          row.unreadCount = previous?.unreadCount ?? 0;
+        }
+        return { values: { [key]: row, ...(index && { [index]: key }) } };
+      });
+    },
+    async appendMessage(message, { incrementUnread = false } = {}) {
+      const row = normalizePhoneRecord('message', message);
+      const key = recordKey('message', row);
+      const index = indexKey('message', row);
+      const thread = threadKey(row.spaceId, row.threadId);
+      const sender = contactKey(row.spaceId, row.senderId);
+      const reply = row.replyToId ? indexKey('message', { ...row, id: row.replyToId }) : null;
+      return commit(row.spaceId, [key, index, thread, sender, ...(reply ? [reply] : [])], values => {
+        const prior = requireValue(values[thread]);
+        requireValue(values[sender]);
+        if (!prior.memberIds.includes(row.senderId)) throw new Error('发言人不属于该会话');
+        if (reply && !values[reply]?.startsWith(recordPrefix('message', row.spaceId, row.threadId)))
+          throw new Error('引用的消息不属于该会话');
+        if (values[index] === key) return { values: {}, result: prior };
+        if (values[index]) throw new Error('Phone 消息编号已用于其他记录');
+        const isLatest = prior.lastMessageAt === null || row.createdAt > prior.lastMessageAt ||
+          row.createdAt === prior.lastMessageAt && key > recordKey('message', { ...row, id: prior.lastMessageId });
+        const updated = { ...prior, unreadCount: prior.unreadCount + Number(incrementUnread === true),
+          ...(isLatest && { lastMessageAt: row.createdAt, lastMessageId: row.id }) };
+        return { values: { [key]: row, [index]: key, [thread]: updated }, result: updated };
+      });
+    },
+    async markRead(spaceId, threadId) {
+      const key = threadKey(spaceId, threadId);
+      await commit(spaceId, [key], values => ({ values: { [key]: { ...requireValue(values[key]), unreadCount: 0 } } }));
+    },
+    dispose() {
+      disposed = true;
+      bus?.close();
+      globalThis.window?.removeEventListener('moyu:story-index-refresh', onRestore);
+      observers.clear();
+      invalidate(null);
+    },
+  };
+}

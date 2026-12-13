@@ -1,11 +1,13 @@
+import { isPhoneKey } from './phone/model.js';
 import { MIGRATION_STORES, readMigrationDatabase } from './db.js';
-import { localEntries, portableChapter, portableValue, restoreMigration } from './migration.js';
+import { localEntries, portableChapter, portableValue, restoreMigration, phoneSnapshotRows } from './migration.js';
 import { jsonBytes, readJson, toBase64 } from './vault-crypto.js';
 import { STORY_INDEX_PREFIX } from './deeptalk-story-index.js';
 import { readLongTermMemory } from './long-term-memory.js';
 
 const MATERIALS = 'deeptalk.v1.materials';
 const scopeOf = (store, key) => {
+  if (store === 'kv' && isPhoneKey(key)) return 'phone';
   if (['stories', 'nodes', 'extras'].includes(store) ||
       store === 'kv' && (key.startsWith('disc.') || key.startsWith('background.discussion.') || key.startsWith(STORY_INDEX_PREFIX))) return 'story';
   if (store === 'kv' && key.startsWith('deeptalk.v1.')) return 'chat';
@@ -23,7 +25,7 @@ export async function captureVaultRecords() {
   const rows = [];
   const settings = new Map(stores.kv);
   const stories = new Set(stores.stories.map(story => story.id));
-  for (const [key, original] of stores.kv) {
+  for (const [key, original] of [...stores.kv.filter(([key]) => !isPhoneKey(key)), ...phoneSnapshotRows(stores.kv)]) {
     if (key.startsWith(STORY_INDEX_PREFIX) && !stories.has(key.slice(STORY_INDEX_PREFIX.length))) continue;
     const value = withoutCredentials(key, portableValue(key, original, settings));
     if (key === MATERIALS && value && typeof value === 'object' && !Array.isArray(value)) {
@@ -125,7 +127,7 @@ export async function restoreVaultRecords(rows, scope) {
         if (saved.type === 'json') shared.set(row.key, saved.value);
       }
     }
-    stores.kv.push(...[...shared].filter(([key]) => scopeOf('kv', key) !== scope));
+    stores.kv.push(...[...shared].filter(([key]) => scopeOf('kv', key) !== scope && !isPhoneKey(key)));
     for (const store of MIGRATION_STORES.filter(name => name !== 'kv'))
       if (scopeOf(store, '') !== scope) stores[store] = localStores[store];
     local.push(...localEntries().filter(([key]) => !matchesVaultScope({ store: 'local', key }, scope)));
@@ -139,6 +141,6 @@ export async function restoreVaultRecords(rows, scope) {
   }
   const restoringChat = scope === 'chat' || scope === 'all';
   if (restoringChat) await readLongTermMemory();
-  await restoreMigration({ stores, local, files }, { mergeLongTermMemory: true });
+  await restoreMigration({ stores, local, files }, { mergeLongTermMemory: true, restorePhone: scope === 'all' });
   if (restoringChat) await readLongTermMemory();
 }

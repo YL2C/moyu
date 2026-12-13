@@ -1,0 +1,31 @@
+services:
+  phone-media:
+    image: node:24-alpine
+    working_dir: /app
+    command: ["node", "phone-media.mjs", "--container"]
+    init: true
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 384m
+    environment:
+      MEDIA_TOKEN: "${MEDIA_TOKEN:?set MEDIA_TOKEN in .env.phone-media}"
+      MEDIA_ORIGINS: "${MEDIA_ORIGINS:?set MEDIA_ORIGINS in .env.phone-media}"
+      MEDIA_DIR: /var/lib/moyu-phone-media
+      MEDIA_MAX_BYTES: "${MEDIA_MAX_BYTES:-8388608}"
+    ports:
+      - "127.0.0.1:8790:8790"
+    volumes:
+      - "./phone-media.mjs:/app/phone-media.mjs:ro"
+      - "./phone-media-files.mjs:/app/phone-media-files.mjs:ro"
+      - "./phone-media-fetch.mjs:/app/phone-media-fetch.mjs:ro"
+      - "/var/lib/moyu-phone-media:/var/lib/moyu-phone-media:rw"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8790/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

@@ -1,0 +1,83 @@
+import 'fake-indexeddb/auto';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { db } from '../js/db.js';
+import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
+import { createPhoneApiAdapter } from '../js/phone/api-adapter.js';
+import { createPhoneMediaAdapter } from '../js/phone/media-adapter.js';
+
+test('Context 区分无 id 主角和角色卡，绑定稳定节点且只保留引用', async () => {
+  const story = { id: 'source', title: '来源', headId: 'draft', protagonist: { name: '主角' }, cards: [{ id: 'c', name: '客人' }] };
+  await db.put('stories', story);
+  await db.put('nodes', { id: 'stable', storyId: 'source', role: 'assistant', text: '来源正文', status: 'done' });
+  await db.put('nodes', { id: 'draft', storyId: 'source', parentId: 'stable', role: 'assistant', status: 'streaming' });
+  const context = createPhoneContextAdapter();
+  const host = await context.readHost('source');
+  assert.equal(host.nodeId, 'stable');
+  assert.equal(host.protagonist.name, '主角');
+  const protagonist = await context.bindSource({ storyId: 'source', sourceType: 'protagonist' });
+  const card = await context.bindSource({ storyId: 'source', sourceType: 'card', entityId: 'c' });
+  assert.equal(protagonist.sourceEntityId, 'protagonist');
+  assert.equal(card.sourceEntityId, 'card:c');
+  assert.equal(card.sourceCutoffNodeId, 'stable');
+  assert.ok(!JSON.stringify(card).includes('来源正文'));
+  assert.deepEqual(await db.get('stories', 'source'), story);
+  assert.equal((await context.resolveContact({ host, contact: { displayName: '客人', sourceBinding: card } })).status, 'ready');
+});
+
+test('API Adapter 未配置连接时不创建请求或后台任务', async () => {
+  const api = createPhoneApiAdapter();
+  const request = { spaceId: 'free', hostStoryId: null, messages: [{ role: 'user', content: '你好' }] };
+  await assert.rejects(api.streamText(request), /配置墨游 API/);
+  await assert.rejects(api.startTextTask('free.1', request), /配置墨游 API/);
+  assert.equal(await api.getTextTask('free.1'), null);
+});
+
+test('Media 仅带头认证，页面对象 URL 共享，并在释放/退出/晚到时回收', async t => {
+  const previous = { fetch: globalThis.fetch, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  t.after(() => {
+    globalThis.fetch = previous.fetch;
+    URL.createObjectURL = previous.create;
+    URL.revokeObjectURL = previous.revoke;
+  });
+  const id = '1'.repeat(48);
+  let finish;
+  let requests = 0;
+  let created = 0;
+  const revoked = [];
+  URL.createObjectURL = () => 'blob:phone-' + ++created;
+  URL.revokeObjectURL = value => revoked.push(value);
+  const token = 'K'.repeat(40);
+  globalThis.fetch = (url, init) => {
+    assert.equal(url, 'https://media.test/media/assets/' + id);
+    assert.equal(init.headers.Authorization, 'Bearer ' + token);
+    assert.equal(init.credentials, 'omit');
+    requests++;
+    return new Promise(resolve => { finish = () => resolve(new Response('fixture', { headers: { 'Content-Type': 'image/png' } })); });
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const media = createPhoneMediaAdapter();
+  await media.saveSettings({ url: 'https://media.test', token });
+  const one = media.acquireImage(id);
+  const two = media.acquireImage(id);
+  while (!finish) await flush();
+  finish();
+  const [a, b] = await Promise.all([one, two]);
+  assert.equal(requests, 1);
+  a.release();
+  assert.deepEqual(revoked, []);
+  assert.equal(a.url, b.url);
+  media.dispose();
+  assert.deepEqual(revoked, [a.url]);
+  b.release();
+  assert.deepEqual(revoked, [a.url]);
+
+  finish = null;
+  const newView = createPhoneMediaAdapter();
+  const pending = newView.acquireImage(id);
+  while (!finish) await flush();
+  newView.dispose();
+  finish();
+  await assert.rejects(pending);
+  assert.equal(created, 1);
+});

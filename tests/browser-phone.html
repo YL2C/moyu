@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨游 Phone Step 0 浏览器验收</title>
+<style>iframe{width:min(100%,420px);height:680px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
+<pre id="report">正在验证 Phone…</pre>
+<script type="module">
+import { db } from '../js/db.js';
+import { getMonthSpend } from '../js/cost.js';
+
+if (!['127.0.0.1','localhost'].includes(location.hostname) || location.port !== '8976')
+  throw new Error('请在独立的本机 8976 端口运行');
+const report = document.querySelector('#report');
+const results = [];
+const check = (condition, name) => {
+  if (!condition) throw new Error(name);
+  results.push(name);
+  report.textContent = results.join('\n');
+};
+async function until(fn, title) {
+  for (let i = 0; i < 320; i++) {
+    const result = await fn();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('等待超时 ' + title);
+}
+const frame = document.createElement('iframe');
+const storyId = 'phone-browser-story';
+const spend0 = (await getMonthSpend()).count;
+const assetId = 'b'.repeat(48);
+let modelPosts = 0;
+let modelGets = 0;
+let aborts = 0;
+let deletes = 0;
+let controller;
+let done = false;
+let mediaPosts = 0;
+let mediaGets = 0;
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
+const encoder = new TextEncoder();
+const sse = data => encoder.encode('data: ' + JSON.stringify(data) + '\n\n');
+try {
+  await db.delStory(storyId);
+  await db.put('stories', { id: storyId, title: '手机验收故事', protagonist: { name: '阿墨' },
+    connectionId: 'phone-browser-model', options: false, memEvery: 0, modules: {}, cards: [] });
+  await db.put('connections', { id: 'phone-browser-model', name: '验收', model: 'fixture', format: 'openai',
+    apiKey: 'fixture-key', baseUrl: 'https://model.test/v1', viaRelay: true, mt8000: true,
+    priceMode: 'call', pricePerCall: 0.5 });
+  await db.kvSet('relay', { on: true, url: 'https://relay.test', token: 'relay-test' });
+
+  frame.src = '../index.html';
+  document.body.append(frame);
+  const w = await until(() => frame.contentWindow?.document.querySelector('#app .view') && frame.contentWindow, '墨游首页');
+  const doc = w.document;
+  const realFetch = w.fetch.bind(w);
+  const image = await (await fetch('../assets/phone/wechat.png')).blob();
+  w.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://media.test/')) {
+      if (!init.headers.Authorization?.startsWith('Bearer ')) return json({}, 401);
+      if (url.endsWith('/media/assets') && init.method === 'POST') {
+        mediaPosts++;
+        return json({ assetId, mime: 'image/png', width: 1280, height: 1280, bytes: image.size }, 201);
+      }
+      if (url.endsWith('/' + assetId)) {
+        mediaGets++;
+        return new Response(image, { headers: { 'Content-Type': 'image/png' } });
+      }
+    }
+    if (!String(url).startsWith('https://relay.test')) return realFetch(url, init);
+    if (url.endsWith('/jobs') && init.method === 'POST') {
+      modelPosts++;
+      return json({ id: 'original-phone-test-task', backgroundRetry: true }, 201);
+    }
+    if (init.method === 'DELETE') { deletes++; return json({ state: 'error' }); }
+    if (url.includes('/original-phone-test-task/stream')) {
+      modelGets++;
+      init.signal?.addEventListener('abort', () => aborts++, { once: true });
+      const stream = new ReadableStream({ start(c) {
+        controller = c;
+        c.enqueue(sse({ choices: [{ delta: { content: '[MOYU_FINAL]\n这章继续写' } }] }));
+      } });
+      return new Response(stream, { headers: { 'X-Upstream-Status': '200',
+        'X-Upstream-Content-Type': 'text/event-stream', 'X-Job-State': 'running' } });
+    }
+    return json({ backgroundRetry: true, state: done ? 'done' : 'running', upstreamStatus: 200 });
+  };
+  const active = () => doc.querySelector('#app > .view-host:not(.parked)');
+  const button = name => [...active().querySelectorAll('button')].find(el => el.textContent.trim() === name);
+  const phoneLink = () => [...active().querySelectorAll('.play-mode-switch a')].find(el => el.textContent === '手机');
+  const showPhone = async () => {
+    phoneLink().click();
+    await until(() => active()?.querySelector('.moyu-phone-root'), 'Phone 壳');
+  };
+  const leavePhone = async () => {
+    active().querySelector('.moyu-phone-back').click();
+    await until(() => active()?.querySelector('.play-mode-switch'), '回到墨游');
+  };
+  w.location.hash = '#/play/' + storyId;
+  await until(() => phoneLink(), '正文页');
+  check([...active().querySelectorAll('.play-mode-switch a')].map(a => a.textContent).join('/') === '跑团/手机/日常聊天', '入口顺序');
+  await until(() => button('开始'), '开始按钮');
+  button('开始').click();
+  await until(() => controller && active().textContent.includes('这章继续写'), '正文流');
+  const chapterId = (await db.get('stories', storyId)).headId;
+  const initial = await db.get('nodes', chapterId);
+  check(initial.relayJob === 'original-phone-test-task', '正文任务编号已保存');
+  await showPhone();
+  check(!doc.querySelector('#tabbar') && !active().querySelector('.play-mode-switch'), 'Phone 接管路由和可用视口');
+  check(!!doc.querySelector('#app .parked'), '正文视图保持驻留');
+  check((await db.get('nodes', chapterId)).relayJob === initial.relayJob && aborts === 0, '进入 Phone 保持同一上游订阅');
+  for (const name of ['微信', '微博', '小红书']) {
+    button(name).click();
+    check(active().querySelector('.moyu-phone-panel h1')?.textContent === name &&
+      active().textContent.includes('后续版本'), name + ' 仅有占位页');
+    active().querySelector('.moyu-phone-home').click();
+  }
+  await leavePhone();
+  check(modelPosts === 1 && modelGets === 1 && deletes === 0 && aborts === 0, '返回复用原任务和原订阅');
+  done = true;
+  controller.enqueue(sse({ choices: [{ delta: { content: '，顺利完成。\n[/MOYU_FINAL]' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 12, completion_tokens: 5 } }));
+  controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+  controller.close();
+  await until(async () => (await db.get('nodes', chapterId))?.status === 'done', '正文完成');
+  check((await db.get('nodes', chapterId)).text === '这章继续写，顺利完成。' && (await getMonthSpend()).count === spend0 + 1,
+    '同一章节写完，模型提交与计费各一次');
+
+  const state = await w.eval('import("/js/state.js")');
+  for (const theme of ['default', 'paper', 'patent']) {
+    await state.setPrefs({ theme });
+    const label = doc.documentElement.dataset.theme;
+    const style = () => {
+      const bar = doc.querySelector('#tabbar');
+      return [w.getComputedStyle(bar).display, w.getComputedStyle(bar).flexDirection,
+        w.getComputedStyle(active().querySelector('.topbar')).paddingTop].join('/');
+    };
+    const before = style();
+    await showPhone();
+    const app = doc.querySelector('#app');
+    const shell = active().querySelector('.moyu-phone-root');
+    check(doc.documentElement.dataset.theme === label &&
+      Math.abs(shell.getBoundingClientRect().height - app.getBoundingClientRect().height) <= 1, theme + ' 使用同一视口');
+    await leavePhone();
+    check(style() === before && doc.documentElement.dataset.theme === label, theme + ' 原页面样式恢复');
+  }
+
+  await showPhone();
+  button('设置').click();
+  const address = await until(() => active().querySelector('input[type=url]'), '媒体设置');
+  frame.style.height = '420px';
+  address.focus();
+  await until(() => doc.documentElement.classList.contains('kb'), '模拟键盘缩小视口');
+  check(Math.abs(active().querySelector('.moyu-phone-root').getBoundingClientRect().height - w.visualViewport.height) <= 1,
+    '输入焦点与缩小的可用视口兼容');
+  frame.style.height = '680px';
+  frame.style.width = '650px';
+  await until(() => w.visualViewport.width >= 600, '桌面宽视口');
+  check(active().querySelector('.moyu-phone-root').getBoundingClientRect().width <= 430, '桌面手机宽度上限');
+  frame.style.width = '';
+  address.value = 'https://media.test';
+  active().querySelector('input[type=password]').value = 'v'.repeat(40);
+  button('保存媒体设置').click();
+  await until(() => active().textContent.includes('已保存本机媒体设置'), '设置落盘');
+  const transfer = new w.DataTransfer();
+  transfer.items.add(new w.File([image], 'wallpaper.png', { type: 'image/png' }));
+  active().querySelector('input[type=file]').files = transfer.files;
+  button('上传壁纸').click();
+  await until(() => active().textContent.includes('已设置壁纸'), '壁纸回读');
+  check(mediaPosts === 1 && mediaGets === 1 &&
+    active().querySelector('.moyu-phone-wallpaper').style.backgroundImage.includes('blob:'), '媒体设置完成上传与对象 URL 回读');
+  await leavePhone();
+  check(!doc.querySelector('.moyu-phone-root') && doc.querySelector('#tabbar'), '退出后恢复底栏与销毁 Phone 视图');
+
+  state.setCurrentStory(null);
+  w.location.hash = '#/chat';
+  await until(() => phoneLink()?.getAttribute('href') === '#/phone', '自由空间入口');
+  await showPhone();
+  check(active().textContent.includes('自由空间'), '日常聊天可进入自由空间');
+  await leavePhone();
+  check(w.location.hash === '#/chat', '自由空间返回日常聊天');
+  report.textContent = '通过：' + results.length + ' 项 Phone 浏览器验收\n' + results.join('\n');
+} catch (error) {
+  report.textContent = results.join('\n') + '\n失败：' + error.stack;
+}
+</script>

@@ -74,6 +74,7 @@ export function playModeSwitch(mode, storyId) {
   const story = storyId ? `#/play/${encodeURIComponent(storyId)}` : '#/';
   return el('nav', { class: 'play-mode-switch', 'aria-label': '游玩模式' },
     el('a', { href: story, 'aria-current': mode === 'story' ? 'page' : null }, '跑团'),
+    el('a', { href: storyId ? '#/phone/' + encodeURIComponent(storyId) : '#/phone' }, '手机'),
     el('a', { href: '#/chat', 'aria-current': mode === 'chat' ? 'page' : null }, '日常聊天'));
 }
 
