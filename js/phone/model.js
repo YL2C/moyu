@@ -86,6 +86,14 @@ function postDetails(platform, value) {
     gallery: mediaList(details.gallery), collectCount: time(details.collectCount ?? 0) };
 }
 
+export function normalizePhoneConnection(value) {
+  if (value === undefined) return { mode: 'host', connectionId: null };
+  const { mode, connectionId } = object(value);
+  if (mode === 'host') return { mode, connectionId: null };
+  if (mode === 'fixed') return { mode, connectionId: id(connectionId) };
+  throw new Error('Phone 线路策略无效');
+}
+
 export function normalizePhoneRecord(kind, value) {
   object(value);
   if (value.schemaVersion !== 1) throw new Error('不支持此 Phone 数据版本');
@@ -93,7 +101,7 @@ export function normalizePhoneRecord(kind, value) {
   if (kind === 'space') {
     const prefs = object(value.prefs ?? {});
     return { ...common, hostStoryId: nullable(value.hostStoryId, id), phoneIdentityId: id(value.phoneIdentityId),
-      wallpaperAssetId: nullable(value.wallpaperAssetId, asset),
+      wallpaperAssetId: nullable(value.wallpaperAssetId, asset), apiConnection: normalizePhoneConnection(value.apiConnection),
       timelineMode: oneOf(value.timelineMode ?? 'story', ['story', 'realtime']),
       prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }) },
       createdAt: time(value.createdAt), updatedAt: time(value.updatedAt) };

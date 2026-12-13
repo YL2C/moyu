@@ -1,27 +1,82 @@
-import { getConnections, resolveConnection } from '../state.js';
+import { connLabel, getConnections, getDefaultConnId } from '../state.js';
 import { db } from '../db.js';
-import { streamWithRetry } from '../api.js';
+import { guessFormat, normalizeUrl, streamWithRetry } from '../api.js';
 import { getRelay } from '../relay.js';
 import { getTask, resumeTask, startTask, stopTask } from '../background.js';
 import { computeCost, normalizeUsage, recordUsage } from '../cost.js';
+import { identityKey, normalizePhoneConnection, recordKey } from './model.js';
 
 function phoneTaskKey(key) {
   if (typeof key !== 'string' || !key.trim()) throw new Error('Phone 任务编号无效');
   return 'phone.' + key;
 }
-async function connection(request) {
-  const id = request.connectionId || request.roleConnectionId;
-  const story = request.hostStoryId ? await db.get('stories', request.hostStoryId) : null;
-  const conn = (id && (await getConnections()).find(item => item.id === id)) || await resolveConnection(story);
-  if (!conn) throw new Error('请先配置墨游 API 连接');
-  return conn;
+
+function usable(connection) {
+  if (typeof connection.model !== 'string' || !connection.model.trim() ||
+      typeof connection.apiKey !== 'string' || !connection.apiKey.trim()) return false;
+  try {
+    const base = connection.baseUrl?.trim() || '';
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(base) && !/^https?:\/\//i.test(base)) return false;
+    const endpoint = new URL(normalizeUrl(guessFormat(connection), base, connection));
+    return ['http:', 'https:'].includes(endpoint.protocol) && !endpoint.username && !endpoint.password;
+  } catch { return false; }
 }
-// Adapter methods are available for later Phone screens. Step 0 never calls them from its routes.
+
+const describe = connection => ({ id: connection.id, label: connLabel(connection), model: connection.model });
+
+async function selectConnection({ spaceId, threadId }) {
+  const [space, thread, connections, defaultId] = await Promise.all([
+    spaceId ? db.kvGet(identityKey(spaceId)) : null,
+    spaceId && threadId ? db.kvGet(recordKey('thread', { spaceId, id: threadId })) : null,
+    getConnections(),
+    getDefaultConnId(),
+  ]);
+  const hostStoryId = space?.hostStoryId ?? null;
+  // Resolve the other party from the persisted private thread. A contact ID
+  // supplied by another feature never makes it a private conversation.
+  const privateContactId = thread?.type === 'private'
+    ? thread.memberIds.find(id => id !== thread.ownerIdentityId) : null;
+  const [contact, story] = await Promise.all([
+    space && privateContactId ? db.kvGet(recordKey('contact', { spaceId, id: privateContactId })) : null,
+    hostStoryId ? db.get('stories', hostStoryId) : null,
+  ]);
+  const policy = normalizePhoneConnection(space?.apiConnection);
+  const available = connections.filter(usable);
+  const unavailable = [];
+  const priorities = [
+    ['thread', thread?.roleConnectionId],
+    ['contact', contact?.roleConnectionId],
+    ['phone', policy.mode === 'fixed' ? policy.connectionId : null],
+    ['host', story?.connectionId],
+    ['default', defaultId],
+  ];
+  for (const [source, id] of priorities) {
+    if (!id) continue;
+    const connection = available.find(item => item.id === id);
+    if (connection) return { connection, source, unavailable, hostStoryId, policy };
+    unavailable.push({ source, id });
+  }
+  return { connection: available[0] ?? null, source: available.length ? 'default' : null, unavailable, hostStoryId, policy };
+}
+
+async function requireConnection(request) {
+  const result = await selectConnection(request);
+  if (!result.connection) throw new Error('请先配置墨游 API 连接');
+  return result;
+}
+
 export function createPhoneApiAdapter() {
   return {
+    async listConnections() {
+      return (await getConnections()).filter(usable).map(describe);
+    },
+    async resolveConnection(input) {
+      const { connection, ...resolution } = await selectConnection(input);
+      return { ...resolution, connection: connection ? describe(connection) : null };
+    },
     async streamText(request, { signal, onText, onProgress } = {}) {
-      const conn = await connection(request);
-      const { system, messages, maxTokens, hostStoryId, requestId } = request;
+      const { connection: conn, hostStoryId } = await requireConnection(request);
+      const { system, messages, maxTokens, requestId } = request;
       const result = await streamWithRetry(conn, { system, messages, maxTokens, signal, onText, onProgress, direct: true },
         { requestKind: '手机', storyId: hostStoryId ?? '' });
       const usage = normalizeUsage(result.usage, { outChars: result.text.length,
@@ -31,9 +86,9 @@ export function createPhoneApiAdapter() {
       return { text: result.text, usage, cost };
     },
     async startTextTask(key, request) {
-      const conn = await connection(request);
+      const { connection: conn, hostStoryId } = await requireConnection(request);
       if (!conn.viaRelay || !(await getRelay())?.on) throw new Error('请为这条连接启用服务器转发');
-      const { system, messages, maxTokens, hostStoryId } = request;
+      const { system, messages, maxTokens } = request;
       return startTask(phoneTaskKey(key), { conn, system, messages, maxTokens, kind: '手机', storyId: hostStoryId ?? '' });
     },
     getTextTask: key => getTask(phoneTaskKey(key)),

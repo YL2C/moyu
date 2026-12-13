@@ -33,7 +33,7 @@ export function createPhoneStorageAdapter({ context }) {
     const stamp = revision;
     await Promise.all(spaceIds.map(async id => {
       const current = await db.kvGet(identityKey(id));
-      if (!disposed && stamp === revision && current) spaces.set(id, readOnly(current));
+      if (!disposed && stamp === revision && current) spaces.set(id, readOnly(normalizePhoneRecord('space', current)));
     }));
   }
   function notify(spaceId) {
@@ -91,7 +91,7 @@ export function createPhoneStorageAdapter({ context }) {
       warmPage('thread', { spaceId }, signal),
     ]);
     signal?.throwIfAborted();
-    if (!disposed && stamp === revision) spaces.set(spaceId, readOnly(requireValue(space)));
+    if (!disposed && stamp === revision) spaces.set(spaceId, readOnly(normalizePhoneRecord('space', requireValue(space))));
     return spaceId;
   }
 
@@ -106,7 +106,7 @@ export function createPhoneStorageAdapter({ context }) {
     });
     if (disposed) return result;
     invalidate(spaceId);
-    spaces.set(spaceId, readOnly(space));
+    spaces.set(spaceId, readOnly(normalizePhoneRecord('space', space)));
     notify(spaceId);
     if (!disposed) bus?.postMessage(spaceId);
     return result;
@@ -128,6 +128,7 @@ export function createPhoneStorageAdapter({ context }) {
         const prior = values[key];
         const space = normalizePhoneRecord('space', { ...prior,
           wallpaperAssetId: Object.hasOwn(patch, 'wallpaperAssetId') ? patch.wallpaperAssetId : prior.wallpaperAssetId,
+          apiConnection: Object.hasOwn(patch, 'apiConnection') ? patch.apiConnection : prior.apiConnection,
           timelineMode: patch.timelineMode ?? prior.timelineMode, prefs: patch.prefs ?? prior.prefs, updatedAt: Date.now() });
         return { values: { [key]: space }, result: space };
       });

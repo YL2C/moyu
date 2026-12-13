@@ -1,5 +1,6 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
+import { renderPhoneConnectionSettings } from './connection-settings.js';
 import { renderMediaSettings } from './media-settings.js';
 
 const images = {
@@ -76,7 +77,10 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
     view.append(body);
     screen.replaceChildren(view);
     if (id !== 'settings') { body.append(el('p', {}, '此应用将在后续版本开放。')); return; }
-    try { await renderMediaSettings(body, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper }); }
+    try {
+      await renderPhoneConnectionSettings(body, { api: adapters.api, storage, spaceId, signal: life });
+      await renderMediaSettings(body, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
+    }
     catch (error) { if (!life.aborted) body.textContent = error.message; }
   }
 

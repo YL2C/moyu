@@ -155,6 +155,7 @@
 .moyu-phone-root .moyu-phone-panel-body { display: grid; gap: 12px; }
 .moyu-phone-root .moyu-phone-panel-body label { display: grid; gap: 6px; }
 .moyu-phone-root .moyu-phone-panel input,
+.moyu-phone-root .moyu-phone-panel select,
 .moyu-phone-root .moyu-phone-panel button,
 .moyu-phone-root .moyu-phone-unavailable button {
   min-height: 44px;
