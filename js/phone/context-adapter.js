@@ -1,6 +1,6 @@
 import { db } from '../db.js';
 import { protagonistState } from '../protagonist.js';
-import { latestCheckpoint } from '../prompt.js';
+import { cardText, latestCheckpoint } from '../prompt.js';
 import { guestEntities, guestPackages, guestPath, isGuestChapter, readGuestSource } from '../story-guests.js';
 
 const stable = node => node.role === 'assistant' ? isGuestChapter(node) : !node.status || node.status === 'done';
@@ -14,10 +14,24 @@ export function createPhoneContextAdapter() {
       const index = complete ? path.findLastIndex(stable) : -1;
       const current = path.slice(0, index + 1);
       const checkpoint = latestCheckpoint(current);
-      return { storyId, title: story.title || '未命名故事', nodeId: current.at(-1)?.id ?? null,
+      return { storyId, headId: story.headId ?? null,
+        recent: current.filter(node => typeof node.text === 'string' && node.text.trim()).slice(-8)
+          .map(node => ({ role: node.role, text: node.text.slice(-700) })),
+        title: story.title || '未命名故事', nodeId: current.at(-1)?.id ?? null,
         protagonist: story.protagonist
           ? { name: story.protagonist.name?.trim() || '我', state: protagonistState(story.protagonist, current) } : null,
         checkpoint: checkpoint ? { nodeId: checkpoint.node.id, early: checkpoint.mem.early || '', upTo: checkpoint.mem.upTo } : null };
+    },
+    async synchronize({ host, id, kind, text, sourceIds }) {
+      const summary = typeof text === 'string' && text.trim();
+      if (!host?.nodeId || !summary || summary.length > 2000 || !['chat', 'moments'].includes(kind) ||
+          !Array.isArray(sourceIds) || !sourceIds.length || sourceIds.length > 30 ||
+          !sourceIds.every(value => typeof value === 'string' && value.length <= 256) || typeof id !== 'string')
+        throw new Error('请选择可以同步的内容和主线位置');
+      const saved = await db.appendPhoneSideEvent({ storyId: host.storyId, expectedHeadId: host.headId,
+        anchorNodeId: host.nodeId, event: { id, source: 'phone', kind, text: summary,
+          sourceIds: [...new Set(sourceIds)], createdAt: Date.now() } });
+      return saved.id;
     },
     async listEntities(storyId) {
       const story = await db.get('stories', storyId);
@@ -47,13 +61,19 @@ export function createPhoneContextAdapter() {
       const binding = contact.sourceBinding;
       if (!binding) return { ...result, status: 'local' };
       const source = await readGuestSource(binding.sourceStoryId);
-      const available = guestPath(source, binding).status === 'ready';
+      const frozen = guestPath(source, binding);
+      const available = frozen.status === 'ready';
       const story = host?.storyId ? await db.get('stories', host.storyId) : null;
       const snapshot = binding.snapshotRef && guestPackages(story).find(row => row.enabled !== false && row.id === binding.snapshotRef &&
         row.sourceStoryId === binding.sourceStoryId && row.sourceEntityId === binding.sourceEntityId &&
         row.sourceCutoffNodeId === binding.sourceCutoffNodeId)?.snapshot;
+      let profile;
+      if (available && binding.sourceStoryId === host?.storyId && !snapshot && contact.sourceType === 'card') {
+        const card = frozen.story.cards?.find(row => 'card:' + (row.id || row.name?.normalize('NFKC').trim().toLowerCase()) === binding.sourceEntityId);
+        if (card) profile = cardText(card).slice(0, 1200);
+      }
       return { ...result, status: available ? 'ready' : snapshot ? 'frozen' : 'unavailable',
-        ...(snapshot && { frozenText: snapshot.text }) };
+        ...(profile && { profile }), ...(typeof snapshot?.text === 'string' && { frozenText: snapshot.text }) };
     },
   };
 }

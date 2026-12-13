@@ -15,7 +15,7 @@ const requireValue = value => {
 };
 const contactKey = (spaceId, id) => recordKey('contact', { spaceId, id });
 const threadKey = (spaceId, id) => recordKey('thread', { spaceId, id });
-const pageKey = (kind, query) => JSON.stringify([query.spaceId, kind, query.threadId ?? null, query.cursor ?? null, query.limit ?? 50]);
+const pageKey = (kind, query) => JSON.stringify([query.spaceId, kind, query.threadId ?? null, query.cursor ?? null, query.limit ?? 50, query.reverse === true]);
 
 export function createPhoneStorageAdapter({ context }) {
   const spaces = new Map();
@@ -114,6 +114,52 @@ export function createPhoneStorageAdapter({ context }) {
 
   return {
     warmSpace, warmPage,
+    async read(kind, spaceId, id) {
+      if (kind === 'contact' || kind === 'thread') return await db.kvGet(recordKey(kind, { spaceId, id }), null);
+      const key = await db.kvGet(indexKey(kind, { spaceId, id }));
+      return key ? db.kvGet(key, null) : null;
+    },
+    async list(kind, query, signal) {
+      const page = await db.kvPrefixPage(recordPrefix(kind, query.spaceId, query.threadId), query);
+      signal?.throwIfAborted();
+      return readOnly({ items: page.items.map(([, record]) => record), nextCursor: page.nextCursor });
+    },
+    async interactWithPost(post, { author, like, comment }) {
+      const key = recordKey('post', post);
+      const authorKey = contactKey(post.spaceId, author);
+      return commit(post.spaceId, [key, authorKey], values => {
+        requireValue(values[authorKey]);
+        const current = requireValue(values[key]);
+        if (current.platform !== 'moments' || current.author !== author &&
+            (current.visibility === 'private' || current.visibility === 'selected' && !current.visibleContactIds.includes(author)))
+          throw new Error('这条朋友圈不可互动');
+        let likes = current.likes;
+        if (like === true) likes = [...new Set([...likes, author])];
+        if (like === false) likes = likes.filter(id => id !== author);
+        if (comment?.replyToId && !current.comments.some(row => row.id === comment.replyToId))
+          throw new Error('这条评论已不可回复');
+        const comments = comment && !current.comments.some(row => row.id === comment.id)
+          ? [...current.comments, { ...comment, author }] : current.comments;
+        const updated = normalizePhoneRecord('post', { ...current, likes, comments });
+        return { values: { [key]: updated }, result: updated };
+      });
+    },
+    async ensurePrivateThread(spaceId, contactId) {
+      const current = requireValue(await db.kvGet(identityKey(spaceId)));
+      const owner = current.phoneIdentityId;
+      if (contactId === owner) throw new Error('请选择一位联系人');
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([owner, contactId])));
+      const id = 'private-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const key = threadKey(spaceId, id);
+      const refs = [contactKey(spaceId, owner), contactKey(spaceId, contactId)];
+      return commit(spaceId, [key, ...refs], values => {
+        if (values[key]) return { values: {}, result: values[key] };
+        const row = normalizePhoneRecord('thread', { schemaVersion: 1, id, spaceId, type: 'private',
+          ownerIdentityId: owner, memberIds: [owner, contactId], title: requireValue(values[refs[1]]).displayName });
+        requireValue(values[refs[0]]);
+        return { values: { [key]: row }, result: row };
+      });
+    },
     getSpace: id => spaces.get(id),
     getPage: (kind, query) => pages.get(pageKey(kind, query)),
     subscribe(spaceId, listener) {
@@ -152,7 +198,7 @@ export function createPhoneStorageAdapter({ context }) {
           row.lastMessageAt = previous?.lastMessageAt ?? null;
           row.unreadCount = previous?.unreadCount ?? 0;
         }
-        return { values: { [key]: row, ...(index && { [index]: key }) } };
+        return { values: { [key]: row, ...(index && { [index]: key }) }, result: row };
       });
     },
     async appendMessage(message, { incrementUnread = false } = {}) {

@@ -129,7 +129,7 @@ export function normalizePhoneRecord(kind, value) {
       throw new Error('Phone 会话成员或所属身份无效');
     return { ...common, spaceId, type, memberIds, ownerIdentityId, title: text(value.title ?? '', 256),
       lastMessageId: nullable(value.lastMessageId, id), lastMessageAt: nullable(value.lastMessageAt, time),
-      unreadCount: time(value.unreadCount ?? 0), roleConnectionId: nullable(value.roleConnectionId, id) };
+      unreadCount: time(value.unreadCount ?? 0), pinnedAt: nullable(value.pinnedAt, time), roleConnectionId: nullable(value.roleConnectionId, id) };
   }
   if (kind === 'message') {
     const trigger = value.triggerMeta == null ? null : object(value.triggerMeta);
@@ -138,6 +138,8 @@ export function normalizePhoneRecord(kind, value) {
       narrativeTime: nullable(value.narrativeTime, t => text(t, 256)), createdAt: time(value.createdAt),
       type: text(value.type, 64), text: text(value.text ?? ''), replyToId: nullable(value.replyToId, id),
       media: mediaList(value.media), status: text(value.status, 64),
+      ...(value.durationSeconds != null && { durationSeconds: time(value.durationSeconds) }),
+      ...(value.amount != null && { amount: text(value.amount, 48) }),
       origin: oneOf(value.origin, ['user', 'reply', 'proactive', 'system']),
       ...(trigger && { triggerMeta: { triggerId: nullable(trigger.triggerId, id), anchorNodeId: nullable(trigger.anchorNodeId, id) } }) };
   }

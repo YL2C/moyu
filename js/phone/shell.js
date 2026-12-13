@@ -2,6 +2,7 @@ import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { renderPhoneConnectionSettings } from './connection-settings.js';
 import { renderMediaSettings } from './media-settings.js';
+import { mountWechat } from './wechat.js';
 
 const images = {
   wechat: new URL('../../assets/phone/wechat.png', import.meta.url).href,
@@ -70,6 +71,12 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
     panel = new AbortController();
     const life = AbortSignal.any([panel.signal, signal]);
     home.hidden = false;
+    if (id === 'wechat') {
+      const view = el('section', { class: 'wechat-app', 'aria-label': '微信应用' });
+      screen.replaceChildren(view);
+      mountWechat(view, { adapters, spaceId, signal: life, onExit: renderHome });
+      return;
+    }
     const view = el('section', { class: 'moyu-phone-panel' }, el('header', {},
       el('button', { type: 'button', 'aria-label': '返回手机桌面', onclick: renderHome }, phoneIcon('back')),
       el('h1', {}, label)));

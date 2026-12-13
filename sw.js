@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const CACHE = CACHE_PREFIX + '0.6.16-personal.75-phone-lines';
+const CACHE = CACHE_PREFIX + '0.6.16-personal.75-phone-step1';
 const ASSETS = [
   './',
   './index.html',
@@ -21,7 +21,14 @@ const ASSETS = [
   './js/phone/model.js',
   './js/phone/shell.js',
   './js/phone/storage-adapter.js',
+  './js/phone/wechat.js',
+  './js/phone/wechat-chat.js',
+  './js/phone/wechat-directory.js',
+  './js/phone/wechat-dom.js',
+  './js/phone/wechat-moments.js',
+  './js/phone/wechat-service.js',
   './css/phone.css',
+  './css/phone-wechat.css',
   './js/views/phone.js',
   './css/patent.css',
   './css/deeptalk.css',

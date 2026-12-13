@@ -91,3 +91,11 @@ Vertex 主连接可按顺序选择最多三个同模型备用。临时 429 每�
 墨游提供全屏手机桌面、宿主与自由空间四个适配器及加密备份接入。桌面的微信、微博和小红书打开占位页。媒体后端独立，部署见 [Phone 媒体服务](../server/phone-media.README.md)。
 
 桌面使用获授权的柚月微信、微博、设置图标及默认壁纸，取自 [45d0b92b](https://github.com/gaigai315/yuzuki-phone/tree/45d0b92ba3d30d67c854790b97d72e5239ed5b01/phone) 的 phone/微信.png、phone/微博.png、phone/设置.png、phone/手机背景.jpg。小红书与系统按钮使用自绘 SVG。
+
+## Phone Step 1（0.6.16-personal.75-phone-step1）
+
+从手机桌面进入微信，可管理联系人与群组，进行私聊和群聊、查看朋友圈、手动触发主动来信。聊天资料可置顶并指定线路，联系人资料可设置私聊线路。微信里的「同步回主故事」允许勾选消息并编辑摘要，确认后附加到所选主线节点。朋友圈可以从单条动态的操作菜单发起同步。
+
+微信主壳、会话列表、消息气泡、通讯录和朋友圈的视觉结构参考柚月授权版本。样式从微信实现的 487–1217、2487–2869、3800–4675 行及手机样式的 9187–9460 行抽取，集中在 `css/phone-wechat.css` 的 `.moyu-phone-root` 范围内。[微信源码](https://github.com/gaigai315/yuzuki-phone/blob/45d0b92ba3d30d67c854790b97d72e5239ed5b01/apps/wechat/wechat-app.js#L487) · [手机样式](https://github.com/gaigai315/yuzuki-phone/blob/45d0b92ba3d30d67c854790b97d72e5239ed5b01/phone.css#L9187)
+
+发布前待办包括部署香港媒体服务和 iPhone 真机验收。

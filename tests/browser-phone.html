@@ -110,7 +110,11 @@ try {
   check(!doc.querySelector('#tabbar') && !active().querySelector('.play-mode-switch'), 'Phone 接管路由和可用视口');
   check(!!doc.querySelector('#app .parked'), '正文视图保持驻留');
   check((await db.get('nodes', chapterId)).relayJob === initial.relayJob && aborts === 0, '进入 Phone 保持同一上游订阅');
-  for (const name of ['微信', '微博', '小红书']) {
+  button('微信').click();
+  await until(() => active().querySelector('.wechat-app .wechat-chat-list'), '微信会话列表');
+  check(!!active().querySelector('.wechat-tabbar'), '微信从 Phone 桌面进入');
+  active().querySelector('.moyu-phone-home').click();
+  for (const name of ['微博', '小红书']) {
     button(name).click();
     check(active().querySelector('.moyu-phone-panel h1')?.textContent === name &&
       active().textContent.includes('后续版本'), name + ' 仅有占位页');

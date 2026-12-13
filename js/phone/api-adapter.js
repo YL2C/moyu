@@ -66,7 +66,7 @@ async function requireConnection(request) {
 }
 
 export function createPhoneApiAdapter() {
-  return {
+  const adapter = {
     async listConnections() {
       return (await getConnections()).filter(usable).map(describe);
     },
@@ -91,8 +91,30 @@ export function createPhoneApiAdapter() {
       const { system, messages, maxTokens } = request;
       return startTask(phoneTaskKey(key), { conn, system, messages, maxTokens, kind: '手机', storyId: hostStoryId ?? '' });
     },
+    async generateText(key, request, { signal, resume = false } = {}) {
+      const existing = await getTask(phoneTaskKey(key));
+      if (resume || ['done', 'pending', 'running'].includes(existing?.state)) {
+        signal?.throwIfAborted();
+        return phoneTaskResult(existing?.state === 'done' ? existing : await adapter.resumeTextTask(key));
+      }
+      const selection = await requireConnection(request);
+      signal?.throwIfAborted();
+      if (selection.connection.viaRelay && (await getRelay())?.on) {
+        signal?.throwIfAborted();
+        return phoneTaskResult(await adapter.startTextTask(key, request));
+      }
+      return adapter.streamText(request, { signal });
+    },
     getTextTask: key => getTask(phoneTaskKey(key)),
     resumeTextTask: key => resumeTask(phoneTaskKey(key)),
     cancelTextTask: async key => { await stopTask(phoneTaskKey(key)); },
   };
+  return adapter;
+}
+
+function phoneTaskResult(task) {
+  if (task?.state === 'done') return { text: task.text };
+  const error = new Error(task?.error || '还没有可接回的回复');
+  error.canResume = task?.state === 'pending' || task?.state === 'running';
+  throw error;
 }

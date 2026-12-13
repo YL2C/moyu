@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨游 Phone Step 1 浏览器验收</title>
+<style>iframe{width:min(100%,420px);height:680px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
+<pre id="report">正在验证微信与朋友圈…</pre>
+<script type="module">
+import { db, phoneMediaLocal } from '../js/db.js';
+import { getMonthSpend } from '../js/cost.js';
+import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
+import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
+import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+
+if (!['127.0.0.1','localhost'].includes(location.hostname) || location.port !== '8976')
+  throw new Error('请在独立的本机 8976 端口运行');
+const report = document.querySelector('#report');
+const results = [];
+function check(condition, name) {
+  if (!condition) throw new Error(name);
+  results.push(name);
+  report.textContent = results.join('\n');
+}
+async function until(fn, name) {
+  for (let i = 0; i < 400; i++) {
+    const result = await fn();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('等待超时 ' + name);
+}
+const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), {
+  status, headers: { 'Content-Type': 'application/json', ...headers },
+});
+const answer = body => ({ choices: [{ message: { content: JSON.stringify(body) }, finish_reason: 'stop' }],
+  usage: { prompt_tokens: 12, completion_tokens: 8 } });
+const storyId = 'wechat-browser-story';
+const assetId = 'e'.repeat(48);
+const calls = [];
+const context = createPhoneContextAdapter();
+const storage = createPhoneStorageAdapter({ context });
+const frames = document.createElement('iframe');
+try {
+  await db.delStory(storyId);
+  await db.put('nodes', { id: 'wx-a', storyId, role: 'assistant', status: 'done', text: '海边见。', parentId: null });
+  await db.put('nodes', { id: 'wx-b', storyId, role: 'assistant', status: 'done', text: '另一条剧情。', parentId: null });
+  const story = { id: storyId, headId: 'wx-a', title: '手机里的来信', connectionId: 'wx-host', cards: [], protagonist: { name: '我' } };
+  await db.put('stories', story);
+  for (const [label, id] of [['宿主线路', 'wx-host'], ['联系人线路', 'wx-contact'], ['聊天线路', 'wx-thread'], ['转发线路', 'wx-relay']])
+    await db.put('connections', { id, name: label, format: 'openai', model: id, apiKey: 'fixture-secret', viaRelay: id === 'wx-relay',
+      stream: false, baseUrl: 'https://model.test/' + id, priceMode: 'call', pricePerCall: .01 });
+  await db.kvSet('relay', { on: true, url: 'https://relay.test', token: 'test-relay' });
+  await phoneMediaLocal.put({ url: 'https://media.test', token: 'X'.repeat(40) });
+  const image = await (await fetch('../assets/phone/wechat.png')).blob();
+  const spaceId = await storage.warmSpace({ hostStoryId: storyId });
+  frames.src = '../index.html#/phone/' + storyId;
+  document.body.append(frames);
+  const w = await until(() => frames.contentWindow?.document.querySelector('.moyu-phone-root') && frames.contentWindow, 'Phone');
+  const d = w.document;
+  const realFetch = w.fetch.bind(w);
+  const responseFor = (system, payload) => {
+    if (system.includes('主动给用户')) return { senderId: payload.cast[0].id, text: '海边快要涨潮啦' };
+    if (system.includes('指定角色')) return { like: true, text: payload.action === 'post' ? '角色的新动态' : '角色来留言', description: '夕阳' };
+    if (payload.group) return [
+      { senderId: payload.cast[0].id, text: '群聊回复 1', type: 'voice', durationSeconds: 5 },
+      { senderId: payload.cast[1].id, text: '群聊回复 2', type: 'packet', amount: '8.88' },
+      { senderId: payload.cast[1].id, text: '茶水费', type: 'transfer', amount: '2.00' },
+    ];
+    return [{ senderId: payload.cast[0].id, text: '收到：' + payload.chat.at(-1).text,
+      replyToId: payload.chat.at(-1).id }, { senderId: payload.cast[0].id, type: 'image', description: 'AI 图片占位：海浪' }];
+  };
+  const fromRequest = body => {
+    const messages = body.messages;
+    return responseFor(messages.find(row => row.role === 'system').content, JSON.parse(messages.at(-1).content));
+  };
+  let photos = 0;
+  let reads = 0;
+  let relayPosts = 0;
+  let relayGets = 0;
+  let relayDeletes = 0;
+  let relayAnswer;
+  w.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url.startsWith('https://media.test/')) {
+      if (init.headers.Authorization !== 'Bearer ' + 'X'.repeat(40)) return json({}, 401);
+      if (init.method === 'POST' && init.body.get('file') instanceof w.File) {
+        photos++;
+        return json({ assetId, mime: 'image/png', width: 1280, height: 1280, bytes: image.size }, 201);
+      }
+      if (url.endsWith('/' + assetId)) {
+        reads++;
+        return new Response(image, { headers: { 'Content-Type': 'image/png' } });
+      }
+    }
+    if (url.startsWith('https://relay.test/')) {
+      if (init.method === 'DELETE') { relayDeletes++; return json({ ok: true }); }
+      if (init.method === 'POST' && url.endsWith('/jobs')) {
+        relayPosts++;
+        relayAnswer = fromRequest(JSON.parse(JSON.parse(init.body).body));
+        return json({ id: 'wx-original-relay', backgroundRetry: true }, 201);
+      }
+      if (url.includes('wx-original-relay/stream')) {
+        relayGets++;
+        if (relayGets === 1) return json({}, 429);
+        return json(answer(relayAnswer), 200, { 'X-Upstream-Status': '200', 'X-Upstream-Content-Type': 'application/json', 'X-Job-State': 'done' });
+      }
+      if (url.endsWith('/jobs/wx-original-relay')) return json({ state: 'done', backgroundRetry: true, upstreamStatus: 200 });
+    }
+    if (url.startsWith('https://model.test/')) {
+      const body = JSON.parse(init.body);
+      calls.push(body.model);
+      return json(answer(fromRequest(body)));
+    }
+    return realFetch(input, init);
+  };
+  const find = selector => d.querySelector(selector);
+  const wechat = () => find('.wechat-app');
+  const click = (name, scope = d) => until(() => [...scope.querySelectorAll('button')].find(button =>
+    (button.getAttribute('aria-label') === name || button.textContent.trim() === name) &&
+    !button.closest('[hidden]') && !button.disabled), '按钮 ' + name).then(button => button.click());
+  const page = name => until(() => find('.wechat-content[data-wechat-page="' + name + '"]'), '页面 ' + name);
+  const label = name => find('[aria-label="' + name + '"]');
+  const value = (name, text) => {
+    const node = label(name);
+    if (!node) throw new Error('字段不存在 ' + name);
+    node.value = text;
+    node.dispatchEvent(new w.Event('input', { bubbles: true }));
+  };
+  const status = text => until(() => find('.wechat-feedback')?.textContent.includes(text), text);
+  const text = value => until(() => wechat()?.textContent.includes(value), value);
+  const finish = () => until(() => wechat() && !wechat().hasAttribute('aria-busy'), '操作结束');
+  const addContact = async (name, connection) => {
+    await click('新建联系人', find('.wechat-contacts'));
+    await page('contact');
+    value('昵称', name);
+    value('使用模型/线路', connection);
+    await click('保存联系人');
+    await page('contacts');
+    await finish();
+  };
+  const manifest = (eventTarget, coords) => coords.forEach(([kind, x, y]) =>
+    eventTarget.dispatchEvent(new w.PointerEvent(kind, { pointerId: 10, pointerType: 'touch', isPrimary: true,
+      button: 0, clientX: x, clientY: y, bubbles: true })));
+
+  await click('微信');
+  await page('chats');
+  check(w.getComputedStyle(find('.wechat-tabbar')).display === 'flex', '柚月微信底栏进入 Phone');
+  await click('通讯录');
+  await page('contacts');
+  await addContact('Amy', 'wx-contact');
+  await addContact('Benny', '');
+  check(find('.contacts-index').textContent === 'AB', '通讯录字母索引与联系人编辑');
+  await click('Amy', find('.wechat-contacts'));
+  await page('contact');
+  check(label('使用模型/线路').value === 'wx-contact' && !find('.wechat-form').textContent.includes('fixture-secret'), '联系人线路保存且隐藏敏感字段');
+  await click('发消息');
+  await page('chat');
+  value('输入消息', '在海边吗');
+  await click('发送');
+  await text('收到：在海边吗');
+  await finish();
+  check(calls.at(-1) === 'wx-contact' && find('.message-right') && find('.message-left .wechat-quote') &&
+    find('.wechat-photo-message').textContent.includes('海浪'), '私聊 AI 继承联系人线路，左右气泡、引用和 AI 配图占位');
+  await click('引用消息', find('.message-left'));
+  check(!find('.wechat-reply-bar').hidden && find('.wechat-reply-bar').textContent.includes('在海边吗'), '可手动引用消息');
+  await click('取消引用');
+  await click('聊天资料');
+  await page('thread');
+  value('使用模型/线路', 'wx-thread');
+  label('置顶聊天').checked = true;
+  await click('保存聊天资料');
+  await page('chat');
+  await finish();
+  value('输入消息', '会话指定线路');
+  await click('发送');
+  await text('收到：会话指定线路');
+  await finish();
+  check(calls.at(-1) === 'wx-thread' && (await storage.list('thread', { spaceId })).items[0].pinnedAt > 0, '聊天线路覆盖联系人并保存置顶');
+
+  await db.del('connections', 'wx-thread');
+  await click('聊天资料');
+  await page('thread');
+  check(find('.wechat-form').textContent.includes('原线路已不可用') && label('使用模型/线路').value === 'wx-thread', '删除的会话线路显示警告且保留原值');
+  await click('微信内返回');
+  await page('chat');
+  const addFile = picker => {
+    const data = new w.DataTransfer();
+    data.items.add(new w.File([image], 'photo.png', { type: 'image/png' }));
+    picker.files = data.files;
+    picker.dispatchEvent(new w.Event('change'));
+  };
+  addFile(label('上传聊天图片'));
+  await click('发送');
+  await finish();
+  await until(() => find('.message-right img[src^="blob:"]'), '聊天图片回读');
+  check(calls.at(-1) === 'wx-contact' && photos === 1 && reads >= 1, '失效线路安全回落，聊天图片通过 Bearer 上传和 Blob 回读');
+
+  await click('同步回主故事');
+  await page('sync');
+  value('摘要', '在海边等待回合');
+  await click('确认同步');
+  await page('chat');
+  await finish();
+  const storyA = await db.get('nodes', 'wx-a');
+  check(storyA.text === '海边见。' && storyA.sideEvents[0].text === '在海边等待回合', '手动摘要仅附加在当前主线节点');
+  await click('同步回主故事');
+  await page('sync');
+  await db.put('stories', { ...story, headId: 'wx-b' });
+  await click('确认同步');
+  await status('主线已变化');
+  check(!(await db.get('nodes', 'wx-b')).sideEvents && (await db.get('nodes', 'wx-a')).sideEvents.length === 1, '同步确认前切分支不串档');
+  const box = wechat().getBoundingClientRect();
+  manifest(find('.wechat-content'), [['pointerdown', box.left + 5, box.top + 80], ['pointermove', box.left + 12, box.top + 140],
+    ['pointerup', box.left + 90, box.top + 150]]);
+  check(find('.wechat-content').dataset.wechatPage === 'sync', '纵向滚动手势不会返回');
+  manifest(find('.wechat-content'), [['pointerdown', box.left + 5, box.top + 80], ['pointermove', box.left + 40, box.top + 85],
+    ['pointerup', box.left + 100, box.top + 89]]);
+  await page('chat');
+  check(true, '微信侧边横滑使用本地路由栈');
+
+  await click('微信内返回');
+  await page('contact');
+  await click('微信内返回');
+  await page('contacts');
+  await click('发起群聊', find('.wechat-contacts'));
+  await page('thread');
+  value('群聊名称', '海边群');
+  label('Amy').checked = true;
+  label('Benny').checked = true;
+  await click('创建群聊');
+  await page('chat');
+  await finish();
+  value('输入消息', '集合');
+  await click('发送');
+  await text('群聊回复 2');
+  await finish();
+  const speakers = [...new Set([...d.querySelectorAll('.wechat-message-nick')].map(node => node.textContent))].sort();
+  check(calls.at(-1) === 'wx-host' && speakers.join(',') === 'Amy,Benny', '群聊含当前身份和两角色，显示昵称，排除成员线路');
+  check(find('.message-voice summary').textContent.includes('5″') && find('.message-redpacket').textContent.includes('8.88') &&
+    find('.message-transfer').textContent.includes('2.00'), '语音条及红包和转账剧情卡片可显示');
+  await click('微信内返回');
+  await page('contacts');
+  await click('微信', find('.wechat-tabbar'));
+  await page('chats');
+  await click('主动来信');
+  await status('收到一条新消息');
+  const unread = find('.chat-badge');
+  check(unread?.textContent === '1' && find('.tab-badge')?.textContent === '1', '主动来信更新会话和底栏红点');
+  unread.closest('button').click();
+  await page('chat');
+  await text('海边快要涨潮啦');
+  await click('微信内返回');
+  await page('chats');
+  check(!find('.chat-badge') && !find('.tab-badge'), '进入会话后清零未读');
+
+  await click('发现', find('.wechat-tabbar'));
+  await page('discover');
+  await click('朋友圈');
+  await page('moments');
+  await click('发朋友圈');
+  await page('moment-compose');
+  value('朋友圈正文', '海边的照片');
+  value('所在位置', '海岸');
+  addFile(label('朋友圈图片'));
+  await click('发表');
+  await page('moments');
+  await finish();
+  await until(() => find('.moment-images.single img[src^="blob:"]'), '朋友圈图片');
+  await click('动态操作');
+  await click('点赞');
+  await until(() => find('.like-names')?.textContent.includes('我'), '点赞');
+  await finish();
+  await click('动态操作');
+  await click('评论');
+  value('评论内容', '在那里见');
+  await click('发送评论');
+  await text('在那里见');
+  await finish();
+  await click('回复', find('.interaction-comments'));
+  value('评论内容', '好的');
+  await click('发送评论');
+  await until(() => find('.comment-reply'), '楼中楼');
+  await finish();
+  await click('动态操作');
+  await click('角色互动');
+  await page('moment-role');
+  await click('触发角色互动');
+  await page('moments');
+  await finish();
+  check(find('.interaction-comments').textContent.includes('角色来留言') && photos === 2, '朋友圈图文、点赞、楼中楼与 AI 评论');
+  await click('角色发朋友圈');
+  await page('moment-role');
+  await click('触发角色互动');
+  await page('moments');
+  await text('角色的新动态');
+  await finish();
+  check(find('.moment-img-placeholder')?.textContent === '夕阳', '角色能发动态并携带 AI 图片占位');
+  await click('动态操作', find('.moment-item'));
+  await click('同步', find('.moment-item'));
+  await page('sync');
+  await click('确认同步');
+  await page('moments');
+  await finish();
+  check((await db.get('nodes', 'wx-b')).sideEvents[0]?.kind === 'moments', '朋友圈摘要同步至当前选中的分支');
+
+  const full = await captureVaultRecords();
+  await restoreVaultRecords(full, 'all');
+  const social = await storage.list('post', { spaceId, reverse: true });
+  check(social.items[1].visibility === 'all' && social.items[1].location === '海岸' &&
+    social.items[1].comments[1].replyToId === social.items[1].comments[0].id &&
+    social.items[1].media[0].assetId === assetId, 'Vault 全量恢复朋友圈结构和媒体引用');
+
+  await click('微信内返回');
+  await page('discover');
+  await click('微信', find('.wechat-tabbar'));
+  await page('chats');
+  find('.chat-item.chat-pinned').click();
+  await page('chat');
+  await click('聊天资料');
+  await page('thread');
+  value('使用模型/线路', 'wx-relay');
+  await click('保存聊天资料');
+  await page('chat');
+  await finish();
+  const preSpend = (await getMonthSpend()).count;
+  value('输入消息', '接回测试');
+  await click('发送');
+  await until(() => find('[data-error="true"]') && find('.wechat-older')?.textContent === '接回回复', '等待 relay 接回');
+  await finish();
+  await click('返回手机桌面', find('.moyu-phone-root'));
+  await click('微信');
+  await page('chats');
+  find('.chat-item.chat-pinned').click();
+  await page('chat');
+  await click('接回回复');
+  await text('收到：接回测试');
+  await finish();
+  check(relayPosts === 1 && relayGets === 2 && relayDeletes === 0 &&
+    (await getMonthSpend()).count === preSpend + 1, '退出再进微信接回同一 relay，单次提交与计费');
+
+  for (const theme of ['default', 'paper', 'patent']) {
+    d.documentElement.dataset.theme = theme;
+    check(w.getComputedStyle(find('.message-right .message-text')).backgroundColor === 'rgb(149, 236, 105)',
+      '微信气泡在 ' + theme + ' 主题隔离');
+  }
+  report.textContent = '通过：' + results.length + ' 项微信浏览器验收\n' + results.join('\n');
+} catch (error) {
+  report.textContent = results.join('\n') + '\n失败：' + error.stack;
+} finally {
+  storage.dispose();
+}
+</script>

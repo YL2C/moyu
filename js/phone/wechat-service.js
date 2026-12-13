@@ -1,0 +1,127 @@
+// UI-independent message, proactive and Moments operations.
+const stamp = () => crypto.randomUUID();
+const json = text => {
+  const source = String(text ?? '').trim().replace(/^(\x60){3}(?:json)?\s*/i, '').replace(/\s*(\x60){3}$/, '');
+  try { return JSON.parse(source); } catch { throw new Error('模型回复格式不正确，可以重试'); }
+};
+const clipped = (value, length = 1200) => typeof value === 'string' ? value.trim().slice(0, length) : '';
+const mediaHint = description => ({ type: 'image', description, assetId: null, generationStatus: 'placeholder' });
+export const previewMessage = message => message?.text || ({
+  image: '[图片]', voice: '[语音]', packet: '[红包]', transfer: '[转账]',
+}[message?.type] || '暂无消息');
+
+function request(space, fields) {
+  return { spaceId: space.id, ...fields };
+}
+async function castContext(context, host, contacts) {
+  return Promise.all(contacts.map(async row => {
+    const { frozenText, ...data } = await context.resolveContact({ host, contact: row });
+    return { ...data, id: row.id, name: row.displayName, ...(frozenText && { frozenText: frozenText.slice(0, 1800) }) };
+  }));
+}
+function roleContext(host) {
+  return { world: host?.title || '', protagonist: host?.protagonist?.name || '', recent: host?.recent || [], checkpoint: host?.checkpoint?.early?.slice(0, 1800) || '' };
+}
+
+export function makeOutgoing({ space, thread, body, replyToId, media = [], type = 'text', amount, durationSeconds }) {
+  return { schemaVersion: 1, spaceId: space.id, threadId: thread.id, id: stamp(), senderId: thread.ownerIdentityId,
+    direction: 'outgoing', type, text: body, replyToId, media, status: 'done', origin: 'user', createdAt: Date.now(),
+    amount, durationSeconds };
+}
+
+const responseType = '按角色口吻回答。仅返回 JSON 数组，最多 4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
+function incoming(space, thread, output, contacts, history, reference, kind, serial) {
+  const type = ['image', 'voice', 'packet', 'transfer'].includes(output.type) ? output.type : 'text';
+  const text = clipped(output.text);
+  const description = clipped(output.description, 300);
+  const sender = contacts.find(contact => contact.id === output.senderId);
+  if (!sender || !text && !(type === 'image' && description)) return null;
+  return { schemaVersion: 1, id: kind + '-' + reference.id + '-' + serial, spaceId: space.id, threadId: thread.id,
+    senderId: sender.id, direction: 'incoming', type, text, createdAt: reference.createdAt + serial + 1,
+    replyToId: history.some(msg => msg.id === output.replyToId) ? output.replyToId : null,
+    media: type === 'image' ? [mediaHint(description || text)] : [], status: 'done', origin: kind,
+    durationSeconds: type === 'voice' && Number.isInteger(output.durationSeconds) ? Math.min(60, Math.max(1, output.durationSeconds)) : undefined,
+    amount: clipped(output.amount, 32) || undefined,
+    ...(kind === 'proactive' && { triggerMeta: { triggerId: reference.id, anchorNodeId: reference.anchorNodeId } }) };
+}
+
+export function replyTaskKey(spaceId, messageId) {
+  return spaceId + '.reply.' + messageId;
+}
+export async function generateChatReply({ adapters, space, thread, reference, signal, resume = false, isReading = () => false }) {
+  const { storage, api, context } = adapters;
+  const contacts = (await Promise.all(thread.memberIds.filter(id => id !== thread.ownerIdentityId)
+    .map(id => storage.read('contact', space.id, id)))).filter(Boolean);
+  if (!contacts.length) throw new Error('会话没有可回复的联系人');
+  const host = await context.readHost(space.hostStoryId);
+  const cast = await castContext(context, host, contacts);
+  const page = await storage.list('message', { spaceId: space.id, threadId: thread.id, reverse: true, limit: 28 }, signal);
+  const history = page.items.filter(row => row.createdAt <= reference.createdAt || row.id === reference.id).slice().reverse();
+  if (!history.some(row => row.id === reference.id)) history.push(reference);
+  const payload = { ...roleContext(host), group: thread.type === 'group', cast,
+    chat: history.map(row => ({ id: row.id, senderId: row.senderId, text: previewMessage(row).slice(0, 480),
+      replyToId: row.replyToId })) };
+  const key = replyTaskKey(space.id, reference.id);
+  const response = await api.generateText(key, request(space, { requestId: key,
+    threadId: thread.id,
+    maxTokens: 1600, system: responseType, messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal, resume });
+  const parsed = json(response.text);
+  if (!Array.isArray(parsed)) throw new Error('模型需要返回一组微信消息');
+  const rows = parsed.slice(0, 4).map((item, index) => item && incoming(space, thread, item, contacts, history, reference, 'reply', index)).filter(Boolean);
+  if (!rows.length) throw new Error('模型没有返回可用的角色消息');
+  for (const row of rows) await storage.appendMessage(row, { incrementUnread: !isReading() });
+  return rows;
+}
+
+export async function triggerProactiveCheck({ adapters, space, signal, triggerId = stamp(), now = Date.now() }) {
+  const { storage, context, api } = adapters;
+  const page = await storage.list('contact', { spaceId: space.id, limit: 200 }, signal);
+  const contacts = page.items.filter(row => row.id !== space.phoneIdentityId).slice(0, 50);
+  if (!contacts.length) throw new Error('请先添加联系人');
+  const host = await context.readHost(space.hostStoryId);
+  const cast = await castContext(context, host, contacts);
+  const key = space.id + '.proactive.' + triggerId;
+  const output = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 600,
+    system: '判断当前是否有人会主动给用户发微信。返回 JSON null 或一个对象，含 senderId、text、可选 type、description。senderId 只能来自候选联系人。',
+    messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host), cast }) }] }), { signal })).text);
+  if (output === null) return null;
+  const sender = contacts.find(row => row.id === output?.senderId);
+  if (!sender || !clipped(output.text) && !clipped(output.description)) throw new Error('主动来信没有有效的发信人或内容');
+  const thread = await storage.ensurePrivateThread(space.id, sender.id);
+  const row = incoming(space, thread, output, contacts, [], { id: triggerId, createdAt: now, anchorNodeId: host?.nodeId }, 'proactive', 0);
+  if (row) await storage.appendMessage(row, { incrementUnread: true });
+  return row;
+}
+
+export async function triggerMomentsReaction({ adapters, space, post, contactId, action, signal }) {
+  const { storage, context, api } = adapters;
+  const contact = await storage.read('contact', space.id, contactId);
+  if (!contact || contact.id === space.phoneIdentityId) throw new Error('请选一位联系人');
+  if (post && (post.visibility === 'private' && post.author !== contactId ||
+      post.visibility === 'selected' && post.author !== contactId && !post.visibleContactIds.includes(contactId)))
+    throw new Error('该角色看不到这条朋友圈');
+  if (action === 'like' && post?.likes.includes(contactId)) return;
+  const host = await context.readHost(space.hostStoryId);
+  const [role] = await castContext(context, host, [contact]);
+  const id = stamp();
+  const key = space.id + '.moments.' + id;
+  const payload = { ...roleContext(host), role, action, post: post && { text: post.text, comments: post.comments.slice(-8) } };
+  const result = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 700,
+    system: '以指定角色互动。只返回 JSON null（无需互动）或 {like:true,text:"评论或新动态",description:"可选图片描述"}。按 action 执行。',
+    messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal })).text);
+  if (!result) return false;
+  const text = clipped(result.text);
+  const description = clipped(result.description, 300);
+  if (action === 'post' && (text || description)) {
+    await storage.put('post', { schemaVersion: 1, id, spaceId: space.id, author: contact.id,
+      platform: 'moments', text, media: description ? [mediaHint(description)] : [], createdAt: Date.now() });
+  } else if (post && (action === 'like' && result.like === true || action === 'comment' && text)) {
+    await storage.interactWithPost(post, { author: contact.id, like: action === 'like' ? true : undefined,
+      comment: action === 'comment' ? { id, text, createdAt: Date.now() } : undefined });
+  } else return false;
+  return true;
+}
+
+export async function syncSelection({ context, host, kind, rows, text, id = stamp() }) {
+  return context.synchronize({ host, id, kind, text, sourceIds: rows.map(row => row.id) });
+}

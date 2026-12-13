@@ -167,6 +167,47 @@ export const db = {
     if (affectsStoryIndex(store, value)) storyIndexesChanged([store === 'stories' ? value.id : value.storyId]);
     return r;
   },
+  async appendPhoneSideEvent({ storyId, expectedHeadId, anchorNodeId, event }) {
+    const database = await open();
+    const saved = await new Promise((resolve, reject) => {
+      const tx = database.transaction(['stories', 'nodes', BACKUP_META, BACKUP_QUEUE], 'readwrite');
+      const nodes = tx.objectStore('nodes');
+      const visited = new Set();
+      let node;
+      let failure;
+      const stale = () => {
+        failure = new Error('当前主线已变化，请重新选择同步位置');
+        tx.abort();
+      };
+      function visit(id) {
+        if (!id || visited.has(id)) { stale(); return; }
+        visited.add(id);
+        const read = nodes.get(id);
+        read.onsuccess = () => {
+          const value = read.result;
+          if (!value || value.storyId !== storyId) { stale(); return; }
+          if (id !== anchorNodeId) { visit(value.parentId); return; }
+          if (value.status && value.status !== 'done' || value.relayJob || value.error) { stale(); return; }
+          const previous = Array.isArray(value.sideEvents) ? value.sideEvents : [];
+          node = value;
+          if (previous.some(item => item?.id === event.id)) return;
+          node = { ...value, sideEvents: [...previous, event] };
+          nodes.put(node);
+          trackBackup(tx, () => queueChange(tx, 'nodes', id, node));
+        };
+      }
+      const story = tx.objectStore('stories').get(storyId);
+      story.onsuccess = () => {
+        if (!expectedHeadId || story.result?.headId !== expectedHeadId) { stale(); return; }
+        visit(expectedHeadId);
+      };
+      tx.oncomplete = () => resolve(node);
+      tx.onabort = () => reject(failure || tx.error || new Error('无法同步手机旁记'));
+    });
+    backupChanged();
+    try { window.dispatchEvent(new CustomEvent('moyu:put', { detail: { store: 'nodes', obj: saved } })); } catch {}
+    return saved;
+  },
   async updateStory(id, update) {
     let saved, failure;
     try {
@@ -254,14 +295,16 @@ export const db = {
       request.onerror = () => reject(request.error);
     })));
   },
-  async kvPrefixPage(prefix, { cursor = null, limit = 50 } = {}) {
+  async kvPrefixPage(prefix, { cursor = null, limit = 50, reverse = false } = {}) {
     if (typeof prefix !== 'string' || !prefix || cursor !== null && !cursor.startsWith(prefix) ||
         !Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('存储分页参数无效');
     const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
     const database = await open();
     return new Promise((resolve, reject) => {
       const tx = database.transaction('kv', 'readonly');
-      const scan = tx.objectStore('kv').openCursor(IDBKeyRange.bound(cursor ?? prefix, end, cursor !== null, true));
+      const range = reverse ? IDBKeyRange.bound(prefix, cursor ?? end, false, true)
+        : IDBKeyRange.bound(cursor ?? prefix, end, cursor !== null, true);
+      const scan = tx.objectStore('kv').openCursor(range, reverse ? 'prev' : 'next');
       const items = [];
       let nextCursor = null;
       scan.onsuccess = () => {

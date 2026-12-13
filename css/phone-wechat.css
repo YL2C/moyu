@@ -1,0 +1,1179 @@
+/* Adapted from gaigai315/yuzuki-phone at 45d0b92b with permission. */
+
+/* wechat-app.js 487–1217, 2487–2869, 3800–4675 */
+.moyu-phone-root .wechat-app {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #ededed;
+  display: flex;
+  flex-direction: column;
+  font-family: inherit;
+  position: relative;
+  font-size: 14px;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+.moyu-phone-root .wechat-header {
+  background: rgba(255, 255, 255, 0.15);
+  backdrop-filter: blur(35px) saturate(200%);
+  -webkit-backdrop-filter: blur(35px) saturate(200%);
+  height: 46px;
+  padding-top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 12px;
+  padding-right: 12px;
+  border-bottom: 0.5px solid rgba(0, 0, 0, 0.15);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 10;
+  box-sizing: border-box;
+}
+
+.moyu-phone-root .wechat-header-chatlist-glass {
+  background:
+  linear-gradient(160deg, rgba(255, 255, 255, 0.68) 0%, rgba(255, 255, 255, 0.46) 58%, rgba(255, 255, 255, 0.38) 100%),
+  linear-gradient(120deg, rgba(225, 233, 244, 0.34) 0%, rgba(243, 238, 230, 0.26) 52%, rgba(224, 235, 245, 0.3) 100%);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  border-bottom: 0.5px solid rgba(255, 255, 255, 0.62);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.06);
+}
+
+.moyu-phone-root .wechat-header-left {
+  width: 50px;
+}
+
+.moyu-phone-root .wechat-header-title {
+  font-size: 14px;
+  font-weight: 400;
+  color: #000;
+  flex: 1;
+  text-align: center;
+  display: block;
+  position: relative;
+}
+
+.moyu-phone-root .wechat-header-right {
+  min-width: 50px;
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.moyu-phone-root .wechat-header-btn {
+  background: none;
+  border: none;
+  color: #000;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.moyu-phone-root .wechat-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: #fff;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.moyu-phone-root .wechat-tabbar {
+  height: 42px;
+  padding-bottom: 5px;
+  padding-top: 2px;
+  background: #f7f7f7;
+  border-top: 0.5px solid #d8d8d8;
+  display: flex;
+  flex-shrink: 0;
+  box-sizing: content-box;
+  align-items: flex-start;
+}
+
+.moyu-phone-root .wechat-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 4px;
+  cursor: pointer;
+  position: relative;
+  color: #999;
+  font-size: 9px;
+  height: 100%;
+}
+
+.moyu-phone-root .wechat-tab.active {
+  color: #07c160;
+}
+
+.moyu-phone-root .wechat-tab svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  stroke: currentColor;
+}
+
+.moyu-phone-root .tab-badge {
+  position: absolute;
+  top: 2px;
+  right: calc(50% - 17px);
+  background: #ff3b30;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 10px;
+  min-width: 16px;
+  text-align: center;
+}
+
+.moyu-phone-root .wechat-chat-list {
+  flex: 1;
+  min-height: 0;
+  background: #fff;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.moyu-phone-root .wechat-chat-list::-webkit-scrollbar {
+  display: none;
+}
+
+.moyu-phone-root .chat-item {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px 8px 10px;
+  border-bottom: 0.5px solid #e5e5e5;
+  cursor: pointer;
+  background: #fff;
+  transition: background 0.2s;
+}
+
+.moyu-phone-root .chat-item:active {
+  background: #ececec;
+}
+
+.moyu-phone-root .chat-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid #d8d8d8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  margin-right: 10px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.moyu-phone-root .chat-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+
+.moyu-phone-root .chat-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.moyu-phone-root .chat-name {
+  font-size: 14px;
+  color: #000;
+  margin-bottom: 3px;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.moyu-phone-root .chat-pin-mark {
+  display: inline-block;
+  vertical-align: 0;
+  margin-right: 5px;
+  color: #9a9a9a;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.moyu-phone-root .chat-last-msg {
+  font-size: 12px;
+  color: #999;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.moyu-phone-root .chat-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.moyu-phone-root .chat-time {
+  font-size: 12px;
+  color: #999;
+  margin-bottom: 5px;
+}
+
+.moyu-phone-root .chat-badge {
+  background: #fa5151;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 500;
+  min-width: 16px;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.moyu-phone-root .wechat-app .chat-room {
+  background-size: cover !important;
+  background-position: center !important;
+}
+
+.moyu-phone-root .wechat-app .chat-messages {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 6px 5px 6px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.moyu-phone-root .wechat-app .chat-messages::-webkit-scrollbar {
+  display: none;
+}
+
+.moyu-phone-root .wechat-app .chat-messages::after {
+  content: '';
+  display: block;
+  height: 20px;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.moyu-phone-root .message-time-divider {
+  text-align: center;
+  margin: 15px 0;
+}
+
+.moyu-phone-root .time-divider-text {
+  display: inline-block;
+  padding: 3px 10px;
+  color: #b0b0b0;
+  font-size: 10px;
+}
+
+.moyu-phone-root .chat-message {
+  display: flex;
+  margin-bottom: 15px;
+  align-items: flex-start;
+}
+
+.moyu-phone-root .message-left {
+  justify-content: flex-start;
+}
+
+.moyu-phone-root .message-right {
+  justify-content: flex-end;
+}
+
+.moyu-phone-root .message-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: transform 0.2s;
+  overflow: hidden;
+}
+
+.moyu-phone-root .message-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+
+.moyu-phone-root .message-left .message-avatar {
+  margin-right: 8px;
+}
+
+.moyu-phone-root .message-right .message-avatar {
+  margin-left: 8px;
+}
+
+.moyu-phone-root .message-content {
+  max-width: 75%;
+  position: relative;
+}
+
+.moyu-phone-root .message-text {
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-size: 14px;
+  line-height: 1.4;
+  word-wrap: break-word;
+  word-break: break-word;
+  text-align: left;
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.moyu-phone-root .message-left .message-text {
+  background: #fff;
+  color: #1c1c1e;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.moyu-phone-root .message-left .message-text::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 10px;
+  border: 6px solid transparent;
+  border-right-color: #fff;
+  border-left: 0;
+}
+
+.moyu-phone-root .message-right .message-text {
+  background: #95ec69;
+  color: #000;
+}
+
+.moyu-phone-root .message-right .message-text::before {
+  content: '';
+  position: absolute;
+  right: -6px;
+  top: 10px;
+  border: 6px solid transparent;
+  border-left-color: #95ec69;
+  border-right: 0;
+}
+
+.moyu-phone-root .message-voice {
+  padding: 10px 14px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 80px;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.moyu-phone-root .message-left .message-voice {
+  background: #fff;
+  border-top-left-radius: 4px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.moyu-phone-root .message-right .message-voice {
+  background: #95ec69;
+  border-top-right-radius: 4px;
+}
+
+.moyu-phone-root .message-redpacket {
+  width: 160px !important;
+  border-radius: 4px !important;
+  display: flex !important;
+  flex-direction: column !important;
+
+  position: relative;
+  overflow: hidden !important;
+  background-color: #F79C3E !important;
+  border: none !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+}
+
+.moyu-phone-root .message-transfer {
+  width: 160px !important;
+  border-radius: 4px !important;
+  display: flex !important;
+  flex-direction: column !important;
+
+  position: relative;
+  overflow: hidden !important;
+  background-color: #F79C3E !important;
+  border: none !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+}
+
+.moyu-phone-root .message-left .message-transfer::before {
+  content: ''; position: absolute; top: 10px; left: -4px;
+  border: 4px solid transparent; border-right-color: #F79C3E; border-left: 0;
+}
+
+.moyu-phone-root .message-left .message-redpacket::before {
+  content: ''; position: absolute; top: 10px; left: -4px;
+  border: 4px solid transparent; border-right-color: #F79C3E; border-left: 0;
+}
+
+.moyu-phone-root .message-right .message-transfer::before {
+  content: ''; position: absolute; top: 10px; right: -4px;
+  border: 4px solid transparent; border-left-color: #F79C3E; border-right: 0;
+}
+
+.moyu-phone-root .message-right .message-redpacket::before {
+  content: ''; position: absolute; top: 10px; right: -4px;
+  border: 4px solid transparent; border-left-color: #F79C3E; border-right: 0;
+}
+
+.moyu-phone-root .rp-main {
+  display: flex !important;
+  padding: 8px 10px !important;
+  align-items: center !important;
+  background: transparent !important;
+}
+
+.moyu-phone-root .rp-icon {
+  width: 24px !important;
+  height: 24px !important;
+  margin-right: 8px !important;
+  flex-shrink: 0 !important;
+}
+
+.moyu-phone-root .rp-icon svg {
+  width: 100%; height: 100%;
+}
+
+.moyu-phone-root .rp-content {
+  flex: 1; display: flex; flex-direction: column; justify-content: center; min-width: 0; text-align: left;
+}
+
+.moyu-phone-root .rp-title {
+  color: #fff !important; font-size: 13px !important; font-weight: 500 !important; line-height: 1.2 !important; margin-bottom: 1px !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.moyu-phone-root .rp-subtitle {
+  color: rgba(255,255,255,0.75) !important; font-size: 10px !important; font-weight: 400 !important;
+}
+
+.moyu-phone-root .rp-footer {
+  display: block !important;
+  background-color: transparent !important;
+  color: rgba(255,255,255,0.65) !important;
+  font-size: 9px !important;
+  padding: 2px 0 4px 0 !important;
+  line-height: 1.2 !important;
+  text-align: left !important;
+  margin: 0 10px !important;
+  width: auto !important;
+  border-top: 0.5px solid rgba(255,255,255,0.2) !important;
+}
+
+.moyu-phone-root .wechat-app .chat-input-area {
+  flex-shrink: 0;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-top: 0.5px solid rgba(0, 0, 0, 0.15);
+  padding-bottom: 0;
+  position: relative;
+  z-index: 10;
+  isolation: isolate;
+  overflow: hidden;
+  contain: none;
+}
+
+.moyu-phone-root .wechat-app .chat-input-area::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.15);
+  backdrop-filter: blur(35px) saturate(200%);
+  -webkit-backdrop-filter: blur(35px) saturate(200%);
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
+}
+
+.moyu-phone-root .wechat-app .chat-input-area > * {
+  position: relative;
+  z-index: 1;
+}
+
+.moyu-phone-root .wechat-app .chat-input {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.42) !important;
+  color: #111111 !important;
+  caret-color: #111111 !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.58);
+  border-radius: 8px;
+  padding: 6px 10px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  outline: none;
+  box-sizing: border-box;
+  transition: none;
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
+}
+
+.moyu-phone-root .wechat-app .chat-input:focus {
+  border-color: rgba(255, 255, 255, 0.58) !important;
+  background: rgba(255, 255, 255, 0.42) !important;
+  background-color: rgba(255, 255, 255, 0.42) !important;
+  caret-color: #111111 !important;
+  box-shadow: none !important;
+  outline: none !important;
+  filter: none !important;
+  -webkit-focus-ring-color: transparent !important;
+}
+
+.moyu-phone-root .wechat-app .chat-input-bar {
+  padding: 6px 8px;
+  gap: 4px;
+}
+
+.moyu-phone-root .wechat-app .input-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.moyu-phone-root .wechat-contacts {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #f5f5f5;
+  overflow: hidden;
+}
+
+.moyu-phone-root .contacts-scrollable {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.moyu-phone-root .contacts-functions {
+  background: #fff;
+  padding: 0;
+  margin-bottom: 8px;
+}
+
+.moyu-phone-root .function-item {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: background 0.2s;
+  border-bottom: 0.5px solid #e5e5e5;
+}
+
+.moyu-phone-root .function-item:last-child {
+  border-bottom: none;
+}
+
+.moyu-phone-root .function-item:active {
+  background: #f0f0f0;
+}
+
+.moyu-phone-root .function-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 15px;
+  margin-right: 10px;
+}
+
+.moyu-phone-root .function-name {
+  font-size: 13px;
+  color: #000;
+}
+
+.moyu-phone-root .contacts-group {
+  position: relative;
+}
+
+.moyu-phone-root .group-letter {
+  position: sticky;
+  top: 0;
+  background: #f5f5f5;
+  padding: 5px 15px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #666;
+  z-index: 10;
+}
+
+.moyu-phone-root .contact-item {
+  display: flex;
+  align-items: center;
+  padding: 6px 15px;
+  border-bottom: 0.5px solid #e5e5e5;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.moyu-phone-root .contact-item:active {
+  background: #f0f0f0;
+}
+
+.moyu-phone-root .contact-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid #d8d8d8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  margin-right: 10px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.moyu-phone-root .contact-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+
+.moyu-phone-root .contact-name {
+  font-size: 15px;
+  color: #000;
+  font-weight: 500;
+}
+
+.moyu-phone-root .moments-page {
+  min-height: 100%;
+}
+
+.moyu-phone-root .moments-header-style {
+
+}
+
+.moyu-phone-root .moments-header-style .wechat-header-right {
+  gap: 0;
+  min-width: auto;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.moyu-phone-root .moments-header-style .wechat-header-btn {
+  font-size: 13px;
+  padding: 6px;
+}
+
+.moyu-phone-root .moments-header-style .wechat-header-title {
+  white-space: nowrap;
+  text-align: center;
+}
+
+.moyu-phone-root .moments-header-style .wechat-header-left {
+  min-width: 30px;
+}
+
+.moyu-phone-root .moments-feed {
+  padding: 0;
+}
+
+.moyu-phone-root .moment-item {
+  display: flex;
+  padding: 12px 15px;
+  border-bottom: 0.5px solid #e5e5e5;
+  position: relative;
+}
+
+.moyu-phone-root .moment-avatar-col {
+  width: 44px;
+  height: 44px;
+  margin-right: 10px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  overflow: hidden;
+}
+
+.moyu-phone-root .moment-avatar-col img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+
+.moyu-phone-root .moment-content-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.moyu-phone-root .moment-author {
+  font-size: 15px;
+  font-weight: 500;
+  color: #576b95;
+  margin-bottom: 4px;
+}
+
+.moyu-phone-root .moment-text {
+  font-size: 15px;
+  color: #000;
+  line-height: 1.5;
+  margin-bottom: 8px;
+  word-wrap: break-word;
+}
+
+.moyu-phone-root .moment-images {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.moyu-phone-root .moment-images.single {
+  grid-template-columns: 1fr;
+  max-width: 180px;
+}
+
+.moyu-phone-root .moment-images.grid {
+  grid-template-columns: repeat(3, 1fr);
+  max-width: 220px;
+}
+
+.moyu-phone-root .moment-img-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #e8e8e8;
+  color: #999;
+  font-size: 11px;
+  text-align: center;
+  padding: 4px;
+  box-sizing: border-box;
+}
+
+.moyu-phone-root .moment-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.moyu-phone-root .moment-time {
+  font-size: 12px;
+  color: #b2b2b2;
+}
+
+.moyu-phone-root .moment-action-btn {
+  width: 28px;
+  height: 20px;
+  background: #f7f7f7;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  position: relative;
+}
+
+.moyu-phone-root .action-popup {
+  position: absolute;
+  right: 30px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-radius: 6px;
+  display: flex;
+  z-index: 100;
+
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.15);
+}
+
+.moyu-phone-root .action-popup-btn {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 10px;
+  color: #576b95;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.moyu-phone-root .action-popup-btn:first-child {
+  border-right: 1px solid #e5e5e5;
+}
+
+.moyu-phone-root .action-popup-btn:active {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.moyu-phone-root .moment-interactions {
+  background: #f7f7f7;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.moyu-phone-root .interaction-likes {
+  padding: 6px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  border-bottom: 0.5px solid #e5e5e5;
+}
+
+.moyu-phone-root .like-names {
+  font-size: 13px;
+  color: #576b95;
+  line-height: 1.4;
+}
+
+.moyu-phone-root .interaction-comments {
+  padding: 6px 10px;
+}
+
+.moyu-phone-root .comment-row {
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 2px;
+  cursor: pointer;
+  padding: 2px 4px;
+  margin-left: -4px;
+  margin-right: -4px;
+  border-radius: 4px;
+  transition: background 0.2s;
+}
+
+.moyu-phone-root .comment-row:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.moyu-phone-root .comment-row:active {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.moyu-phone-root .comment-row:last-child {
+  margin-bottom: 0;
+}
+
+.moyu-phone-root .comment-author {
+  color: #576b95;
+  font-weight: 500;
+}
+
+.moyu-phone-root .comment-reply {
+  color: #000;
+  margin: 0 4px;
+}
+
+
+/* phone.css 9187–9460, audience rows */
+.moyu-phone-root .wechat-moment-visibility-contact {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) 24px;
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  padding: 5px 16px;
+  border-bottom: 1px solid #eeeeee;
+  background: #ffffff;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+
+.moyu-phone-root .wechat-moment-visibility-name {
+  grid-column: 2;
+  min-width: 0;
+  overflow: hidden;
+  color: #252525;
+  font-size: 14px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+/* moyu controls, local gestures and viewport integration. */
+.moyu-phone-root .wechat-app {
+  color: #191919;
+  touch-action: pan-y pinch-zoom;
+}
+.moyu-phone-root .wechat-app [hidden] { display: none !important; }
+.moyu-phone-root .wechat-app button {
+  font-family: inherit;
+  border: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.moyu-phone-root .wechat-app :focus-visible { outline: 2px solid #16774a; outline-offset: -2px; }
+.moyu-phone-root .wechat-header-left,
+.moyu-phone-root .wechat-header-right { width: 78px; display: flex; align-items: center; }
+.moyu-phone-root .wechat-header-title {
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.moyu-phone-root .wechat-header-btn {
+  flex: 0 0 auto;
+  min-height: 42px;
+  min-width: 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.moyu-phone-root .wechat-header-menu {
+  position: absolute;
+  top: 42px;
+  right: 10px;
+  display: grid;
+  min-width: 134px;
+  background: #343434;
+  color: #fff;
+  padding: 4px;
+  border-radius: 6px;
+  box-shadow: 0 4px 10px #0003;
+}
+.moyu-phone-root .wechat-header-menu .wechat-action {
+  background: none;
+  text-align: start;
+}
+.moyu-phone-root .wechat-tab { border-radius: 0; background: none; font-size: 11px; }
+.moyu-phone-root .wechat-tab:not(.active) { color: #5e5e5e; }
+.moyu-phone-root .wechat-list-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.moyu-phone-root .chat-item,
+.moyu-phone-root .contact-item,
+.moyu-phone-root .function-item {
+  width: 100%;
+  text-align: start;
+  border: 0;
+  border-bottom: .5px solid #e5e5e5 !important;
+  border-radius: 0;
+}
+.moyu-phone-root .contact-item, .moyu-phone-root .function-item { background: #fff; }
+.moyu-phone-root .chat-item.chat-pinned { background: #f7f7f7; }
+.moyu-phone-root .chat-name { font-size: 14px; }
+.moyu-phone-root .chat-last-msg { display: block; }
+.moyu-phone-root .chat-pin-mark svg { width: 12px; height: 12px; }
+.moyu-phone-root .function-icon { background: #07c160; color: #fff; }
+.moyu-phone-root .function-item:nth-child(2) .function-icon { background: #218be2; }
+.moyu-phone-root .wechat-discover .function-item > svg { margin-inline-start: auto; color: #777; }
+.moyu-phone-root .contacts-scrollable { padding-inline-end: 25px; background: #fff; }
+.moyu-phone-root .contacts-index {
+  position: absolute;
+  inset-inline-end: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 11;
+  display: grid;
+  max-height: 100%;
+  overflow: auto;
+}
+.moyu-phone-root .contacts-index-letter {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  background: #f6f6f6;
+  font-size: 11px;
+}
+.moyu-phone-root .chat-avatar,
+.moyu-phone-root .contact-avatar,
+.moyu-phone-root .message-avatar,
+.moyu-phone-root .moment-avatar,
+.moyu-phone-root .moments-own-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #e2edeb;
+  color: #285f52;
+  font-weight: 600;
+}
+.moyu-phone-root .moment-avatar { width: 100%; height: 100%; border-radius: inherit; }
+.moyu-phone-root .wechat-group-avatar {
+  display: grid;
+  gap: 2px;
+  grid-template-columns: repeat(2, 1fr);
+  padding: 2px;
+  box-sizing: border-box;
+  background: #ddd;
+}
+.moyu-phone-root .wechat-group-tile {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  background: #f3f8f5;
+  color: #285f52;
+  min-width: 0;
+  font-size: 10px;
+}
+.moyu-phone-root .wechat-app :is(.chat-avatar,.contact-avatar,.message-avatar,.moment-avatar,.moments-own-avatar,.wechat-group-tile,.moment-img-placeholder) img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.moyu-phone-root .wechat-app .chat-room { background: #ededed !important; }
+.moyu-phone-root .wechat-app .chat-messages { padding: 10px 11px 5px; }
+.moyu-phone-root .wechat-app .chat-message { margin-bottom: 12px; }
+.moyu-phone-root .message-content { position: relative; min-width: 0; }
+.moyu-phone-root .message-text, .moyu-phone-root .moment-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.moyu-phone-root .wechat-message-nick { color: #656565; display: block; font-size: 12px; margin-bottom: 4px; }
+.moyu-phone-root .wechat-quote,
+.moyu-phone-root .wechat-reply-bar {
+  margin: 5px 0 0;
+  border-radius: 4px;
+  color: #454545;
+  background: #e4e4e4;
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.moyu-phone-root .wechat-quote-button {
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  min-height: 25px;
+  min-width: 28px;
+  color: #505050;
+}
+.moyu-phone-root .wechat-quote-button svg { width: 15px; height: 15px; }
+.moyu-phone-root .message-right .wechat-quote-button { align-self: end; }
+.moyu-phone-root .wechat-reply-bar { display: flex; align-items: center; justify-content: space-between; margin: 4px 12px 0; }
+.moyu-phone-root .wechat-reply-bar span { min-width: 0; text-overflow: ellipsis; overflow: hidden; }
+.moyu-phone-root .message-voice { display: block; }
+.moyu-phone-root .message-voice summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.moyu-phone-root .message-voice summary::-webkit-details-marker { display: none; }
+.moyu-phone-root .wechat-voice-text { margin-top: 5px; font-size: 12px; }
+.moyu-phone-root .rp-main { color: #fff; }
+.moyu-phone-root .rp-subtitle, .moyu-phone-root .rp-footer { color: #fff !important; }
+.moyu-phone-root .wechat-app .chat-input-area { background: #f7f7f7 !important; }
+.moyu-phone-root .wechat-app .chat-input { flex: 1; min-width: 0; min-height: 36px; max-height: 110px; resize: vertical; font-size: 16px; }
+.moyu-phone-root .chat-send-btn,
+.moyu-phone-root .wechat-primary {
+  background: #07a34f;
+  color: #fff;
+  border-radius: 5px;
+  min-height: 36px;
+  padding: 7px 12px;
+}
+.moyu-phone-root .wechat-chat-extra { display: flex; flex-wrap: wrap; align-items: end; gap: 5px; padding: 0 12px 8px; }
+.moyu-phone-root .wechat-chat-extra input { max-width: 118px; }
+.moyu-phone-root .wechat-form { display: grid; gap: 13px; padding: 14px; }
+.moyu-phone-root .wechat-form label:not(.wechat-member) { display: grid; gap: 4px; }
+.moyu-phone-root .wechat-app :is(input:not([type="checkbox"]), select, textarea) {
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid #d8d8d8;
+  background-color: #fff;
+  border-radius: 6px;
+  color: #191919;
+  font: 16px/1.35 system-ui, sans-serif;
+  box-sizing: border-box;
+}
+.moyu-phone-root .wechat-app input[type="checkbox"] { accent-color: #07a34f; margin-inline: 0 5px; }
+.moyu-phone-root .wechat-members { border: 1px solid #e5e5e5; min-width: 0; }
+.moyu-phone-root .wechat-member,
+.moyu-phone-root .wechat-profile-header { display: flex; align-items: center; padding: 5px 0; gap: 7px; }
+.moyu-phone-root .wechat-member input { margin-inline-start: auto !important; }
+.moyu-phone-root .wechat-profile-header { background: #f7f7f7; padding: 10px; border-radius: 7px; }
+.moyu-phone-root .wechat-empty,
+.moyu-phone-root .wechat-muted { color: #575757; font-size: 13px; padding: 7px 12px; margin: 0; }
+.moyu-phone-root .wechat-empty { text-align: center; padding: 20px 12px; }
+.moyu-phone-root .wechat-action,
+.moyu-phone-root .wechat-proactive,
+.moyu-phone-root .wechat-older { background: #f3f5f4; border-radius: 5px; padding: 8px 10px; }
+.moyu-phone-root .wechat-proactive,
+.moyu-phone-root .wechat-older { display: block; margin: 8px auto; color: #275e4d; min-height: 36px; }
+.moyu-phone-root .wechat-feedback { flex: none; padding: 5px 12px; font-size: 13px; color: #235b4f; background: #e6f7ed; }
+.moyu-phone-root .wechat-feedback[data-error="true"] { color: #90251e; background: #fff0ee; }
+.moyu-phone-root .moments-page { flex: 1; overflow-y: auto; }
+.moyu-phone-root .moments-header { position: relative; margin-bottom: 24px; }
+.moyu-phone-root .moments-cover { height: 180px; background: #647d7e url('../assets/phone/wallpaper.jpg') center 63% / cover; }
+.moyu-phone-root .moments-profile {
+  position: absolute;
+  right: 15px;
+  bottom: -17px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fff;
+  text-shadow: 0 1px 3px #171717;
+}
+.moyu-phone-root .moments-own-avatar { height: 61px; width: 61px; border-radius: 6px; border: 2px solid #fff; text-shadow: none; }
+.moyu-phone-root .moment-author { display: block; }
+.moyu-phone-root .wechat-moment-actions { position: relative; margin-left: auto; }
+.moyu-phone-root .moment-action-btn { padding: 0; width: 34px; min-height: 27px; }
+.moyu-phone-root .moment-action-btn svg, .moyu-phone-root .interaction-likes svg { width: 15px; height: 15px; color: #576b95; flex: none; }
+.moyu-phone-root .action-popup-btn { border-radius: 0; background: transparent; min-height: 35px; }
+.moyu-phone-root .action-popup { right: 37px; }
+.moyu-phone-root .moment-img-placeholder {
+  position: relative;
+  aspect-ratio: 1;
+  height: auto;
+  min-height: 0;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  color: #454545;
+}
+.moyu-phone-root .wechat-photo-message { width: min(156px, 57vw); }
+.moyu-phone-root .moments-location { font-size: 12px; color: #576b95; }
+.moyu-phone-root .moment-time { color: #616161; margin-right: 6px; }
+.moyu-phone-root .wechat-inline { background: none; color: #576b95; padding-inline: 7px; font-size: 12px; }
+.moyu-phone-root .wechat-moment-reply { display: flex; align-items: center; gap: 5px; margin-top: 6px; }
+.moyu-phone-root .wechat-moment-reply input { flex: 1; }
+.moyu-phone-root .wechat-moment-visibility-options { border: 1px solid #e5e5e5; }
+.moyu-phone-root .wechat-moment-visibility-contact {
+  display: flex !important;
+  align-items: center;
+  justify-content: start;
+  gap: 8px;
+}
