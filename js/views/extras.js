@@ -353,6 +353,7 @@ async function renderReader(root, story, nodes, extraId) {
     const err = v.error;
     const box = el('div', { class: 'err' }, el('div', { class: 'h', text: '⚠ ' + (err.message || '出错了') }));
     if (err.hint) box.append(el('div', { class: 'hint', text: err.hint }));
+    if (err.diagnostic) box.append(el('div', { class: 'hint', text: err.diagnostic }));
     const recoverable = recoverableOutput(err);
     if (recoverable && !v.relayJob) {
       const raw = el('details', {}, el('summary', { text: '原始信息' }), el('pre', { text: recoverable }));
@@ -361,7 +362,8 @@ async function renderReader(root, story, nodes, extraId) {
       raw);
       return box;
     }
-    if (err.detail) box.append(el('pre', { text: [err.url, err.detail].filter(Boolean).join('\n') }));
+    if (err.detail) box.append(el('details', {}, el('summary', { text: '原始信息' }),
+      el('pre', { text: [err.url, err.detail].filter(Boolean).join('\n') })));
     return box;
   }
 
@@ -529,7 +531,8 @@ async function renderReader(root, story, nodes, extraId) {
     const saved = resuming ? v.relayContext : null;
     const outputBoundary=resuming?!!saved?.outputBoundary:true;
     const resumeJob = resuming ? v.relayJob : null;
-    const conn = resuming ? saved?.connection : await extraConnection(v?.connectionId || x.connectionId);
+    let route;
+    let conn = resuming ? saved?.connection : await extraConnection(v?.connectionId || x.connectionId);
     if (!conn) { toast('这篇番外的 API 未选择或已被删除，请点右上角选择番外 API'); return; }
     const ctrl = new AbortController();
     if (!v) st.recall = ctrl;
@@ -543,8 +546,8 @@ async function renderReader(root, story, nodes, extraId) {
     const continuation = resuming ? saved.mode === 'continue' : mode === 'continue';
     const previousText = stripReasoning(v?.text,{streaming:true});
     const messages = [...ctx.messages];
-    if (mode === 'continue') {
-      base = stripReasoning(v.text,{streaming:true});
+    if (continuation) {
+      if (!resuming) base = stripReasoning(v.text,{streaming:true});
       messages.push({ role: 'assistant', content: base }, { role: 'user', content: '（接着当前版本末尾往下写。已写内容保留，不重复，不另起标题；即使上一段已有收束，也按新进展继续。）' + (note ? '\n【本次续写要求】\n' + note : '') });
     } else if (!resuming) {
       v = { id: uid(), text: '', createdAt: Date.now(), request: x.request, context: ctx, layout:ctx.info.layout || '', layoutVersion:1, variant:x.variant || '', cast:x.cast, connectionId:conn.id };
@@ -572,9 +575,16 @@ async function renderReader(root, story, nodes, extraId) {
         system: ctx.system, messages, signal: ctrl.signal, maxTokens: Number(conn.maxTokens) || Math.min(8000, Math.ceil(lengthOf(x.length)[1] * 2) + 1500),
         resumeJob, relayServer: saved?.server || '',
         outputBoundary,
-        onJob: async (jobId, server) => {
+        routeSnapshot: saved?.routes,
+        onModelChange: resuming && previousText.length > base.length ? null : async next => {
+          delete v.relayJob; delete v.relayContext;
+          conn = next;
+          v.model = next.model;
+          await save();
+        },
+        onJob: async (jobId, server, routes) => {
           v.relayJob = jobId;
-          v.relayContext = { server, base, mode, outputBoundary, inChars: ctx.info.totalChars + base.length,
+          v.relayContext = { server, routes, base, mode: continuation ? 'continue' : 'new', outputBoundary, inChars: ctx.info.totalChars + base.length,
             connection: { ...Object.fromEntries(['model', 'stream', 'priceMode', 'pricePerCall', 'priceIn', 'priceOut', 'priceCache', 'currency'].map((k) => [k, conn[k]])), format: guessFormat(conn) } };
           try { await db.put('extras', x); }
           catch { throw new ApiError('storage', '无法保存后台任务', { hint: '请先检查设备存储空间，再重试。' }); }
@@ -590,8 +600,10 @@ async function renderReader(root, story, nodes, extraId) {
       }, { requestKind: resuming ? '接回番外' : continuation ? '续写番外' : '番外', storyId: story.id });
       v.text = resuming && previousText.length > base.length + r.text.length ? previousText : base + r.text;
       v.status = r.truncated ? 'partial' : 'done';
+      route = r.route;
       usageRaw = r.usage || null;
     } catch (e) {
+      route = e.route;
       const err = e instanceof ApiError ? e.toJSON() : { message: String(e?.message || e) };
       usageRaw=e?.usage || usageRaw;
       const received = base + (e?.partial ?? (v.text || '').slice(base.length));
@@ -602,7 +614,7 @@ async function renderReader(root, story, nodes, extraId) {
         v.status = 'streaming'; autoResume = err.kind === 'relay_network';
         v.error = err.kind === 'relay_throttled'
           ? { ...err, hint: '请稍等再手动接回，原任务仍可取回。' }
-          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。完成后 30 分钟内可以取回。' };
+          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成，回到前台或恢复网络后会自动接回，也可点“接回后台生成”。完成后最多保留 10 分钟，满额时可能提前清理。' };
       } else if (err.kind === 'aborted') { v.stopped = has; v.status = has ? 'partial' : 'error'; v.error = has ? null : { message: '已停止', hint: '还没写出内容就停下了，可以点“重写”。' }; }
       else { v.status = has ? 'partial' : 'error'; v.error = err; if (!resuming) v.retryAfter = Date.now() + 10000; }
     } finally {
@@ -613,12 +625,12 @@ async function renderReader(root, story, nodes, extraId) {
       const outChars = Math.max(0, (v.text || '').length - base.length) + recoverableOutput(v.error).length;
       if (!pendingRelay && (outChars > 0 || usageRaw)) {
         const u = normalizeUsage(usageRaw, { inChars: v.relayContext?.inChars ?? ctx.info.totalChars + base.length, outChars });
-        const c = computeCost(u, conn);
+        const c = computeCost(u, route || conn);
         if (continuation && v.usageN) {
           v.usageN = { input: v.usageN.input + u.input, cached: (v.usageN.cached || 0) + u.cached, output: v.usageN.output + u.output, est: v.usageN.est || u.est };
           v.cost = c && v.cost && v.cost.currency === c.currency ? { ...c, amount: v.cost.amount + c.amount, est: v.cost.est || c.est } : (c || v.cost || null);
         } else { v.usageN = u; v.cost = c; }
-        await recordUsage({ kind: '番外', storyId: story.id, model: conn.model, usage: u, cost: c, requestId: v.relayJob ? v.relayContext.server + '/' + v.relayJob : null });
+        await recordUsage({ kind: '番外', storyId: story.id, connectionId: route?.id, slot: route?.slot, model: conn.model, usage: u, cost: c, requestId: v.relayJob ? v.relayContext.server + '/' + v.relayJob : null });
       }
       if (!pendingRelay) { delete v.relayJob; delete v.relayContext; relayRetry = 0; clearTimeout(relayTimer); }
       else if ((v.text || '').length > previousText.length) relayRetry = 0;

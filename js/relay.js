@@ -1,7 +1,7 @@
 import { db } from './db.js';
 
 const HINT = '检查设置里的服务器地址和口令；也可以在连接里关掉“经服务器转发”改直连。';
-const EXPIRED_HINT = '转发结果最多保留 30 分钟，缓存满时旧结果可能提前清理。已收到的文字已保留，可以续写或重新生成。';
+const EXPIRED_HINT = '转发结果最多保留 10 分钟，缓存满时旧结果可能提前清理。已收到的文字已保留，可以续写或重新生成。';
 export class RelayError extends Error {
   constructor(kind, message, { hint = HINT, status = 0 } = {}) { super(message); this.kind = kind; this.hint = hint; this.status = status; }
 }
@@ -59,32 +59,47 @@ export async function cancelRelayJob(id, server) {
 }
 
 /** 返回 fetch 形状的 Response；重放从 0 开始，继续复用原有模型解析器。 */
-export async function relayFetch(url, init, { config, resumeJob = null, relayServer = '', onJob = () => {}, onSubmit = () => {} } = {}) {
+export async function relayFetch(url, init, { config, resumeJob = null, relayServer = '', onJob = () => {}, onSubmit = () => {}, vertex, onReport, watchProgress = false } = {}) {
   config ||= await getRelay();
   if (!config.on || !config.url || !config.token) throw new RelayError('relay_config', '请先在设置里启用服务器转发');
   if (relayServer && relayUrl(config.url) !== relayUrl(relayServer)) throw new RelayError('relay_config', '这一章在另一台转发服务器上，请恢复原来的服务器设置后接回');
   const { signal } = init;
   signal?.throwIfAborted();
   let id = resumeJob;
-  const cancelJob = () => { if (id) void call(config, '/jobs/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }).catch(() => {}); };
+  let cancelled = false;
+  const cancelJob = () => {
+    if (!id || cancelled) return;
+    cancelled = true;
+    void call(config, '/jobs/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }).catch(() => {});
+  };
   const onAbort = () => { if (!['idle', 'leave', 'reconnect'].includes(signal.reason)) cancelJob(); };
   signal?.addEventListener('abort', onAbort, { once: true });
   let reader;
   const cleanup = () => signal?.removeEventListener('abort', onAbort);
+  const reportError = async res => {
+    if (!onReport || res.ok) return;
+    try { onReport(null, (await res.json()).relay); } catch {}
+  };
   const state = async () => {
     const res = await call(config, '/jobs/' + encodeURIComponent(id), { signal });
+    await reportError(res);
     if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已无法取回', { status: 404, hint: EXPIRED_HINT });
     if (res.status === 429) throw new RelayError('relay_throttled', '转发服务器暂时限制接回', { status: 429 });
     if (!res.ok) throw new RelayError('relay_network', '暂时无法查询转发任务', { status: res.status });
-    return res.json();
+    const job = await res.json();
+    onReport?.(job.trace, job.relay);
+    return job;
   };
   try {
     if (!id) {
       onSubmit();
+      // 创建请求发出后须先拿到编号，才能在用户恰好点停止时取消服务器上的任务。
       const res = await call(config, '/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body }), signal });
+        body: JSON.stringify({ url, method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body, vertex }),
+        signal: AbortSignal.timeout(30_000) });
       if (!res.ok) {
         const error = await res.json().catch(() => ({}));
+        onReport?.(null, error.relay);
         if (res.status === 503 && String(error.error || '').startsWith('转发任务已满')) {
           throw new RelayError('relay_capacity', '转发服务器暂时接不了新任务', {
             status: 503,
@@ -93,12 +108,45 @@ export async function relayFetch(url, init, { config, resumeJob = null, relaySer
         }
         throw new RelayError('relay_job', error.error || '转发服务器没有接受任务', { status: res.status });
       }
-      id = (await res.json()).id;
+      const created = await res.json();
+      onReport?.(null, created.relay);
+      id = created.id;
       if (typeof id !== 'string' || !id) throw new RelayError('relay_network', '转发服务器没有返回任务编号');
+      if (signal?.aborted) {
+        onAbort();
+        if (cancelled) signal.throwIfAborted();
+      }
       try { await onJob(id, relayUrl(config.url)); } catch (e) { cancelJob(); throw e; }
       if (signal?.aborted) { onAbort(); signal.throwIfAborted(); }
     }
-    const res = await call(config, '/jobs/' + encodeURIComponent(id) + '/stream?from=0', { signal });
+    // 只在等待首个上游响应时查询进度。接回、轮询都不会创建新任务。
+    let poll;
+    let waiting = true;
+    const progress = async () => {
+      try {
+        const res = await call(config, '/jobs/' + encodeURIComponent(id), { signal });
+        if (!res.ok) return;
+        const job = await res.json();
+        if (waiting) onReport?.(job.trace, job.relay);
+      } catch { /* 进度查询失败不影响原订阅 */ }
+      if (waiting && !signal?.aborted) poll = setTimeout(progress, 2000);
+    };
+    if (watchProgress) poll = setTimeout(progress, 1500);
+    let res;
+    try {
+      res = await call(config, '/jobs/' + encodeURIComponent(id) + '/stream?from=0', { signal });
+    } finally {
+      waiting = false;
+      clearTimeout(poll);
+    }
+    const metadata = res.headers.get('X-Moyu-Relay');
+    if (metadata) {
+      try {
+        const relay = JSON.parse(metadata);
+        onReport?.(relay.trace, relay);
+      } catch { /* 旧版本转发器无进度数据 */ }
+    }
+    await reportError(res);
     if (res.status === 404) throw new RelayError('relay_expired', '后台生成任务已无法取回', { status: 404, hint: EXPIRED_HINT });
     if (res.status === 429) throw new RelayError('relay_throttled', '转发服务器暂时限制接回', { status: 429 });
     if (!res.ok) throw new RelayError('relay_network', '连不上转发服务器的生成任务', { status: res.status });

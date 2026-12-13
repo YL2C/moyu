@@ -35,9 +35,10 @@ window.fetch = async (url, init = {}) => {
   if (init.method === 'DELETE') return json({ state: 'error' });
   if (String(url).includes('/stream?')) {
     if (mode === 'offline') throw new TypeError('网络断开');
-    let body = frame('新的一段');
+    const reply = text => frame(String(url).includes('/created-job/') ? '[MOYU_FINAL]\n' + text + '\n[/MOYU_FINAL]' : text);
+    let body = reply('新的一段');
     if (mode === 'running') body = new ReadableStream({ start(controller) {
-      controller.enqueue(encoder.encode(frame('生成到一半')));
+      controller.enqueue(encoder.encode(reply('生成到一半')));
       init.signal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
     } });
     return new Response(body, { headers: { 'X-Upstream-Status': '200', 'X-Upstream-Content-Type': 'text/event-stream', 'X-Job-State': mode === 'running' ? 'running' : 'done' } });

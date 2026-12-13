@@ -39,7 +39,7 @@ async function importKey(pem) {
 const tokens = new Map(); // client_email|key id → { token, exp }
 
 /** 拿访问令牌（有效期内复用，快过期时重新换） */
-export async function getAccessToken(sa) {
+export async function getAccessToken(sa, signal) {
   const k = sa.client_email + '|' + (sa.private_key_id || '');
   const hit = tokens.get(k);
   const now = Math.floor(Date.now() / 1000);
@@ -53,7 +53,7 @@ export async function getAccessToken(sa) {
   let res;
   try {
     res = await fetch(tokenUri, {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + assertion,
     });
   } catch (e) {
@@ -75,14 +75,18 @@ export async function getAccessToken(sa) {
 /** 地区 → 接口地址（global 用总域名，其余用 地区-aiplatform） */
 export function vertexBaseUrl(sa, region) {
   const loc = String(region || 'global').trim() || 'global';
-  const host = sa.api_base ? String(sa.api_base).replace(/\/+$/, '') : (loc === 'global' ? 'https://aiplatform.googleapis.com' : `https://${loc}-aiplatform.googleapis.com`);
+  if (!/^[a-z0-9-]+$/.test(loc)) throw new VertexError('Vertex 地区格式不正确');
+  const host = sa.api_base ? String(sa.api_base).replace(/\/+$/, '')
+    : loc === 'global' ? 'https://aiplatform.googleapis.com'
+    : ['us', 'eu'].includes(loc) ? `https://aiplatform.${loc}.rep.googleapis.com`
+    : `https://${loc}-aiplatform.googleapis.com`;
   return `${host}/v1/projects/${encodeURIComponent(sa.project_id)}/locations/${encodeURIComponent(loc)}/endpoints/openapi`;
 }
 
 /** 把 Vertex 连接换成一条可以直接用的 OpenAI 兼容连接 */
-export async function resolveVertex(conn) {
+export async function resolveVertex(conn, signal) {
   const sa = parseServiceAccount(conn.apiKey);
-  const token = await getAccessToken(sa);
+  const token = await getAccessToken(sa, signal);
   const m = String(conn.model || '').trim();
   return { ...conn, format: 'openai', baseUrl: vertexBaseUrl(sa, conn.region), apiKey: token, model: m.includes('/') ? m : 'google/' + m };
 }

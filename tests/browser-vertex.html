@@ -1,0 +1,78 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨游 Vertex 验收</title><link rel="stylesheet" href="../css/app.css">
+<style>body{overflow:auto;height:auto}#report{white-space:pre-wrap}#fixture{height:700px;position:relative}#fixture .view{height:100%}</style>
+<pre id="report">正在验证…</pre><div id="fixture"></div><div id="toast"></div>
+<script type="module">
+import { db } from '../js/db.js';
+import { render as settings } from '../js/views/settings.js';
+import { render as play } from '../js/views/play.js';
+
+if (!['localhost','127.0.0.1'].includes(location.hostname) || location.port !== '8976') throw new Error('仅允许独立本机测试端口');
+const root = document.querySelector('#fixture');
+const report = document.querySelector('#report');
+const checks = [];
+const check = (ok, msg) => {
+  if (!ok) throw new Error(msg);
+  checks.push(msg);
+  report.textContent = checks.join('\n');
+};
+async function waitFor(fn) {
+  for (let i = 0; i < 200; i++) {
+    if (await fn()) return;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error('等待超时 ' + fn);
+}
+
+const real = window.fetch;
+const models = [];
+window.fetch = async (url, init) => {
+  if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'short' });
+  if (!String(url).includes('aiplatform.googleapis.com')) throw new Error('未知测试地址');
+  const { model } = JSON.parse(init.body);
+  models.push(model);
+  if (model.endsWith('carbon')) return new Response('', { status: 429 });
+  return Response.json({ choices: [{ message: { content: '[MOYU_FINAL]\n新正文\n[/MOYU_FINAL]' }, finish_reason: 'stop' }] });
+};
+let dispose;
+try {
+  const key = await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5', modulusLength:2048, publicExponent:new Uint8Array([1,0,1]), hash:'SHA-256'}, true, ['sign','verify']);
+  const pem = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', key.privateKey))));
+  for (const id of ['A', 'B', 'C', 'D', 'X']) {
+    const region = 'CD'.includes(id) ? 'europe-west2' : 'global';
+    const project = 'AC'.includes(id) ? 'first' : 'second';
+    const model = id === 'X' ? 'gemini-4-argon' : 'gemini-4-carbon';
+    localStorage.removeItem('moyu.vertex.cool.' + JSON.stringify([id, model, region]));
+    await db.put('connections', { id, format: 'vertex', name: '线路' + id, region, model, mt8000: true,
+      priceMode: 'call', pricePerCall: id === 'X' ? 7 : 3, currency: 'CNY',
+      apiKey: JSON.stringify({ project_id: project, private_key: pem, type: 'service_account', client_email: project + '@example.test' }) });
+  }
+  await settings(root, {});
+  const card = [...root.querySelectorAll('.card')].find(el => el.textContent.includes('线路A') && el.textContent.includes('编辑 / 测试'));
+  [...card.querySelectorAll('button')].find(b => b.textContent === '编辑 / 测试').click();
+  const selects = () => [...document.querySelectorAll('select[aria-label^=备用]')];
+  await waitFor(() => selects().length === 3);
+  check(selects().every(s => !s.querySelector('[value=X]') && !s.querySelector('[value=A]')), '只显示同模型备用连接');
+  selects().forEach((el,i) => { el.value = ['C','B','D'][i]; });
+  [...document.querySelectorAll('.sheet button')].find(b => b.textContent === '保存').click();
+  await waitFor(async () => (await db.get('connections','A')).vertexBackups?.join() === 'C,B,D');
+  check(true, '按自选顺序保存三个备用连接');
+  await waitFor(() => !document.querySelector('.sheet'));
+  const story = { id: 'test-vertex', title: '测试', connectionId: 'A', headId: null, memEvery: 0, modules: {}, cards: [] };
+  await db.delStory(story.id);
+  await db.put('stories', story);
+  root.replaceChildren();
+  dispose = await play(root, { id: story.id });
+  [...root.querySelectorAll('button')].find(b => b.textContent === '开始').click();
+  await waitFor(() => document.querySelector('.sheet')?.textContent.includes('是否仅本轮换模型'));
+  check(models.length === 3 && models.every(m => m.endsWith('carbon')), '三次失败才弹窗，未自动切换模型');
+  [...document.querySelectorAll('.menu-list button')].find(b => b.textContent.includes('线路X')).click();
+  const current = async () => db.get('nodes', (await db.get('stories', story.id)).headId);
+  await waitFor(async () => (await current())?.status === 'done');
+  const node = await current();
+  check(models.length === 4 && node.text === '新正文' && node.model === 'gemini-4-argon', '确认后只生成一次新正文');
+  check(node.cost.amount === 7 && (await db.get('stories',story.id)).connectionId === 'A', '按新模型计费，故事默认连接不变');
+  report.textContent += '\n全部 ' + checks.length + ' 项通过。';
+} catch (e) { report.textContent += '\nFAIL: ' + e.stack; }
+finally { window.fetch = real; dispose?.(); }
+</script></html>

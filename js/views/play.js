@@ -4,6 +4,7 @@ import { db, exportStory } from '../db.js';
 import { el, uid, toast, menu, promptText, sheet, saveFile, autoGrow, insertAtCursor, approxTokens } from '../util.js';
 import { resolveConnection, resolveMemoryConnection, canUseMemoryConnection, MEMORY_CONNECTION_HINT, getConnections, connLabel, getPrefs, go, getModules, setCurrentStory, getGlobalMemo, watchStory, usesPatentTheme } from '../state.js';
 import { streamWithRetry, ApiError, holdStoryJob, releaseStoryJob } from '../api.js';
+import { slotName } from '../vertex-routes.js';
 import { cancelRelayJob } from '../relay.js';
 import { buildContext, CONTINUE_MSG, rewriteMsg, directorBlock, splitNames, latestCheckpoint } from '../prompt.js';
 import { runStoryRecall } from '../story-recall.js';
@@ -422,6 +423,7 @@ export async function render(root, { id }) {
         el('button', { class: 'btn small ghost', onclick: () => { navigator.clipboard?.writeText(`${err.message}\n${raw}`).then(() => toast('已复制'), () => toast('复制失败')); } }, '复制')
       ), pre);
     }
+    if (err.diagnostic) box.append(el('div', { class: 'hint', text: err.diagnostic }));
     return box;
   }
 
@@ -429,6 +431,7 @@ export async function render(root, { id }) {
     const live = st.streaming?.id === n.id;
     const picking = st.pick === n.id;
     const wrap = el('div', { class: 'turn', 'data-id': n.id });
+    if (live && st.streaming.progress) wrap.append(el('div', { class: 'hint', role: 'status', text: st.streaming.progress }));
     if (n.kind === 'ooc') {
       const box = el('div', { class: 'gm ooc' });
       for (const p of paragraphs(n.text)) box.append(el('p', {}, inlineText(p, getPrefs().emphasis !== false, getPrefs().dialogueColor !== false)));
@@ -774,7 +777,8 @@ export async function render(root, { id }) {
     st.conn = await resolveConnection(story);
     const saved = resumeJob && reuse?.relayContext;
     const original = saved ? (await getConnections()).find((c) => c.id === saved.connectionId) : st.conn;
-    const conn = saved ? { ...original, ...saved.connection } : st.conn;
+    let conn = saved ? { ...original, ...saved.connection } : st.conn;
+    let route;
     let a;
     if (continueNode) a = continueNode;
     else if (reuse) { a = reuse; if (!resumeJob) a.text = ''; }
@@ -801,7 +805,7 @@ export async function render(root, { id }) {
       const last = ctx.messages[ctx.messages.length - 1];
       if (last && last.role === 'user') last.content += directorBlock(extraDirector);
     }
-    if (continueNode && base.trim()) {
+    if (continuation && base.trim()) {
       ctx.messages.push({ role: 'assistant', content: base }, { role: 'user', content: rewriteNote != null ? rewriteMsg(rewriteNote) : CONTINUE_MSG });
     }
     st.lastCtx = ctx;
@@ -817,6 +821,20 @@ export async function render(root, { id }) {
     let lastSave = 0;
     let usageRaw = null;
     let cacheMode = saved?.cacheMode || '';
+    let countdown;
+    const progress = ({ slot, count, waitUntil }) => {
+      clearInterval(countdown);
+      const paint = () => {
+        if (st.streaming?.id !== a.id) return;
+        const seconds = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1000));
+        st.streaming.progress = seconds ? `连接 ${slotName(slot)} 限流，${seconds} 秒后自动重试`
+          : count > 1 || slot ? `正在使用连接 ${slotName(slot)} · 第 ${count}/3 次` : '';
+        if (!seconds) clearInterval(countdown);
+        updateLive(a);
+      };
+      if (waitUntil > Date.now()) countdown = setInterval(paint, 1000);
+      paint();
+    };
     let pendingRelay = false;
     let autoResume = false;
     const persist = () => db.put('nodes', a).catch(() => {});
@@ -857,7 +875,18 @@ export async function render(root, { id }) {
         system: ctx.system, messages: ctx.messages, signal: ctrl.signal,
         cachePrefix: ctx.cachePrefix,
         cacheScope: JSON.stringify([story.id, ctxPath[0]?.id, latestCheckpoint(ctxPath)?.node.id]),
-        resumeJob, relayServer: saved?.server || '',
+        resumeJob, relayServer: saved?.server || '', routeSnapshot: saved?.routes,
+        onProgress: progress,
+        onModelChange: resumeJob && previousText.length > base.length ? null : async next => {
+          if (a.relayJob) releaseStoryJob(a.relayJob);
+          delete a.relayJob; delete a.relayContext;
+          conn = next;
+          st.streaming.progress = '';
+          a.model = next.model;
+          updateLive(a);
+          cacheMode = '';
+          await persist();
+        },
         outputBoundary,
         onCache: ({ mode, created }) => {
           if (mode !== undefined) cacheMode = mode;
@@ -867,11 +896,11 @@ export async function render(root, { id }) {
           void recordUsage({ kind: '创建 Gemini 缓存', storyId: story.id, model: conn.model, usage,
             cost: computeCost(usage, conn), cacheMode: 'vertex-explicit' });
         },
-        onJob: async (jobId, server) => {
+        onJob: async (jobId, server, routes) => {
           if (a.relayJob && a.relayJob !== jobId) releaseStoryJob(a.relayJob);
           holdStoryJob(jobId);
           a.relayJob = jobId;
-          a.relayContext = { server, styleSent, connectionId: conn.id, base, continuation, usageKind, outputBoundary, cacheMode,
+          a.relayContext = { server, routes, styleSent, connectionId: conn.id, base, continuation, usageKind, outputBoundary, cacheMode,
             inChars: ctx.info.totalChars + (continueNode ? base.length : 0),
             connection: Object.fromEntries(['format', 'model', 'stream', 'priceMode', 'pricePerCall', 'priceIn', 'priceOut', 'priceCache', 'priceCacheWrite', 'currency'].map((k) => [k, conn[k]])) };
           try { await db.put('nodes', a); }
@@ -880,6 +909,7 @@ export async function render(root, { id }) {
         onText: (_d, full) => {
           // 接回时服务器从头重放：没追上之前不动画面，免得正文倒回去再长出来
           if (resumeJob && base.length + full.length < previousText.length) return;
+          st.streaming.progress = '';
           a.text = base + full; a.thinking = false;
           updateLive(a);
           const now = Date.now();
@@ -890,6 +920,7 @@ export async function render(root, { id }) {
         queueStory: 'play', requestKind: resumeJob ? '接回正文' : reuse ? '重试正文' : usageKind, storyId: story.id,
         onRetry: (e) => toast(`${e.message}，自动重试中…`),
       });
+      route = r.route;
       a.text = base + r.text;
       a.status = r.truncated ? 'partial' : 'done';
       a.finish = r.finish || null;
@@ -897,6 +928,7 @@ export async function render(root, { id }) {
       a.flagged = !!r.flagged;
     } catch (e) {
       const err = e instanceof ApiError ? e.toJSON() : { kind: 'unknown', message: String(e?.message || e) };
+      route = e.route;
       usageRaw=e?.usage || usageRaw;
       const received = base + (e?.partial || '');
       a.text = a.relayJob && previousText.length > received.length ? previousText : received;
@@ -907,7 +939,7 @@ export async function render(root, { id }) {
         autoResume = err.kind === 'relay_network';
         a.error = err.kind === 'relay_throttled'
           ? { ...err, hint: '请稍等再手动接回，原任务仍可取回。' }
-          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；完成后 30 分钟内可以取回。' };
+          : { ...err, message: autoResume && relayRetry < 40 ? '连接断了，正在自动接回…' : '后台生成待接回', hint: '服务器仍会继续生成。恢复网络后会自动接回，也可以点“接回后台生成”；完成后最多保留 10 分钟，满额时可能提前清理。' };
       } else if (err.kind === 'aborted') {
         a.stopped = hasText;
         a.status = hasText ? 'partial' : 'error';
@@ -918,6 +950,7 @@ export async function render(root, { id }) {
         if (!resumeJob || err.kind === 'ratelimit') a.retryAfter = Date.now() + 10000;
       }
     } finally {
+      clearInterval(countdown);
       document.removeEventListener('visibilitychange', onHide);
       if (styleSent && (a.text?.trim() || a.error?.kind === 'output_format')) a.styleSent = styleSent;
       if (st.pendingFrame) { cancelAnimationFrame(st.pendingFrame); st.pendingFrame = 0; }
@@ -928,14 +961,14 @@ export async function render(root, { id }) {
       if (!pendingRelay && (outChars > 0 || usageRaw)) {
         const inChars = a.relayContext?.inChars ?? ctx.info.totalChars + (continueNode ? base.length : 0);
         const u = normalizeUsage(usageRaw, { inChars, outChars });
-        const c = computeCost(u, conn);
+        const c = computeCost(u, route || conn);
         // 续写/从某段重写：把这次的花费累加到同一条上
         if (continuation && a.usageN) {
           a.usageN = { input: a.usageN.input + u.input, cached: (a.usageN.cached || 0) + u.cached, written: (a.usageN.written || 0) + (u.written || 0),
             cacheReported: a.usageN.cacheReported || u.cacheReported, output: a.usageN.output + u.output, est: a.usageN.est || u.est };
           a.cost = c && a.cost && a.cost.currency === c.currency ? { ...c, amount: a.cost.amount + c.amount, est: a.cost.est || c.est } : (c || a.cost || null);
         } else { a.usageN = u; a.cost = c; }
-        await recordUsage({ kind: usageKind, storyId: story.id, model: conn?.model || a.model, usage: u, cost: c, cacheMode,
+        await recordUsage({ kind: usageKind, storyId: story.id, connectionId: route?.id, slot: route?.slot, model: conn?.model || a.model, usage: u, cost: c, cacheMode,
           requestId: a.relayJob ? (a.relayContext?.server || '') + '/' + a.relayJob : null });
       }
       if (!pendingRelay) { releaseStoryJob(a.relayJob); delete a.relayJob; delete a.relayContext; relayRetry = 0; clearTimeout(relayTimer); }
@@ -1388,13 +1421,15 @@ export async function render(root, { id }) {
       requests.length ? el('div', { class: 'section-title', text: '最近操作的请求次数' }) : null,
       requests.length ? el('div', { class: 'card' }, ...requests.slice(-30).reverse().map((x) =>
         el('div', { class: 'hint', text: [
-          new Date(x.at).toTimeString().slice(0, 5), x.kind, x.model, `${x.posts} 次请求`,
+          new Date(x.at).toTimeString().slice(0, 5), x.kind, x.model,
+          x.attempts?.length && x.relayPosts ? `${x.posts} 次提交` : `${x.posts} 次请求`,
+          x.attempts?.map(a => slotName(a.slot) + (a.status ? ' ' + a.status : '')).join(' → '),
           x.cachePosts ? `含 ${x.cachePosts} 次缓存请求` : '', x.relayPosts ? '经转发' : '',
           x.status ? `HTTP ${x.status}` : ({ ok: '完成', ratelimit: '限流', aborted: '已停止' }[x.outcome] || '失败'),
         ].filter(Boolean).join(' · ') }))) : null,
       log.length ? el('div', { class: 'section-title', text: '最近的调用' }) : null,
       log.length ? el('div', { class: 'card', style: { padding: '8px 14px' } }, ...log.slice(-30).reverse().map((x) => el('div', { class: 'row', style: { justifyContent: 'space-between', flexWrap: 'nowrap', fontSize: '13px', padding: '4px 0', borderBottom: '1px solid var(--line)' } },
-        el('span', { style: { whiteSpace: 'nowrap' }, text: `${new Date(x.at).toTimeString().slice(0, 5)} ${x.kind}` }),
+        el('span', { style: { whiteSpace: 'nowrap' }, text: `${new Date(x.at).toTimeString().slice(0, 5)} ${x.kind}${x.slot != null ? ' · ' + slotName(x.slot) : ''}` }),
         el('span', { style: { color: 'var(--text2)', textAlign: 'right' }, text: `${usageText(x)}${x.cost ? ' · ' + fmtMoney(x.cost) : ''}` })))) : null,
       el('div', { class: 'section-title', text: '本月（所有故事）' }),
       el('div', { class: 'card' },

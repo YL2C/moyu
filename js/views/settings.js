@@ -7,6 +7,7 @@ import { getConnections, getDefaultConnId, setDefaultConnId, getMemoryConnId, se
 import { listReadingFonts, importReadingFont, deleteReadingFont } from '../reading-fonts.js';
 import { FORMAT_LABEL, normalizeUrl, guessFormat, testConnection, listModels } from '../api.js';
 import { canCheckFlexTools, checkFlexTools } from '../flex-tool-check.js';
+import { sameVertexModel } from '../vertex-routes.js';
 import { parseServiceAccount } from '../vertex.js';
 import { getRelay, saveRelay, testRelay } from '../relay.js';
 import { DEFAULT_RULES } from '../prompt.js';
@@ -214,7 +215,7 @@ export async function render(root, { section }) {
         el('div', { class: 'field' }, el('label', { text: '转发口令' }), relayToken),
         el('div', { class: 'field' }, el('label', { text: '服务器地区' }), relayRegion),
         el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '启用服务器转发'), el('label', { class: 'switch' }, relayOn, el('span'))),
-        el('div', { class: 'hint', text: '切走或关掉网页后，正文仍可在服务器生成；完成后保留 30 分钟。普通备份不带口令。大陆服务器建议只转发国内可访问的中转站。' }),
+        el('div', { class: 'hint', text: '切走或关掉网页后，正文仍可在服务器生成；完成后保留 10 分钟。普通备份不带口令。大陆服务器建议只转发国内可访问的中转站。' }),
         el('div', { class: 'row' }, relayTest, el('button', { class: 'btn primary', onclick: async () => {
           try { await saveRelay(readRelay()); relayResult.textContent = '已保存。每个连接可以单独开关转发。'; toast('转发设置已保存'); }
           catch (e) { relayResult.textContent = e.message; }
@@ -570,12 +571,31 @@ export async function render(root, { section }) {
     const regionField = el('div', { class: 'field' }, el('label', { text: '地区' }), region, el('div', { class: 'hint', text: '一般填 global。' }));
     const vertexUrl = el('div', { class: 'hint', style: { wordBreak: 'break-all' } });
     regionField.append(vertexUrl);
+    const backupFields = el('div', { class: 'field' },
+      el('label', { text: '同模型备用连接' }),
+      el('div', { class: 'hint', text: '主连接为 A。遇到 429 按顺序切换，跳过冷却中的连接，含主连接最多尝试 3 次。经转发时会一并发送候选连接的临时令牌。多条线路可用时仅用隐式缓存。' }));
+    const backups = ['① B', '② C', '③ D'].map(label => {
+      const select = el('select', { 'aria-label': '备用 ' + label });
+      backupFields.append(el('div', { class: 'field' }, el('label', { text: '备用 ' + label }), select));
+      return select;
+    });
+    const fillBackups = (ids) => {
+      const choices = conns.filter(other => sameVertexModel({ id: c.id, model: model.value }, other));
+      backups.forEach((select, i) => {
+        select.replaceChildren(el('option', { value: '' }, '未选择'),
+          ...choices.map(other => el('option', { value: other.id }, connLabel(other) + ' · ' + (other.region || 'global'))));
+        select.value = ids[i] || '';
+      });
+    };
+    fillBackups(c.vertexBackups || []);
+    const selectedIds = () => backups.map(select => select.value);
+    model.addEventListener('input', () => fillBackups(selectedIds()));
     const showFmt = () => {
       const v = isV();
       cachePriceField.replaceChildren(el('label', { text: v ? '缓存存储价（每百万 token 每小时）' : '缓存写入价（每百万 token）' }), v ? priceCacheStorage : priceCacheWrite);
       cachePriceField.hidden = !v && fmt.value !== 'anthropic';
       baseField.style.display = keyField.style.display = v ? 'none' : '';
-      saField.style.display = regionField.style.display = v ? '' : 'none';
+      backupFields.style.display = saField.style.display = regionField.style.display = v ? '' : 'none';
       model.placeholder = v ? '例：gemini-3.8-flash' : '例：claude-sonnet-4-6、deepseek-chat';
       relayWarning.textContent = v && relayConfig.region === 'mainland' ? '大陆服务器连不上 Google，建议直连。' : '先在设置中保存转发服务器。关掉此开关即可恢复直连。';
       if (v) checkSa();
@@ -584,6 +604,7 @@ export async function render(root, { section }) {
     const read = () => ({
       ...c, name: name.value.trim(), format: fmt.value, baseUrl: isV() ? '' : base.value.trim(), apiKey: isV() ? saText.value.trim() : key.value.trim(),
       region: region.value.trim() || 'global',
+      vertexBackups: isV() ? selectedIds().filter(Boolean) : [],
       model: model.value.trim(), maxTokens: Number(maxT.value) || 8000, mt8000: true, temperature: temp.value === '' ? '' : Number(temp.value),
       contextLimitTokens: contextLimit.validity.valid && contextLimit.value ? Number(contextLimit.value) : '',
       stream: streamSw.checked, viaRelay: viaRelay.checked,
@@ -634,7 +655,7 @@ export async function render(root, { section }) {
           if (!fetched.length) return;
         }
         const m = await pickModel(fetched, model.value.trim());
-        if (m) { model.value = m; toast('已选择 ' + m); }
+        if (m) { model.value = m; model.dispatchEvent(new Event('input')); toast('已选择 ' + m); }
       },
     }, '获取模型列表');
     const refetch = el('button', { class: 'btn small ghost', onclick: () => { setFetched([]); getModels.click(); } }, '重新获取');
@@ -698,6 +719,7 @@ export async function render(root, { section }) {
       el('div', { class: 'field' }, el('label', { text: '模型名' }), model, dl,
         el('div', { class: 'row', style: { marginTop: '6px' } }, getModels, refetch),
         duplicate ? el('div', { class: 'hint' }, '已沿用原连接的凭证。选好模型后保存副本。') : null),
+      backupFields,
       el('div', { class: 'row', style: { alignItems: 'flex-start', flexWrap: 'nowrap' } },
         el('div', { class: 'field', style: { flex: 1 } }, el('label', { text: '输出上限' }), maxT,
           el('div', { class: 'hint', text: '每轮最多写多少（单位是 token）。一章加弹幕和选项常要 5000 左右；开了思考的模型思考也算在里面，可以再调大。太小会写不到选项。' })),
@@ -734,6 +756,7 @@ export async function render(root, { section }) {
         const v = read();
         if (!v.apiKey || !v.model) { toast(v.format === 'vertex' ? '服务账号 JSON 和模型名都要填' : '密钥和模型名都要填'); return; }
         if (v.format === 'vertex') { try { parseServiceAccount(v.apiKey); } catch (e) { toast(e.message, 3500); return; } }
+        if (new Set(v.vertexBackups).size !== v.vertexBackups.length) { toast('请勿重复选择同一个备用连接'); return; }
         save.disabled = true;
         try {
           await db.put('connections', v);

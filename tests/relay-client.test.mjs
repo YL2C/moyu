@@ -142,3 +142,23 @@ test('全部备份与单故事备份不含转发口令', async (t) => {
     assert.equal(backup.extras[0].versions[0].text,'已有正文');
   }
 });
+
+test('创建响应尚未到达就点停止，拿到编号后取消一次，不订阅也不持久化', async t => {
+  const ctrl = new AbortController();
+  const requests = [];
+  setup(t, async (url, init) => {
+    requests.push(init.method);
+    if (init.method === 'POST') {
+      ctrl.abort('user');
+      init.signal.throwIfAborted();
+      return response('{"id":"late"}', 201);
+    }
+    assert.ok(url.endsWith('/jobs/late'));
+    return response('{}');
+  });
+  let saved = false;
+  await assert.rejects(streamChat(conn, { signal: ctrl.signal, onJob: () => { saved = true; } }),
+    e => e.kind === 'aborted');
+  assert.deepEqual(requests, ['POST', 'DELETE']);
+  assert.equal(saved, false);
+});

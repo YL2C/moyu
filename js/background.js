@@ -49,7 +49,9 @@ async function collect(key, task, signal, start = null) {
     const r = await streamWithRetry(start?.conn || task.connection, {
       ...start?.request,
       signal, resumeJob: start ? null : task.job, relayServer: task.server,
-      onJob: async (job, server) => {
+      routeSnapshot: task.routes,
+      onJob: async (job, server, routes) => {
+        task.routes = routes;
         task.job = job;
         task.server = server;
         await save(key, task);
@@ -67,15 +69,15 @@ async function collect(key, task, signal, start = null) {
     }, { requestKind: start ? task.account?.kind : '接回后台生成', storyId: task.account?.storyId });
     task.text = r.text;
     const usage = normalizeUsage(r.usage, { inChars: task.inChars, outChars: r.text.length });
-    task.cost = computeCost(usage, task.connection);
-    await recordUsage({ ...task.account, model: task.connection.model, usage, cost: task.cost, requestId: task.id });
+    task.cost = computeCost(usage, r.route || task.connection);
+    await recordUsage({ ...task.account, connectionId: r.route?.id, slot: r.route?.slot, model: task.connection.model, usage, cost: task.cost, requestId: task.id });
     task.state = 'done';
   } catch (error) {
     if (error.partial?.length > task.text.length) task.text = error.partial;
     const canReconnect = task.job && !signal.aborted &&
       ['relay_network', 'relay_auth', 'relay_config', 'relay_throttled'].includes(error.kind);
     task.state = canReconnect ? 'pending' : 'error';
-    task.error = error.message || String(error);
+    task.error = [error.message || String(error), error.diagnostic].filter(Boolean).join('\n');
     task.errorKind = error.kind;
   }
   if (!taskPending(task)) { delete task.job; delete task.server; }

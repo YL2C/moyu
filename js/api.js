@@ -11,6 +11,8 @@ import { getRelay, relayFetch, RelayError } from './relay.js';
 import { inspectReasoning, stripReasoning, extractFinalOutput, extractUnmarkedStory, FINAL_BOUNDARY_GUIDE } from './reasoning.js';
 import { acquireVertexCache, vertexCacheTarget, forgetVertexCache, isCacheRejection } from './prompt-cache.js';
 import { db } from './db.js';
+import { chooseAnotherModel, prepareRoutes, directVertex, reportRoute, diagnostic } from './vertex-routes.js';
+import { MAX_ATTEMPTS } from '../server/vertex-policy.mjs';
 import { recordRequest } from './cost.js';
 
 export const FORMAT_LABEL = { auto: '自动识别', openai: 'OpenAI 兼容', anthropic: 'Claude 原生', vertex: 'Google Vertex AI（服务账号 JSON）' };
@@ -33,7 +35,7 @@ export class ApiError extends Error {
     this.partial = partial;
   }
   toJSON() {
-    return { kind: this.kind, message: this.message, hint: this.hint, status: this.status, detail: this.detail, url: this.url,
+    return { kind: this.kind, diagnostic: this.diagnostic, exhausted: this.exhausted, message: this.message, hint: this.hint, status: this.status, detail: this.detail, url: this.url,
       ...(this.kind === 'output_format' && this.finish ? { finish: this.finish } : {}) };
   }
 }
@@ -373,17 +375,39 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, onProgress, retainErrorUsage = false }) {
   const vertex = conn?.format === 'vertex';
-  if (!resumeJob) { checkConn(conn); conn = await effectiveConn(conn); }
+  if (!resumeJob) checkConn(conn);
+  const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
+  const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
+  if (requestStats) requestStats.viaRelay = viaRelay;
+  let routes;
+  if (!resumeJob) {
+    if (vertex && requestStats?.enableVertex) {
+      try { routes = await prepareRoutes(conn, signal); }
+      catch (error) {
+        if (signal?.aborted) throw new ApiError('aborted', '已停止');
+        throw new ApiError('auth', error.message, { hint: error.hint });
+      }
+      if (routes && !routes.length) throw new ApiError('cooldown', '同模型连接暂时不可用，请稍后重试或换模型');
+    }
+    if (routes) {
+      requestStats.routes = routes.map(route => route.info);
+      requestStats.slot = routes[0].slot;
+      conn = { ...conn, format: 'openai', apiKey: routes[0].token,
+        model: conn.model.includes('/') ? conn.model.trim() : 'google/' + conn.model.trim(),
+        baseUrl: routes[0].url.slice(0, -'/chat/completions'.length) };
+    } else conn = await effectiveConn(conn);
+  }
   const format = guessFormat(conn);
   const url = resumeJob ? '' : normalizeUrl(format, conn.baseUrl);
   const wantStream = conn.stream !== false;
   const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls });
   const collectTools = format === 'openai' && tools?.length && toolChoice !== 'none';
   const ctrl = linkAbort(signal);
-  const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
-  const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
+  const report = (trace, relay) => {
+    if (requestStats) reportRoute(requestStats, trace, relay, onProgress);
+  };
   const request = (target, init, relayOptions = {}, type = 'generation') => {
     const onSubmit = () => {
       onPost?.(init.body);
@@ -392,7 +416,16 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
       if (type === 'cache') requestStats.cachePosts++;
       if (viaRelay) requestStats.relayPosts++;
     };
-    if (viaRelay) return relayFetch(target, init, { config, ...relayOptions, onSubmit });
+    const routed = routes && type === 'generation';
+    const limit = MAX_ATTEMPTS - (requestStats?.posts || 0);
+    if (routed && limit <= 0) throw new ApiError('ratelimit', '本轮已达到请求上限');
+    if (viaRelay) {
+      const plan = routed ? { slot: routes[0].slot, limit,
+        backups: routes.slice(1).map(({ slot, url, token }) => ({ slot, url, token })) } : undefined;
+      return relayFetch(target, init, { config, ...relayOptions, onSubmit, vertex: plan, onReport: report,
+        watchProgress: !!onProgress && (routed || !!resumeJob && vertex) });
+    }
+    if (routed) return directVertex(routes, init, onSubmit, report, limit);
     onSubmit();
     return fetch(target, init);
   };
@@ -404,7 +437,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
     const target = vertex ? vertexCacheTarget(url, conn.model) : null;
     if (target) {
       cacheMode = 'vertex-implicit';
-      if (conn.promptCache === true && (!requestStats || requestStats.posts === 0)) {
+      if (conn.promptCache === true && !(routes?.length > 1) && (!requestStats || requestStats.posts === 0)) {
         let cacheLimit;
         const acquired = await acquireVertexCache(target, {
           prefix: cachePrefix, scope: cacheScope, signal: ctrl.signal,
@@ -470,7 +503,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
       if (error.kind === 'ratelimit' || !isCacheRejection(res.status, raw)) throw error;
       if (vertexCache) forgetVertexCache(vertexCache);
       onCache({ mode: vertexCache ? 'vertex-implicit' : '' });
-      if (resumeJob || requestStats?.posts >= 2) throw error;
+      if (resumeJob || requestStats?.posts >= 2 || requestStats?.attempts?.length > 1) throw error;
       arm(firstByteMs);
       res = await send(body);
     }
@@ -488,7 +521,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
 
   try {
     if (!res.ok) {
-      const raw = await res.text().catch(() => '');
+      const raw = await res.text();
       throw httpError(res.status, raw, url);
     }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -653,7 +686,17 @@ export function streamWithRetry(conn, opts, settings = {}) {
         await waitForStoryJobs(opts.signal);
       }
     }
-    return runRequest(conn, opts, settings);
+    try {
+      return await runRequest(conn, opts, settings);
+    } catch (error) {
+      if (!error.exhausted || !opts.onModelChange || opts.signal?.aborted) throw error;
+      const alternative = await chooseAnotherModel(conn, opts.signal);
+      if (opts.signal?.aborted) throw new ApiError('aborted', '已停止');
+      if (!alternative) throw error;
+      await opts.onModelChange(alternative);
+      return runRequest(alternative, { ...opts, resumeJob: null, relayServer: '', routeSnapshot: undefined },
+        { ...settings, requestKind: '本轮换模型' });
+    }
   };
   if (!settings.queueStory || opts.resumeJob) return run();
   const queued = storyQueue.then(run);
@@ -662,7 +705,10 @@ export function streamWithRetry(conn, opts, settings = {}) {
 }
 
 async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnPatch = () => {}, requestKind = '', storyId = '', allowCompatibilityRetry = true }) {
-  const stats = { posts: 0, cachePosts: 0, relayPosts: 0 };
+  const stats = { posts: 0, cachePosts: 0, relayPosts: 0,
+    enableVertex: conn?.format === 'vertex' && (retries > 0 || opts.vertexRetry === true),
+    routes: opts.routeSnapshot };
+  const actual = () => stats.routes?.find(r => r.slot === stats.slot);
   const memoKey = !opts.resumeJob && conn?.id != null ? 'usageOptUnsupported.' + JSON.stringify([conn.id, conn.baseUrl || '']) : '';
   let outcome;
   try {
@@ -673,7 +719,10 @@ async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnP
     for (let attempt = 0; ; attempt++) {
       if (opts.signal?.aborted) throw new ApiError('aborted', '已停止');
       try {
-        return await streamChat(conn, { ...opts, requestStats: stats });
+        const result = await streamChat(conn, { ...opts, requestStats: stats,
+          onJob: (id, server) => opts.onJob?.(id, server, stats.routes) });
+        if (actual()) result.route = actual();
+        return result;
       } catch (error) {
         const cleanFailure = !opts.signal?.aborted && !opts.resumeJob && !error.partial && !error.receivedOutput;
         const available = cleanFailure && attempt === 0 && stats.posts < 2;
@@ -681,18 +730,30 @@ async function runRequest(conn, opts, { retries = 1, onRetry = () => {}, onConnP
           conn = { ...conn, usageOpt: false };
           if (memoKey) await db.kvSet(memoKey, true).catch(() => {});
           onConnPatch({ usageOpt: false });
-          if (available && allowCompatibilityRetry) continue;
+          if (available && allowCompatibilityRetry && !(stats.attempts?.length > 1)) continue;
         }
-        if (!available || retries < 1 || !transientErrors.has(error.kind)) throw error;
+        if (stats.enableVertex || !available || retries < 1 || !transientErrors.has(error.kind)) throw error;
         onRetry(error, 1);
         await retryDelay(opts.signal);
       }
     }
   } catch (error) {
     outcome = error;
+    if (error instanceof ApiError) {
+      error.route = actual();
+      error.diagnostic = diagnostic(conn, stats, error);
+      if (conn?.format === 'vertex' && error.url) {
+        if (error.hint?.includes(error.url)) error.hint = '请核对 Vertex 项目、模型名和地区。';
+        error.url = '';
+      }
+      error.exhausted = stats.exhausted && error.status === 429 && !error.receivedOutput && !error.partial;
+      if (stats.hard) error.message = '请检查 Vertex 项目配额和计费状态';
+    }
     throw error;
   } finally {
-    if (requestKind) await recordRequest({ ...stats, kind: requestKind, storyId, model: conn?.model || '',
+    const { posts, cachePosts, relayPosts, attempts, slot } = stats;
+    if (requestKind) await recordRequest({ posts, cachePosts, relayPosts, attempts, slot, connectionId: actual()?.id || conn?.id,
+      kind: requestKind, storyId, model: conn?.model || '',
       outcome: outcome?.kind || (outcome ? 'error' : 'ok'), status: outcome?.status || 0 });
   }
 }

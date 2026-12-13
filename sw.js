@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const CACHE = CACHE_PREFIX + '0.6.16-personal.73-rc1';
+const CACHE = CACHE_PREFIX + '0.6.16-personal.74';
 const ASSETS = [
   './',
   './index.html',
@@ -53,6 +53,8 @@ const ASSETS = [
   './js/exporter.js',
   './js/tavern.js',
   './js/vertex.js',
+  './js/vertex-routes.js',
+  './server/vertex-policy.mjs',
   './js/discuss.js',
   './js/deeptalk.js',
   './js/long-term-memory-data.js',

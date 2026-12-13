@@ -1,6 +1,6 @@
 // 墨游 · 小工具
 
-export const APP_VERSION = '0.6.16-personal.73-rc1';
+export const APP_VERSION = '0.6.16-personal.74';
 
 export function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -84,15 +84,17 @@ export function sheet({ title = '', onClose, canDismiss } = {}) {
 }
 
 /** 简单的选择菜单，返回被点的 key（或 null） */
-export function menu(title, items, { anchor, selected } = {}) {
+export function menu(title, items, { anchor, selected, signal } = {}) {
   return new Promise((resolve) => {
     let picked = null;
     const anchored = anchor?.isConnected && document.documentElement.dataset.theme === 'patent';
     const list = el('div', { class: 'menu-list' });
     const s = sheet({ title, onClose: () => {
+      signal?.removeEventListener('abort', s.close);
       if (anchored && anchor.isConnected) anchor.focus({ preventScroll: true });
       resolve(picked);
     } });
+    signal?.addEventListener('abort', s.close, { once: true });
     if (anchored) {
       const backdrop = s.panel.parentElement;
       const area = backdrop.getBoundingClientRect();

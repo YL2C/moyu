@@ -7,7 +7,10 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.0.1';
+import { Readable } from 'node:stream';
+import { tryVertex, vertexEndpoint, MAX_ATTEMPTS } from './vertex-policy.mjs';
+
+export const VERSION = '1.0.2';
 const denied = new BlockList();
 for (const [ip, mask] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
@@ -65,14 +68,71 @@ function upstreamRequest(target, headers, body, signal) {
   });
 }
 
+function decoded(upstream) {
+  const encoding = (upstream.headers['content-encoding'] || '').toLowerCase();
+  const decode = { gzip: createGunzip, deflate: createInflate, br: createBrotliDecompress }[encoding];
+  if (!encoding || encoding === 'identity') return upstream;
+  if (!decode) { upstream.destroy(); throw new Error('encoding'); }
+  const source = upstream.pipe(decode());
+  upstream.on('error', (e) => source.destroy(e));
+  return source;
+}
+
+// 暂存拒绝响应，直到确定要把哪次结果交给所有订阅者。
+async function readLimit(upstream, maxBytes) {
+  const parts = [];
+  let bytes = 0;
+  for await (const part of decoded(upstream)) {
+    bytes += part.length;
+    if (bytes > maxBytes) { upstream.destroy(); throw new Error('limit'); }
+    parts.push(part);
+  }
+  const replay = Object.assign(Readable.from(parts), {
+    statusCode: 429, headers: { 'content-type': upstream.headers['content-type'] },
+  });
+  return { raw: Buffer.concat(parts).toString(), retryAfter: upstream.headers['retry-after'], replay };
+}
+
+async function vertexRoutes(input, target, headers, lookup) {
+  const { slot, backups, limit } = input.vertex;
+  let body;
+  try { body = JSON.parse(input.body); } catch { throw problem(400, 'Vertex 请求内容无效'); }
+  if (!vertexEndpoint(input.url) || !/^Bearer [^\s]+$/.test(headers.authorization || '') ||
+      !Array.isArray(backups) || backups.length > 3 || !Number.isInteger(limit) || limit < 1 || limit > MAX_ATTEMPTS ||
+      typeof body?.model !== 'string' || !body.model || (backups.length && body.extra_body?.google?.cached_content)) {
+    throw problem(400, 'Vertex 备用配置无效');
+  }
+  const routes = [{ target, headers, slot }];
+  for (const backup of backups) {
+    if (!vertexEndpoint(backup?.url) || typeof backup.token !== 'string' || !/^\S+$/.test(backup.token)) {
+      throw problem(400, 'Vertex 备用连接无效');
+    }
+    const next = await checkedTarget(backup.url, lookup);
+    routes.push({ slot: backup.slot, target: next, headers: requestHeaders({
+      authorization: 'Bearer ' + backup.token, 'content-type': 'application/json',
+    }) });
+  }
+  const slots = routes.map(r => r.slot);
+  if (slots.some(n => !Number.isInteger(n) || n < 0 || n > 3) || new Set(slots).size !== slots.length ||
+      new Set(routes.map(r => r.target.url.href)).size !== routes.length) throw problem(400, 'Vertex 备用连接重复或无效');
+  for (const route of routes) route.key = route.target.url.href + '|' + body.model;
+  return routes;
+}
+
 export function createRelayServer({
   token, origins = ['https://lishbuwe.github.io'], lookup = dnsLookup,
   requestUpstream = upstreamRequest, log = (entry) => console.info(JSON.stringify(entry)),
-  now = Date.now, ttl = 30 * 60_000, maxJobs = 20, maxBytes = 5 * 1024 * 1024,
-  maxBody = 2 * 1024 * 1024, maxRunMs = 15 * 60_000,
+  now = Date.now, ttl = 10 * 60_000, failedTtl = Math.min(ttl, 60_000), maxJobs = 20, maxBytes = 5 * 1024 * 1024,
+  maxBody = 2 * 1024 * 1024, maxRunMs = 5 * 60_000, retryMs = 10_000,
 } = {}) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('RELAY_TOKEN 必须是至少 32 位的随机口令');
   const jobs = new Map();
+  const cooldown = new Map();
+  function summary() {
+    let running = 0;
+    for (const job of jobs.values()) if (job.state === 'running') running++;
+    return { version: VERSION, running, cached: jobs.size - running };
+  }
   const expectedToken = Buffer.from('Bearer ' + token);
   const auth = (value = '') => {
     const received = Buffer.from(value);
@@ -105,11 +165,27 @@ export function createRelayServer({
     } catch { res.destroy(); }
     finally { listener.pumping = false; }
   };
-  const run = async (job, target, headers, body) => {
-    job.timer = setTimeout(() => { finish(job, '生成超过 15 分钟，已停止'); job.abort.abort(); }, maxRunMs);
+  const run = async (job, target, headers, body, routes, limit) => {
+    job.timer = setTimeout(() => { finish(job, '生成超过 5 分钟，已停止'); job.abort.abort(); }, maxRunMs);
     job.timer.unref();
     try {
-      const upstream = await requestUpstream(target, headers, body, job.abort.signal);
+      const signal = job.abort.signal;
+      const send = route => {
+        job.host = route.target.url.hostname;
+        return requestUpstream(route.target, route.headers, body, signal);
+      };
+      const report = trace => {
+        job.trace = trace;
+        const last = trace.attempts.at(-1);
+        const key = routes.find(r => r.slot === last.slot).key;
+        if (last.coolUntil) cooldown.set(key, Math.max(cooldown.get(key) || 0, last.coolUntil));
+        // 同一任务等候后重试成功，仅解除本任务触发的冷却。
+        if (last.status >= 200 && last.status < 300 && trace.attempts.some(a =>
+          a.slot === last.slot && a.coolUntil && a.coolUntil === cooldown.get(key))) cooldown.delete(key);
+      };
+      const upstream = routes
+        ? await tryVertex(routes, send, res => readLimit(res, maxBytes), { signal, report, now, retryMs, maxAttempts: limit })
+        : await send({ target, headers });
       if (job.state !== 'running') { upstream.destroy(); return; }
       job.upstreamStatus = upstream.statusCode;
       job.contentType = upstream.headers['content-type'] || 'application/octet-stream';
@@ -117,11 +193,7 @@ export function createRelayServer({
         upstream.destroy(); finish(job, '上游要求重定向，请填写最终 API 地址'); return;
       }
       job.readyResolve();
-      const encoding = (upstream.headers['content-encoding'] || '').toLowerCase();
-      const decode = { gzip: createGunzip, deflate: createInflate, br: createBrotliDecompress }[encoding];
-      if (encoding && encoding !== 'identity' && !decode) { upstream.destroy(); throw new Error('encoding'); }
-      const source = decode ? upstream.pipe(decode()) : upstream;
-      if (decode) upstream.on('error', (e) => source.destroy(e));
+      const source = decoded(upstream);
       for await (const data of source) {
         if (job.state !== 'running') break;
         const chunk = Buffer.from(data);
@@ -134,20 +206,33 @@ export function createRelayServer({
       finish(job);
     } catch { finish(job, '上游连接失败或生成中途断开'); }
   };
+  const failed = job => job.state === 'error' || job.upstreamStatus >= 400;
+  const remove = job => {
+    if (job.state === 'running') {
+      finish(job, '为新请求腾出位置，旧任务已停止');
+      job.abort.abort();
+    }
+    for (const { res } of job.listeners) res.destroy();
+    job.listeners.clear();
+    jobs.delete(job.id);
+  };
   const sweep = () => {
-    for (const [id, job] of jobs) if (job.endedAt != null && now() - job.endedAt >= ttl) {
-      for (const { res } of job.listeners) res.destroy();
-      jobs.delete(id);
-    }
-  };
-  const oldestCachedJob = () => {
-    let oldest = null;
+    const time = now();
     for (const job of jobs.values()) {
-      if (job.endedAt == null || job.listeners.size) continue;
-      if (!oldest || job.endedAt < oldest.endedAt) oldest = job;
+      if (job.endedAt != null && time - job.endedAt >= (failed(job) ? failedTtl : ttl)) remove(job);
     }
-    return oldest;
+    for (const [key, until] of cooldown) if (time >= until) cooldown.delete(key);
   };
+  function evictionRank(job) {
+    if (job.state !== 'running') return failed(job) ? 0 : 1;
+    return job.listeners.size || job.waiters ? 3 : 2;
+  }
+  function makeRoom() {
+    if (jobs.size < maxJobs) return;
+    const [oldest] = [...jobs.values()].sort((a, b) => evictionRank(a) - evictionRank(b) ||
+      (a.endedAt ?? a.createdAt) - (b.endedAt ?? b.createdAt));
+    remove(oldest);
+  }
   const gc = setInterval(sweep, 60_000); gc.unref();
   const json = (res, status, data) => {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
@@ -161,7 +246,7 @@ export function createRelayServer({
     if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-    res.setHeader('Access-Control-Expose-Headers', 'X-Upstream-Status, X-Upstream-Content-Type, X-Job-State');
+    res.setHeader('Access-Control-Expose-Headers', 'X-Upstream-Status, X-Upstream-Content-Type, X-Job-State, X-Moyu-Relay');
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     const path = new URL(req.url, 'http://relay.invalid');
     if (req.method === 'GET' && path.pathname === '/health') { json(res, 200, { ok: true, version: VERSION }); return; }
@@ -169,7 +254,6 @@ export function createRelayServer({
     try {
       sweep();
       if (req.method === 'POST' && path.pathname === '/jobs') {
-        if (jobs.size >= maxJobs && !oldestCachedJob()) throw problem(503, '转发任务已满，请稍后再试');
         if (Number(req.headers['content-length']) > maxBody) throw problem(413, '请求超过 2 MB');
         const buffers = []; let size = 0;
         for await (const data of req) {
@@ -182,25 +266,27 @@ export function createRelayServer({
         if (!input || input.method !== 'POST' || typeof input.body !== 'string') throw problem(400, '只接受 POST 和字符串 body');
         const headers = requestHeaders(input.headers);
         const target = await checkedTarget(input.url, lookup);
-        if (jobs.size >= maxJobs) {
-          // 新请求校验通过后才腾位置；正在生成或仍有客户端读取的任务不清理。
-          const cached = oldestCachedJob();
-          if (!cached) throw problem(503, '转发任务已满，请稍后再试');
-          jobs.delete(cached.id);
+        let routes;
+        if (input.vertex) {
+          routes = await vertexRoutes(input, target, headers, lookup);
+          routes = routes.filter(route => !(cooldown.get(route.key) > now()));
+          if (!routes.length) throw problem(429, '备用连接均在冷却中');
         }
+        // 校验包括所有备用目标，之后同步腾位并登记，避免并发请求挤占同一位置。
+        makeRoom();
         const job = { id: randomUUID(), state: 'running', upstreamStatus: null, contentType: '', chunks: [], bytes: 0,
-          createdAt: now(), endedAt: null, error: null, abort: new AbortController(), listeners: new Set(), host: target.url.hostname };
+          createdAt: now(), endedAt: null, error: null, abort: new AbortController(), listeners: new Set(), waiters: 0, host: target.url.hostname };
         job.ready = new Promise((resolve) => { job.readyResolve = resolve; });
         jobs.set(job.id, job);
         // 启动上游不依赖订阅连接；手机断开不取消此任务。
-        void run(job, target, headers, input.body);
-        json(res, 201, { id: job.id }); return;
+        void run(job, target, headers, input.body, routes, input.vertex?.limit);
+        json(res, 201, { id: job.id, relay: summary() }); return;
       }
       const match = /^\/jobs\/([a-zA-Z0-9-]+)(\/stream)?$/.exec(path.pathname);
       const job = match && jobs.get(match[1]);
       if (!job) throw problem(404, '转发任务不存在或已过期');
       if (req.method === 'GET' && !match[2]) {
-        json(res, 200, { state: job.state, upstreamStatus: job.upstreamStatus, contentType: job.contentType, bytes: job.bytes, error: job.error }); return;
+        json(res, 200, { relay: summary(), trace: job.trace, state: job.state, upstreamStatus: job.upstreamStatus, contentType: job.contentType, bytes: job.bytes, error: job.error }); return;
       }
       if (req.method === 'DELETE' && !match[2]) {
         finish(job, '已取消'); job.abort.abort(); json(res, 200, { state: job.state }); return;
@@ -209,8 +295,15 @@ export function createRelayServer({
         const value = path.searchParams.get('from') || '0';
         const from = Number(value);
         if (!/^\d+$/.test(value) || !Number.isSafeInteger(from) || from < 0) throw problem(400, 'from 必须是非负字节数');
+        job.waiters++;
+        const detach = () => { job.waiters--; };
+        res.once('close', detach);
         await job.ready;
         if (res.destroyed) return;
+        res.off('close', detach);
+        detach();
+        if (!jobs.has(job.id)) throw problem(404, '转发任务已被清理');
+        res.setHeader('X-Moyu-Relay', JSON.stringify({ ...summary(), trace: job.trace }));
         if (from > job.bytes) throw problem(416, 'from 超出已有内容');
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'X-Upstream-Status': job.upstreamStatus || 502,
           'X-Upstream-Content-Type': job.contentType || 'application/octet-stream', 'X-Job-State': job.state, 'X-Accel-Buffering': 'no' });
@@ -225,7 +318,7 @@ export function createRelayServer({
       }
       throw problem(405, '不支持这个方法');
     } catch (e) {
-      if (!res.headersSent && !res.destroyed) json(res, e.status || 500, { error: e.status ? e.message : '转发服务器处理失败' });
+      if (!res.headersSent && !res.destroyed) json(res, e.status || 500, { relay: summary(), error: e.status ? e.message : '转发服务器处理失败' });
       else res.destroy();
     }
   });

@@ -459,9 +459,9 @@ async function recordDeepTalkUsage(conn, result, context, replyId, elapsed, kind
   const total = reportedTokenTotal(result.usage);
   const usage = result.failed ? errorTokenUsage(result.usage) : total != null ? { ...normalized, total, totalEstimated: false }
     : normalized.est && inChars == null ? null : normalized;
-  const cost = deepTalkUsageSplit(usage) ? computeCost(usage, conn) : null;
+  const cost = deepTalkUsageSplit(usage) ? computeCost(usage, result.route || conn) : null;
   if (Object.hasOwn(AUXILIARY_LABELS, kind)) await memoryUsageReceipts({ at: Date.now(), kind, model: conn.model, usage, cost }).catch(() => {});
-  if (!result.failed || usage) await recordUsage({ kind, requestId: replyId, model: conn.model, usage, cost });
+  if (!result.failed || usage) await recordUsage({ kind, requestId: replyId, connectionId: result.route?.id, slot: result.route?.slot, model: conn.model, usage, cost });
   return { usage, cost, elapsed, reasoningTokens: result.usage?.completion_tokens_details?.reasoning_tokens ?? null };
 }
 
@@ -787,7 +787,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     if (resume && !pending?.relayJob) throw new Error('这条回复没有可接回的后台任务');
     const configured = connections.find(conn => conn.id === (pending?.connectionId ?? settings.connectionId));
     if (!configured) throw new Error('请先为日常聊天选择一条有效的 API 连接');
-    const conn = pending ? { ...configured, model: pending.model, format: pending.format, stream: pending.stream } : configured;
+    let conn = pending ? { ...configured, model: pending.model, format: pending.format, stream: pending.stream } : configured;
     const prompt = previousTurn?.text ?? String(text ?? '').trim();
     if (!prompt || prompt.length > MAX_USER_CHARS) throw new Error('请输入 1 至 24000 字');
     if (!turnId && isRecallFeedback(prompt)) await muteLastRecall(thread.turns.at(-1));
@@ -899,12 +899,12 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const request = {
         system: context?.system, messages: context?.messages, reasoningEffort: pending?.effort ?? effort,
         cachePrefix: context?.cachePrefix, cacheScope: 'deeptalk', signal, retainErrorUsage: true,
-        resumeJob: relayJob || null, relayServer,
+        resumeJob: relayJob || null, relayServer, routeSnapshot: pending?.routes,
         firstByteMs: /:flex$/i.test(conn.model) ? 270_000 : 180_000,
-        onJob: async (id, server) => {
+        onJob: async (id, server, routes) => {
           relayJob = id;
           relayServer = server;
-          await putReply(turn.id, reply.id, { relayJob: id, relayServer: server }, true);
+          await putReply(turn.id, reply.id, { relayJob: id, relayServer: server, routes }, true);
         },
         onText: (_delta, full) => {
           visible = full;
@@ -919,8 +919,18 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const ordinaryOptions = { retries: 0, requestKind: resume ? RESUME_KIND : kind };
       let result;
       let finalContext = context;
-      if (!tools.length) result = await streamWithRetry(conn, request, ordinaryOptions);
-      else {
+      if (!tools.length) {
+        result = await streamWithRetry(conn, {
+          ...request, vertexRetry: true,
+          // 只接回旧任务时没有原始提示，不重新发起聊天。
+          onModelChange: pending ? null : async next => {
+            conn = next;
+            relayJob = relayServer = '';
+            await putReply(turn.id, reply.id, { connectionId: next.id, model: next.model, format: next.format,
+              stream: next.stream !== false, relayJob, relayServer, routes: undefined }, true);
+          },
+        }, ordinaryOptions);
+      } else {
         setToolPending(true);
         // Selection jobs are never persisted as resumable answers.
         const toolRequest = { ...request, tools, parallelToolCalls: false, onText: undefined,
@@ -993,7 +1003,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const diagnostics = context && tools.length && { ...context.contextWindow,
         ...(firstUsage?.est === false && firstUsage.input > 0 && { actualInputTokens: firstUsage.input }) };
       turn = await putReply(turn.id, reply.id, { status: result.truncated ? 'partial' : 'done', text: result.text,
-        error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', ...receipt,
+        error: result.truncated ? '回复达到输出上限' : '', relayJob: '', relayServer: '', routes: undefined, ...receipt,
         ...(result.flagged && { flagged: true }),
         requestMetrics: foreground(receipt.usage),
         ...(diagnostics && { contextWindow: diagnostics }), ...(toolLimit && toolReport && { memorySearch: toolReport }) });
@@ -1006,14 +1016,14 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       const canResume = relayJob && (!stopped || ['leave', 'reconnect'].includes(signal?.reason)) &&
         /^(?:relay_network|relay_throttled|network|timeout|aborted)$/.test(error.kind || '');
       const usage = errorTokenUsage(error.usage);
-      const failed = usage ? { usage, cost: deepTalkUsageSplit(usage) ? computeCost(usage, conn) : null } : {};
+      const failed = usage ? { usage, cost: deepTalkUsageSplit(usage) ? computeCost(usage, error.route || conn) : null } : {};
       const elapsed = Date.now() - started;
       turn = await putReply(turn.id, reply.id, { status: stopped ? 'stopped' : visible ? 'partial' : 'error',
         text: visible, relayJob: canResume ? relayJob : '', relayServer: canResume ? relayServer : '',
         error: stopped ? '已停止' : error.kind === 'toolong'
           ? '接口拒绝了这一轮的上下文。可以在此连接填入已知的上下文硬上限后重试，或换上下文更长的连接。原文已保留。'
           : selectionJob ? '工具选择请求中断，可以重试。'
-            : [error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'),
+            : [[error.message || '日常聊天请求失败', error.hint].filter(Boolean).join('。'), error.diagnostic].filter(Boolean).join('\n'),
         ...(toolReceipt && { contextWindow: { ...context.contextWindow,
           actualInputTokens: toolReceipt.usage?.est === false ? toolReceipt.usage.input : null } }),
         ...(toolLimit && toolReport && { memorySearch: { ...toolReport, followFailed: true } }),

@@ -103,11 +103,13 @@ test('限制请求、返回大小、任务数及完成后的保留时间', async
   let time = 0;
   const { create, req, calls } = await fixture(t, { maxJobs: 1, maxBytes: 5, maxBody: 1024, ttl: 100, now: () => time });
   assert.equal((await req('/jobs', { method: 'POST', body: 'x'.repeat(1025) })).status, 413);
+  const evicted = await create();
   const id = await create();
-  assert.equal((await req('/jobs', { method: 'POST', body: JSON.stringify(payload) })).status, 503);
-  calls[0].stream.write('123456'); await delay(10);
-  assert.equal((await (await req('/jobs/' + id)).json()).state, 'error');
   assert.equal(calls[0].signal.aborted, true);
+  assert.equal((await req('/jobs/' + evicted)).status, 404);
+  calls[1].stream.write('123456'); await delay(10);
+  assert.equal((await (await req('/jobs/' + id)).json()).state, 'error');
+  assert.equal(calls[1].signal.aborted, true);
   time = 99; assert.equal((await req('/jobs/' + id)).status, 200);
   time = 100; assert.equal((await req('/jobs/' + id)).status, 404);
 });
@@ -147,4 +149,129 @@ test('from 范围校验，拒绝重定向和敏感的代理请求头', async (t)
   } });
   const rid = await redirect.create();
   const state = await (await redirect.req('/jobs/' + rid)).json(); assert.equal(state.state, 'error');
+});
+
+const vertexUrl = (project, region = 'global') =>
+  'https://' + (region === 'global' ? '' : region + '-') + 'aiplatform.googleapis.com/v1/projects/' +
+  project + '/locations/' + region + '/endpoints/openapi/chat/completions';
+
+function vertexPayload(count) {
+  const urls = [vertexUrl('two'), vertexUrl('one', 'europe-west2'), vertexUrl('two', 'europe-west2')];
+  return { ...payload, url: vertexUrl('one'), vertex: { slot: 0, limit: 3,
+    backups: urls.slice(0, count).map((url, i) => ({ url, slot: i + 1, token: 'secret-' + (i + 1) })) } };
+}
+
+async function vertexFixture(t, statuses, options = {}) {
+  const sent = [];
+  const f = await fixture(t, { retryMs: 10, requestUpstream: async (target, headers, body, signal) => {
+    sent.push({ url: target.url.href, token: headers.authorization, body, signal });
+    const stream = new PassThrough();
+    stream.statusCode = statuses.shift() || 200;
+    stream.headers = { 'content-type': 'application/json' };
+    stream.end(stream.statusCode === 429 ? '{"error":"busy"}' : '成功');
+    return stream;
+  }, ...options });
+  const post = data => f.req('/jobs', { method: 'POST', body: JSON.stringify(data) });
+  const start = async count => {
+    const res = await post(vertexPayload(count));
+    assert.equal(res.status, 201);
+    return '/jobs/' + (await res.json()).id;
+  };
+  return { ...f, sent, start, post };
+}
+
+test('Vertex 每个任务最多三次，失败结果可重放，第四条只在冷却时补位', async t => {
+  let time = 100;
+  const { start, req, sent, logs } = await vertexFixture(t, [429, 429, 429], { now: () => time });
+  const path = await start(3);
+  for (let i = 0; i < 2; i++) {
+    const res = await req(path + '/stream');
+    assert.equal(res.headers.get('X-Upstream-Status'), '429');
+    assert.equal(await res.text(), '{"error":"busy"}');
+  }
+  const meta = await (await req(path)).json();
+  assert.deepEqual(meta.relay, { version: '1.0.2', running: 0, cached: 1 });
+  assert.equal(meta.trace.exhausted, true);
+  assert.deepEqual(meta.trace.attempts.map(a => a.slot), [0, 1, 2]);
+  assert.deepEqual(sent.map(r => r.token), ['Bearer private-key', 'Bearer secret-1', 'Bearer secret-2']);
+  assert.ok(sent.every(r => r.body === payload.body));
+  assert.doesNotMatch(JSON.stringify([logs, meta]), /private-key|secret-|projects\//);
+  time += 119999;
+  assert.equal(await (await req(await start(3) + '/stream')).text(), '成功');
+  assert.equal(sent.at(-1).token, 'Bearer secret-3');
+  time++;
+  await start(3);
+  assert.equal(sent.at(-1).token, 'Bearer private-key');
+});
+
+test('Vertex 后台等待后重试 B，手机重新订阅同一任务，成功即解除 B 的冷却', async t => {
+  const { start, req, sent } = await vertexFixture(t, [429, 429, 200]);
+  const job = await start(1);
+  assert.equal(await (await req(job + '/stream')).text(), '成功');
+  assert.equal(await (await req(job + '/stream')).text(), '成功');
+  assert.deepEqual(sent.map(r => r.url), [vertexUrl('one'), vertexUrl('two'), vertexUrl('two')]);
+  const second = await start(1);
+  assert.equal(await (await req(second + '/stream')).text(), '成功');
+  assert.equal(sent[3].url, vertexUrl('two'));
+});
+
+test('Vertex 等待中停止或超时，取消后不会再发送', async t => {
+  for (const stop of [true, false]) {
+    const { start, req, sent } = await vertexFixture(t, [429, 429], { retryMs: 100, maxRunMs: stop ? 5000 : 30 });
+    const job = await start(1);
+    if (stop) {
+      assert.ok((await (await req(job)).json()).trace.waitUntil);
+      await req(job, { method: 'DELETE' });
+    }
+    await delay(130);
+    const state = await (await req(job)).json();
+    assert.equal(state.state, 'error');
+    assert.match(state.error, stop ? /取消/ : /超过/);
+    assert.equal(sent.length, 2);
+    assert.ok(sent.every(r => r.signal.aborted));
+  }
+});
+
+test('满额时先清理失败，再清理成功、无订阅和有订阅任务，拒绝无效候选不挤占名额', async t => {
+  const { create, req, calls } = await fixture(t, { maxJobs: 3 });
+  const active = await create();
+  const live = await req('/jobs/' + active + '/stream');
+  const completed = await create();
+  calls[1].stream.end('ok');
+  await (await req('/jobs/' + completed + '/stream')).text();
+  const failed = await create();
+  await req('/jobs/' + failed, { method: 'DELETE' });
+  const bad = vertexPayload(1);
+  bad.vertex.backups[0].url = payload.url;
+  assert.equal((await req('/jobs', { method: 'POST', body: JSON.stringify(bad) })).status, 400);
+  assert.equal((await req('/jobs/' + failed)).status, 200);
+  const idle = await create();
+  assert.equal((await req('/jobs/' + failed)).status, 404);
+  const watching = await create();
+  assert.equal((await req('/jobs/' + completed)).status, 404);
+  const alsoLive = await req('/jobs/' + watching + '/stream');
+  const third = await create();
+  assert.equal((await req('/jobs/' + idle)).status, 404);
+  assert.equal(calls[0].signal.aborted, false);
+  const alsoWatching = await req('/jobs/' + third + '/stream');
+  await create();
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal((await req('/jobs/' + active)).status, 404);
+  for (const res of [live, alsoLive, alsoWatching]) await res.body.cancel().catch(() => {});
+});
+
+test('默认成功结果保留十分钟，失败和取消保留一分钟', async t => {
+  let time = 0;
+  const { create, req, calls } = await fixture(t, { now: () => time });
+  const job = await create();
+  calls[0].stream.end('ok');
+  await (await req('/jobs/' + job + '/stream')).text();
+  const stopped = await create();
+  await req('/jobs/' + stopped, { method: 'DELETE' });
+  time = 60000;
+  assert.equal((await req('/jobs/' + stopped)).status, 404);
+  time = 599999;
+  assert.equal((await req('/jobs/' + job)).status, 200);
+  time++;
+  assert.equal((await req('/jobs/' + job)).status, 404);
 });
