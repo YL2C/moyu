@@ -17,7 +17,8 @@ const pageTitles = {
 export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const routes = [{ name: 'chats' }];
   const headerLeft = el('div', { class: 'wechat-header-left' });
-  const heading = el('h1', { class: 'wechat-header-title' });
+  const headingText = el('span', { class: 'wechat-header-title-text', 'aria-live': 'polite' });
+  const heading = el('h1', { class: 'wechat-header-title' }, headingText);
   const headerRight = el('div', { class: 'wechat-header-right' });
   const header = el('header', { class: 'wechat-header' }, headerLeft, heading, headerRight);
   const actions = createPhoneActions(root, life, 'wechat-feedback');
@@ -25,10 +26,16 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const content = el('main', { class: 'wechat-content', tabindex: '-1', 'aria-label': '微信内容' });
   const nav = el('nav', { class: 'wechat-tabbar', 'aria-label': '微信栏目' });
   const replyKeys = new Set();
+  const typingThreads = new Map();
   let view;
   let activeSpace;
-  root.replaceChildren(header, banner, content, nav);
+  header.append(banner);
+  root.replaceChildren(header, content, nav);
   const current = () => routes.at(-1);
+  function syncTitle() {
+    const typing = current().name === 'chat' && typingThreads.get(current().id);
+    headingText.textContent = typing ? typing === 'group' ? '群聊成员正在输入…' : '对方正在输入…' : heading.dataset.title;
+  }
   const refresh = createCommunityRefreshControls(root, life, 'wechat-feedback', {
     adapters, spaceId, platform: 'moments', readSpace: () => activeSpace, isList: () => current().name === 'moments', unit: '动态',
     onBatch(batch, sameIdentity) {
@@ -58,12 +65,16 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     const { names, threads, space } = env;
     const inTabs = routes.length === 1;
     const thread = threads.find(row => row.id === route.id);
-    header.classList.toggle('wechat-header-chatlist-glass', route.name === 'chats');
+    root.classList.toggle('wechat-main-shell', inTabs);
+    if (inTabs) root.dataset.wechatMainView = route.name;
+    else delete root.dataset.wechatMainView;
+    header.classList.toggle('wechat-header-chatlist-glass', inTabs);
     header.classList.toggle('moments-header-style', route.name === 'moments');
-    heading.textContent = route.name === 'chat' && thread ? threadName(thread, names)
+    heading.dataset.title = route.name === 'chat' && thread ? threadName(thread, names)
       : route.name === 'thread' && !route.id ? '发起群聊'
       : route.name === 'contact' && !route.id ? '新建联系人' : pageTitles[route.name];
-    headerLeft.replaceChildren(iconButton('back', inTabs ? '退出微信' : '微信内返回', history.back));
+    syncTitle();
+    headerLeft.replaceChildren(iconButton('back', inTabs ? '退出微信' : '微信内返回', history.back, 'wechat-back-btn'));
     headerRight.replaceChildren();
     if (route.name === 'chats' || route.name === 'contacts') {
       const menu = el('div', { class: 'wechat-header-menu', hidden: true },
@@ -95,7 +106,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       el('span', { class: 'tab-badge', 'aria-label': '微信未读 ' + unread }, Math.min(unread, 99)))));
   }
 
-  async function paint() {
+  async function paint(syncContacts = true) {
     if (life.aborted) return;
     view?.abort();
     view = new AbortController();
@@ -106,7 +117,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       if (!space) throw new Error('此手机空间已不可用，请返回桌面后重试');
       signal.throwIfAborted();
       activeSpace = space;
-      if (route.name === 'contacts') await adapters.storage.syncHostContacts(space, signal);
+      if (syncContacts && route.name === 'contacts') await adapters.storage.syncHostContacts(space, signal);
       const [contacts, allThreads] = await Promise.all([
         allDirectoryRows(adapters.storage, 'contact', spaceId, signal),
         allDirectoryRows(adapters.storage, 'thread', spaceId, signal),
@@ -123,8 +134,12 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         refreshMoments: refresh.start, isBusy: () => isBusy() || refresh.isBusy(), highlightMoment: id => {
           const feed = routes.at(-2);
           if (feed?.name === 'moments') { feed.highlight = id; feed.scrollTop = 0; }
-        }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status, startReply: id => replyKeys.add(id),
-        endReply: id => replyKeys.delete(id), replyInProgress: id => replyKeys.has(id) };
+        }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status,
+        cancelAction: actions.cancel,
+        highlight: route.highlight, highlightThread: id => { route.highlight = id; },
+        startReply(id, thread) { replyKeys.add(id); typingThreads.set(thread.id, thread.type); syncTitle(); },
+        endReply(id, thread) { replyKeys.delete(id); typingThreads.delete(thread.id); syncTitle(); },
+        replyInProgress: id => replyKeys.has(id) };
       let page;
       switch (route.name) {
         case 'chats': page = await renderChatList(env); break;
@@ -155,7 +170,8 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     } catch (error) {
       if (signal.aborted) return;
       refresh.clear();
-      heading.textContent = pageTitles[route.name];
+      heading.dataset.title = pageTitles[route.name];
+      syncTitle();
       headerLeft.replaceChildren(iconButton('back', '微信内返回', history.back));
       status(error.message, true);
       content.replaceChildren();
@@ -168,7 +184,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       refresh.clear();
       routes.splice(0, routes.length, { name: 'chats' });
       void paint();
-    } else if (!isBusy() && current().name === 'chats') void paint();
+    } else if (!isBusy() && ['chats', 'contacts'].includes(current().name)) void paint(false);
   });
   life.addEventListener('abort', unsubscribe, { once: true });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back: history.back, signal: life });

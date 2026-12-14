@@ -17,7 +17,9 @@ export function createPhoneActions(root, life, className) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示', hidden: true,
     onclick: () => { banner.hidden = true; } }, '×');
-  const banner = el('div', { class: className + ' phone-feedback', hidden: true }, text, close);
+  const cancel = el('button', { type: 'button', class: 'phone-feedback-close', hidden: true,
+    onclick: () => current?.controller?.abort() }, '取消');
+  const banner = el('div', { class: className + ' phone-feedback', hidden: true }, text, close, cancel);
   let current;
   root.addEventListener('phone:action-error', event => { feedback(event.detail, true); }, { signal: life });
 
@@ -44,26 +46,30 @@ export function createPhoneActions(root, life, className) {
     }
   }
 
-  async function run(operation, { action } = {}) {
+  async function run(operation, { action, quiet = false, cancellable = false } = {}) {
     if (current || life.aborted) return;
-    current = { action, generating: !!action };
+    const controller = cancellable ? new AbortController() : null;
+    const signal = controller ? AbortSignal.any([life, controller.signal]) : life;
+    current = { action, generating: !!action && !quiet, controller };
     root.setAttribute('aria-busy', 'true');
-    if (action) feedback('生成中…');
+    if (current.generating) feedback('生成中…');
     else feedback('');
+    cancel.hidden = !cancellable || quiet;
     sync();
     try {
-      await operation(life);
-      if (life.aborted) feedback('操作已取消', true);
+      await operation(signal);
+      if (signal.aborted) feedback('操作已取消', true);
       else if (text.textContent === '生成中…') { banner.hidden = true; text.textContent = ''; }
     } catch (error) {
       if (!life.aborted) feedback(errorMessage(error), true);
     } finally {
       current = undefined;
+      cancel.hidden = true;
       root.removeAttribute('aria-busy');
       sync();
     }
   }
-  return { banner, feedback, run, sync, isBusy: () => !!current };
+  return { banner, feedback, run, sync, isBusy: () => !!current, cancel: () => current?.controller?.abort() };
 }
 
 export const aiLabel = text => el('span', { 'data-ai-label': text }, text);

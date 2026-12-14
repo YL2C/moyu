@@ -303,14 +303,26 @@ test('角色同步幂等，保留个人字段与隐藏标记，可主动恢复',
   const updated = await storage.put('contact', { ...first, displayName: '我的别名', relationNote: '备注',
     roleConnectionId: '我的线路', avatarAssetId: 'a'.repeat(48) });
   await storage.setHostContactHidden(space.id, first.id, true);
-  await db.updateStory('roster', story => ({ ...story, cards: [...story.cards.map(card => ({ ...card, name: '新名' })), { id: 'c', name: '新角色' }] }));
+  await db.updateStory('roster', story => ({ ...story, cards: [...story.cards.map(card => ({ ...card, name: '新名',
+    base: '更新后的设定', relation: '同事', avatarAssetId: 'b'.repeat(48) })), { id: 'c', name: '新角色' }] }));
   await Promise.all([storage.syncHostContacts(space, noAbort()), storage.syncHostContacts(space, noAbort())]);
   assert.equal((await contacts()).items.length, 4);
   assert.deepEqual(await storage.read('contact', space.id, first.id), updated);
+  assert.equal((await contacts()).items.find(row => row.sourceEntityId === 'card:b').displayName, '新名');
   assert.deepEqual((await storage.readSpace(space.id)).hiddenHostCards, ['card:a']);
   await restoreVaultRecords(await captureVaultRecords(), 'all');
   await storage.syncHostContacts(space, noAbort());
   assert.deepEqual((await storage.readSpace(space.id)).hiddenHostCards, ['card:a']);
   await storage.setHostContactHidden(space.id, first.id, false);
+  await storage.syncHostContacts(space, noAbort());
+  const restored = await storage.read('contact', space.id, first.id);
+  assert.equal(restored.displayName, '我的别名');
+  assert.equal(restored.avatarAssetId, 'a'.repeat(48));
+  assert.equal(restored.roleConnectionId, '我的线路');
+  assert.equal(restored.relationNote, '备注');
+  assert.equal(restored.sourceProfile.name, '新名');
+  assert.equal(restored.sourceProfile.relation, '同事');
+  assert.equal(restored.sourceProfile.avatarAssetId, 'b'.repeat(48));
+  assert.match(restored.sourceBinding.profileAtFreeze, /更新后的设定/);
   assert.deepEqual((await storage.readSpace(space.id)).hiddenHostCards, []);
 });

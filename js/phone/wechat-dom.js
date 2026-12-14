@@ -47,7 +47,8 @@ export function showImage(container, assetId, { media, signal, description = '' 
 export function avatar(contact, style, env) {
   const label = contact?.displayName || '未知';
   const node = el('span', { class: style, 'aria-hidden': 'true' }, label.slice(0, 1));
-  if (contact?.avatarAssetId) showImage(node, contact.avatarAssetId, env);
+  const assetId = contact?.avatarAssetId ?? contact?.sourceProfile?.avatarAssetId;
+  if (assetId) showImage(node, assetId, env);
   return node;
 }
 export function threadAvatar(thread, contacts, style, env) {

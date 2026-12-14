@@ -16,7 +16,7 @@ const images = {
 };
 const apps = [['wechat', '微信'], ['weibo', '微博'], ['rednote', '小红书'], ['settings', '设置']];
 
-export function renderPhoneShell(container, { adapters, spaceId, title, returnToMoyu, signal }) {
+export function renderPhoneShell(container, { adapters, spaceId, hostStoryId, title, returnToMoyu, signal }) {
   const { media, storage } = adapters;
   const screen = el('main', { class: 'moyu-phone-screen' });
   const clock = el('time', { class: 'moyu-phone-clock' });
@@ -58,6 +58,7 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
 
   function renderHome() {
     panel?.abort();
+    delete shell.dataset.phoneApp;
     home.hidden = true;
     const grid = el('div', { class: 'moyu-phone-grid app-grid' });
     for (const [id, label] of apps) {
@@ -73,6 +74,7 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
     panel?.abort();
     panel = new AbortController();
     const life = AbortSignal.any([panel.signal, signal]);
+    shell.dataset.phoneApp = id;
     home.hidden = false;
     if (id === 'wechat') {
       const view = el('section', { class: 'wechat-app', 'aria-label': '微信应用' });
@@ -118,6 +120,9 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
   }
 
   renderHome();
+  adapters.context.watchHostContacts?.(hostStoryId, { signal, refresh: async () => {
+    await storage.syncHostContacts(await storage.readSpace(spaceId), signal);
+  }, onError: error => screen.querySelector('.wechat-app')?.dispatchEvent(new CustomEvent('phone:action-error', { detail: error.message })) });
   void refreshWallpaper();
   // Another tab or a restore invalidates the local cache. Never create a new space on a restore notification.
   const unsubscribe = storage.subscribe(spaceId, () => { void refreshWallpaper(); });

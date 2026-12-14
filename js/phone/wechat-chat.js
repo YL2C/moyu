@@ -1,4 +1,3 @@
-import { aiLabel } from './phone-actions.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { avatar, editInput, fileInput, formatTime, iconButton, labelField, messageMedia, persistWithImages, textButton } from './wechat-dom.js';
@@ -47,12 +46,13 @@ export async function renderChat(env, route) {
     route.scrollFromBottom = messages.scrollHeight - messages.scrollTop;
     await history.refresh();
   }), 'wechat-older'));
-  if (!rows.length) messages.append(el('p', { class: 'wechat-empty' }, '发送一条消息，开始这段对话。'));
+  if (!rows.length) messages.append(el('div', { class: 'wechat-empty wechat-chat-empty' },
+    phoneIcon('chat'), el('p', {}, '发送一条消息，开始这段对话。')));
   let lastTime = -Infinity;
   const known = new Map(rows.map(item => [item.id, item]));
   const quoted = await Promise.all(rows.map(row => row.replyToId
     ? known.get(row.replyToId) || storage.read('message', space.id, row.replyToId) : null));
-  const replyBar = el('div', { class: 'wechat-reply-bar' });
+  const replyBar = el('div', { class: 'active-quote-bar wechat-reply-bar' });
   const text = el('textarea', { class: 'chat-input', rows: 1, maxlength: 4000, placeholder: '输入消息', 'aria-label': '输入消息' }, route.draft || '');
   const updateReplyBar = () => {
     const row = route.reply;
@@ -65,37 +65,37 @@ export async function renderChat(env, route) {
     if (row.createdAt - lastTime >= 300_000) messages.append(el('div', { class: 'message-time-divider' },
       el('time', { class: 'time-divider-text' }, formatTime(row.createdAt, { date: true }))));
     lastTime = row.createdAt;
-    const mine = row.senderId === thread.ownerIdentityId || row.direction === 'outgoing';
+    const mine = row.senderId === thread.ownerIdentityId;
     const contact = names.get(row.senderId);
     const quote = quoted[index];
+    const portrait = avatar(contact, 'message-avatar', { media: adapters.media, signal });
     const content = el('div', { class: 'message-content' },
-      !mine && thread.type === 'group' && el('span', { class: 'wechat-message-nick' }, contact?.displayName || '未知'),
-      messageBody(row, env),
+      !mine && thread.type === 'group' && el('span', { class: 'message-sender wechat-message-nick' }, contact?.displayName || '未知'),
+      el('div', { class: 'message-bubble', tabindex: '0', 'aria-haspopup': 'menu', 'data-no-swipe': '' }, messageBody(row, env)),
       quote && el('blockquote', { class: 'wechat-quote' }, (names.get(quote.senderId)?.displayName || '消息') + '：' + previewMessage(quote)));
-    content.append(iconButton('reply', '引用消息', () => { route.reply = row; updateReplyBar(); text.focus(); }, 'wechat-quote-button'));
-    messages.append(el('article', { class: 'chat-message ' + (mine ? 'message-right' : 'message-left'), 'data-message-id': row.id, 'data-new-content': row.id === route.highlight ? '' : null },
-      avatar(contact, 'message-avatar', { media: adapters.media, signal }), content));
+    messages.append(el('article', { class: 'chat-message ' + (mine ? 'message-right' : 'message-left'), 'data-message-id': row.id },
+      !mine && portrait, content, mine && portrait));
   });
   const latestOutgoing = rows.findLast(row => row.origin === 'user');
   const awaiting = latestOutgoing && !rows.some(row => row.id.startsWith('reply-' + latestOutgoing.id + '-'));
   const readHere = () => env.isChatReading(thread.id);
   async function playReply(reference, taskSignal) {
-    env.startReply(reference.id);
+    env.startReply(reference.id, thread);
     try {
-      const replies = await generateChatReply({ adapters, space, thread, reference, signal: taskSignal, isReading: readHere });
-      route.highlight = replies.at(-1)?.id;
+      await history.refresh();
+      await generateChatReply({ adapters, space, thread, reference, signal: taskSignal, isReading: readHere });
     } finally {
-      env.endReply(reference.id);
+      env.endReply(reference.id, thread);
       if (readHere() || env.isChatList()) await history.refresh();
     }
   }
+  let retry;
   if (awaiting && !env.replyInProgress(latestOutgoing.id)) {
     const key = replyTaskKey(space.id, latestOutgoing.id);
     const task = await adapters.api.getTextTask(key);
     const canResume = ['running', 'pending', 'done'].includes(task?.state);
-    messages.append(el('button', { class: 'wechat-older', type: 'button', 'data-ai-action': 'wechat-retry',
-      onclick: () => run(taskSignal => playReply(latestOutgoing, taskSignal), { action: 'wechat-retry' })
-    }, aiLabel(canResume ? '接回回复' : '重试回复')));
+    retry = iconButton('refresh', canResume ? '接回回复' : '重试回复',
+      () => run(taskSignal => playReply(latestOutgoing, taskSignal), { quiet: true, cancellable: true }), 'input-btn wechat-retry');
   }
   const inputFile = fileInput('上传聊天图片');
   inputFile.hidden = true;
@@ -113,7 +113,7 @@ export async function renderChat(env, route) {
     removeFile.hidden = !route.file;
   });
   text.addEventListener('input', () => { route.draft = text.value; });
-  const accessory = el('div', { class: 'wechat-chat-extra', hidden: true });
+  const accessory = el('div', { class: 'more-panel wechat-chat-extra', hidden: true });
   const type = el('select', { 'aria-label': '消息样式' },
     el('option', { value: 'text' }, '文字或图片'), ...Object.entries(cardTypes).map(([value, label]) => el('option', { value }, label)));
   type.value = route.type || 'text';
@@ -129,12 +129,19 @@ export async function renderChat(env, route) {
   updateAccessory();
   accessory.append(labelField('消息样式', type), amount, duration, fileStatus, removeFile);
   if (route.type && route.type !== 'text' || route.file) accessory.hidden = false;
-  const form = el('form', { class: 'chat-input-area' }, replyBar,
+  const typing = latestOutgoing && env.replyInProgress(latestOutgoing.id);
+  const send = typing ? iconButton('stop', '停止回复', () => {
+    env.cancelAction();
+    void adapters.api.cancelTextTask(replyTaskKey(space.id, latestOutgoing.id)).catch(error => env.status(error.message, true));
+  }, 'input-btn chat-send-btn') :
+    el('button', { class: 'input-btn chat-send-btn', type: 'submit', 'aria-label': '发送' }, phoneIcon('send'));
+  const form = el('form', { class: 'chat-input-area' }, accessory, replyBar,
     el('div', { class: 'chat-input-bar' },
-      iconButton('image', '上传图片', () => { accessory.hidden = false; inputFile.click(); }, 'input-btn'),
-      inputFile, text, iconButton('add', '更多消息样式', () => { accessory.hidden = !accessory.hidden; }, 'input-btn'),
-      el('button', { class: 'chat-send-btn', type: 'submit', 'data-ai-action': 'wechat-reply' }, aiLabel('发送'))),
-    accessory);
+      el('div', { class: 'chat-input-tools' }, retry,
+        iconButton('image', '上传图片', () => { accessory.hidden = false; inputFile.click(); }, 'input-btn'), inputFile),
+      el('div', { class: 'chat-input-wrapper' }, text),
+      el('div', { class: 'chat-input-tools' },
+        iconButton('add', '更多消息样式', () => { accessory.hidden = !accessory.hidden; }, 'input-btn'), send)));
   form.addEventListener('submit', event => {
     event.preventDefault();
     void run(async taskSignal => {
@@ -144,24 +151,83 @@ export async function renderChat(env, route) {
       const payment = (kind === 'packet' || kind === 'transfer') && amount.value.trim();
       if (!body && !file && !payment) throw new Error('请输入消息');
       if (file) kind = 'image';
-      const reference = await persistWithImages(file ? [file] : [], { media: adapters.media, signal: env.life }, async media => {
+      const reference = await persistWithImages(file ? [file] : [], { media: adapters.media, signal: taskSignal }, async media => {
         const row = makeOutgoing({ space, thread, body, replyToId: route.reply?.id, media, type: kind,
           amount: kind === 'packet' || kind === 'transfer' ? amount.value.trim() : undefined,
           durationSeconds: kind === 'voice' ? Math.min(60, Math.max(1, Number.parseInt(duration.value, 10) || 5)) : undefined });
-        await storage.appendMessage(row);
+        await storage.appendMessage(row, { signal: taskSignal });
         return row;
       });
       Object.assign(route, { draft: '', reply: null, file: null, type: 'text', amount: '', duration: '5' });
-      env.startReply(reference.id);
-      await history.refresh();
       await playReply(reference, taskSignal);
-    }, { action: 'wechat-reply' });
+    }, { quiet: true, cancellable: true });
   });
   const output = el('div', { class: 'chat-room' }, messages, form);
+  bindMessageMenu(output, messages, signal, id => {
+    route.reply = known.get(id);
+    updateReplyBar();
+    text.focus();
+  });
   requestAnimationFrame(() => {
     const position = route.scrollFromBottom;
     delete route.scrollFromBottom;
     if (!signal.aborted) messages.scrollTop = position == null ? messages.scrollHeight : messages.scrollHeight - position;
   });
   return output;
+}
+
+// chat-view.js 10889–11021 and 15136–15271. Resolve original menu targets by message ID.
+function bindMessageMenu(room, messages, signal, quote) {
+  let menu, timer, start, held;
+  const bubble = event => event.target.closest('.message-bubble');
+  const clear = () => { clearTimeout(timer); start = null; };
+  const close = () => { menu?.remove(); menu = null; };
+  function open(target, focus = false) {
+    const id = target?.closest('[data-message-id]')?.dataset.messageId;
+    if (!id) return;
+    close();
+    const button = textButton('引用消息', () => { close(); quote(id); }, 'msg-action-btn');
+    menu = el('div', { class: 'message-action-menu wechat-message-action-menu', 'data-no-swipe': '' },
+      el('div', {}, button));
+    room.append(menu);
+    const edge = room.getBoundingClientRect();
+    const anchor = target.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(anchor.left - edge.left, edge.width - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(4, anchor.top - edge.top - menu.offsetHeight - 4) + 'px';
+    if (focus) button.focus({ preventScroll: true });
+  }
+  messages.addEventListener('touchstart', event => {
+    clear();
+    held = false;
+    const target = bubble(event);
+    if (!target || event.touches.length !== 1 || event.target.closest('button, input, select, a')) return;
+    const { clientX: x, clientY: y } = event.touches[0];
+    start = { x, y };
+    timer = setTimeout(() => { held = true; open(target); }, 500);
+  }, { passive: true, signal });
+  messages.addEventListener('touchmove', event => {
+    const touch = event.touches[0];
+    if (start && (event.touches.length !== 1 || Math.abs(touch.clientX - start.x) > 10 || Math.abs(touch.clientY - start.y) > 10)) clear();
+  }, { passive: true, signal });
+  messages.addEventListener('touchend', event => {
+    clear();
+    if (held) event.preventDefault();
+    held = false;
+  }, { passive: false, signal });
+  messages.addEventListener('touchcancel', clear, { signal });
+  messages.addEventListener('contextmenu', event => {
+    const target = bubble(event);
+    if (target) { event.preventDefault(); open(target); }
+  }, { signal });
+  messages.addEventListener('dblclick', event => { open(bubble(event)); }, { signal });
+  messages.addEventListener('keydown', event => {
+    const target = bubble(event);
+    if (event.target === target && ['Enter', ' ', 'ContextMenu'].includes(event.key)) { event.preventDefault(); open(target, true); }
+  }, { signal });
+  document.addEventListener('pointerdown', event => {
+    if (menu && !event.composedPath().includes(menu)) close();
+  }, { capture: true, signal });
+  room.addEventListener('keydown', event => { if (event.key === 'Escape') close(); }, { signal });
+  messages.addEventListener('scroll', close, { passive: true, signal });
+  signal.addEventListener('abort', () => { clear(); close(); }, { once: true });
 }

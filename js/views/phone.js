@@ -33,7 +33,7 @@ export async function render(container, { storyId, returnTo }) {
     const images = createPhoneImageAdapter({ storage, media, spaceId, signal: services.signal,
       manualSignal: controller.signal, retainAutomatic: retainServices });
     const adapters = { api: createPhoneApiAdapter({ images }), context, media, storage, retainServices };
-    cleanup = renderPhoneShell(container, { adapters, spaceId, title: host?.title || '自由空间',
+    cleanup = renderPhoneShell(container, { adapters, spaceId, hostStoryId: storyId, title: host?.title || '自由空间',
       returnToMoyu: () => leave(returnTo || (storyId ? '#/play/' + encodeURIComponent(storyId) : '#/')),
       signal: controller.signal });
   } catch (error) {

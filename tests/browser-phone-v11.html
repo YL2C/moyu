@@ -396,6 +396,8 @@ try {
   await page('contacts');
   await db.updateStory(storyId, story => ({ ...story, cards: [...story.cards.map(card => ({ ...card, name: card.name + '改' })),
     { id: 'new-guest', name: '灯塔 keeper' }] }));
+  await until(() => field('灯塔 keeper') && field('阿茶改'), '通讯录打开时检测到来源更新');
+  check(field('我给的别名') && field('阿茶改'), '宿主变更自动刷新打开的通讯录，保留用户昵称');
   await click('微信', find('.wechat-tabbar'));
   await page('chats');
   await click('通讯录', find('.wechat-tabbar'));

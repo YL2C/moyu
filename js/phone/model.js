@@ -202,6 +202,9 @@ export function normalizePhoneRecord(kind, value) {
     if (sourceBinding && (sourceBinding.sourceStoryId !== sourceStoryId || sourceBinding.sourceEntityId !== sourceEntityId))
       throw new Error('Phone 联系人来源与冻结引用不一致');
     return { ...common, spaceId, displayName: text(value.displayName, 256), avatarAssetId: nullable(value.avatarAssetId, asset),
+      ...(value.sourceProfile && { sourceProfile: { name: text(value.sourceProfile.name, 256),
+        profile: text(value.sourceProfile.profile ?? '', 1200), relation: text(value.sourceProfile.relation ?? '', 1200),
+        avatarAssetId: nullable(value.sourceProfile.avatarAssetId, asset) } }),
       sourceStoryId, sourceType, sourceEntityId, sourceBinding, nameMappings: names(value.nameMappings),
       relationMode: oneOf(value.relationMode ?? 'story', ['story', 'stranger', 'custom']),
       relationNote: text(value.relationNote ?? ''), roleConnectionId: nullable(value.roleConnectionId, id) };

@@ -11,7 +11,7 @@ export function threadName(thread, names) {
 }
 
 export async function renderChatList(env) {
-  const { adapters, space, names, threads, history, signal, run, status } = env;
+  const { adapters, space, names, threads, history, signal, run, status, highlight, highlightThread } = env;
   const list = el('div', { class: 'wechat-chat-list' });
   const ordered = [...threads].sort((a, b) => Number(Boolean(b.pinnedAt)) - Number(Boolean(a.pinnedAt)) ||
     (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
@@ -20,7 +20,8 @@ export async function renderChatList(env) {
   ordered.forEach((thread, index) => {
     const title = threadName(thread, names);
     list.append(el('button', { type: 'button', class: 'chat-item' + (thread.pinnedAt ? ' chat-pinned' : ''),
-      onclick: () => history.push({ name: 'chat', id: thread.id }) },
+      'data-thread-id': thread.id, 'data-proactive-highlight': thread.id === highlight ? '' : null,
+      onclick: () => { highlightThread(null); history.push({ name: 'chat', id: thread.id }); } },
     threadAvatar(thread, names, 'chat-avatar', { media: adapters.media, signal }),
     el('span', { class: 'chat-info' },
       el('span', { class: 'chat-name' }, title, thread.pinnedAt && el('span', { class: 'chat-pin-mark', title: '已置顶' }, phoneIcon('pin'))),
@@ -28,14 +29,19 @@ export async function renderChatList(env) {
     el('span', { class: 'chat-meta' }, el('time', { class: 'chat-time' }, formatTime(thread.lastMessageAt)),
       thread.unreadCount > 0 && el('span', { class: 'chat-badge', 'aria-label': '未读 ' + thread.unreadCount }, Math.min(thread.unreadCount, 99)))));
   });
-  return el('section', { class: 'wechat-list-page' }, list,
-    !ordered.length && el('p', { class: 'wechat-empty' }, '还没有会话。可以从通讯录开始聊天。'),
-    el('button', { type: 'button', class: 'wechat-proactive', 'data-ai-action': 'wechat-proactive',
+  const proactive = el('button', { type: 'button', class: 'wechat-proactive', 'data-ai-action': 'wechat-proactive',
       onclick: () => run(async signal => {
-        const row = await triggerProactiveCheck({ adapters, space, signal });
+        const rows = await triggerProactiveCheck({ adapters, space, signal });
+        if (rows) highlightThread(rows[0].threadId);
         await history.refresh();
-        status(row ? '收到一条新消息' : '暂时没有人主动联系');
-      }, { action: 'wechat-proactive' }) }, aiLabel('主动来信')));
+        status(rows ? '收到 ' + rows.length + ' 条新消息' : '暂时没有人主动联系');
+      }, { action: 'wechat-proactive', cancellable: true }) }, aiLabel('主动来信'));
+  if (!ordered.length) return el('div', { class: 'wechat-empty wechat-empty-list' },
+    phoneIcon('chat'), el('p', {}, '暂无聊天'), proactive);
+  if (highlight) requestAnimationFrame(() => {
+    if (!signal.aborted) list.querySelector('[data-proactive-highlight]')?.scrollIntoView({ block: 'nearest' });
+  });
+  return el('section', { class: 'wechat-list-page' }, list, proactive);
 }
 
 const collation = new Intl.Collator('zh-Hans-u-co-pinyin');
@@ -52,6 +58,7 @@ export function renderContacts(env) {
   const { adapters, names, space, threads, history, signal } = env;
   const scroller = el('div', { class: 'contacts-scrollable' });
   const functions = el('div', { class: 'contacts-functions' });
+  const list = el('div', { class: 'contacts-list' });
   const links = [
     ['add', '新建联系人', () => history.push({ name: 'contact' })],
     ['globe', '添加跨世界联系人', () => history.push({ name: 'cross-contact' })],
@@ -59,9 +66,9 @@ export function renderContacts(env) {
   ];
   for (const [icon, title, open] of links) functions.append(el('button', { type: 'button', class: 'function-item', onclick: open },
     el('span', { class: 'function-icon' }, phoneIcon(icon)), el('span', { class: 'function-name' }, title)));
-  scroller.append(functions);
+  scroller.append(functions, list);
   const groups = threads.filter(thread => thread.type === 'group');
-  if (groups.length) scroller.append(el('div', { class: 'contacts-group' }, el('div', { class: 'group-letter' }, '群聊'),
+  if (groups.length) list.append(el('div', { class: 'contacts-group' }, el('div', { class: 'group-letter' }, '群聊'),
     ...groups.map(thread => el('button', { type: 'button', class: 'contact-item',
       onclick: () => history.push({ name: 'thread', id: thread.id }) },
     threadAvatar(thread, names, 'contact-avatar', { media: adapters.media, signal }),
@@ -81,7 +88,7 @@ export function renderContacts(env) {
       onclick: () => history.push({ name: 'contact', id: row.id }) },
     avatar(row, 'contact-avatar', { media: adapters.media, signal }), el('span', { class: 'contact-name' }, row.displayName)));
     index.append(textButton(letter, () => section.scrollIntoView({ block: 'start' }), 'contacts-index-letter'));
-    scroller.append(section);
+    list.append(section);
   }
   return el('section', { class: 'wechat-contacts' }, scroller, grouped.size > 0 && index);
 }
@@ -172,7 +179,8 @@ export async function renderContact(env, id, { crossWorld = false, canMessage = 
           displayName, relationNote: note.value, relationMode: relation.value,
           sourceBinding: binding, sourceStoryId: binding?.sourceStoryId ?? prior?.sourceStoryId ?? null,
           sourceEntityId: binding?.sourceEntityId ?? prior?.sourceEntityId ?? null, sourceType,
-          roleConnectionId: line.field.value || null, avatarAssetId: images[0]?.assetId ?? prior?.avatarAssetId ?? null }));
+          roleConnectionId: line.field.value || null, avatarAssetId: images[0]?.assetId ?? prior?.avatarAssetId ?? null },
+          { preserveDisplayName: prior?.displayName === displayName }));
       history.back();
     });
   });

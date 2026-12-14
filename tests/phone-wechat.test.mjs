@@ -89,22 +89,46 @@ test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页'
 test('主动来信使用近期剧情和前情，写入同一私聊并累加未读', async t => {
   const env = await setup(t, 'proactive');
   const { storage, space, spaceId, nodes } = env;
-  const api = { async generateText(key, request) {
+  const api = { async generateText(key, request, options) {
     assert.match(key, /\.proactive\./);
     assert.equal(request.threadId, undefined);
     const prompt = JSON.parse(request.messages[0].content);
     assert.match(prompt.recent.at(-1).text, /proactive-a/);
     assert.equal(prompt.checkpoint, '此前已有约定');
-    return { text: '{"senderId":"one","text":"聚会前联系一下。"}' };
+    assert.equal(options.singleRequest, true);
+    return { text: '{"senderId":"one","messages":[{"text":"聚会前联系一下。"},{"text":"你几点到？"}]}' };
   } };
   const options = { adapters: { ...env, api }, space, triggerId: 'action-1', now: 1000 };
-  const row = await triggerProactiveCheck(options);
+  assert.equal((await storage.list('thread', { spaceId })).items.length, 0);
+  const [row, next] = await triggerProactiveCheck(options);
   await triggerProactiveCheck(options);
   assert.deepEqual((await storage.read('message', spaceId, row.id)).triggerMeta,
     { triggerId: 'action-1', anchorNodeId: nodes[1].id });
-  assert.equal((await storage.read('thread', spaceId, row.threadId)).unreadCount, 1);
+  const thread = await storage.read('thread', spaceId, row.threadId);
+  assert.deepEqual(thread.memberIds, [space.phoneIdentityId, 'one']);
+  assert.equal(thread.unreadCount, 2);
+  assert.equal(thread.lastMessageId, next.id);
   const nil = await triggerProactiveCheck({ ...options, adapters: { ...env, api: { generateText: async () => ({ text: 'null' }) } } });
   assert.equal(nil, null);
+});
+
+test('主动来信失败、取消或事务冲突均不创建空会话', async t => {
+  const env = await setup(t, 'proactive-failure');
+  const { storage, space, spaceId } = env;
+  const run = (generateText, signal) => triggerProactiveCheck({
+    adapters: { ...env, api: { generateText } }, space, triggerId: 'rollback', signal,
+  });
+  await assert.rejects(run(async () => { throw new Error('线路不可用'); }), /线路不可用/);
+  await assert.rejects(run(async () => ({ text: '{"messages":' })), /格式异常/);
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const waiting = run(() => { started.resolve(); return new Promise(() => {}); }, controller.signal);
+  await started.promise;
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await db.kvSet('phone.v1.index.message.' + spaceId + '.proactive-rollback-1', 'wrong-key');
+  await assert.rejects(run(async () => ({ text: '{"senderId":"one","messages":[{"text":"前一条"},{"text":"冲突的一条"}]}' })), /已用于其他记录/);
+  assert.equal((await storage.list('thread', { spaceId })).items.length, 0);
 });
 
 test('朋友圈可见性、角色点赞/评论/发帖和 Vault 全量还原', async t => {

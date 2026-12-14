@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord, phoneImageField, isPhoneImageSlot, automaticImages, isHostContact } from './model.js';
+import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord, phoneImageField, isPhoneImageSlot, automaticImages, isHostContact, isHiddenHostContact } from './model.js';
 
 function readOnly(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -20,6 +20,16 @@ const requireValue = value => {
 const contactKey = (spaceId, id) => recordKey('contact', { spaceId, id });
 const threadKey = (spaceId, id) => recordKey('thread', { spaceId, id });
 const pageKey = (kind, query) => JSON.stringify([query.spaceId, kind, query.threadId ?? null, query.cursor ?? null, query.limit ?? 50, query.reverse === true]);
+async function stableId(prefix, source) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
+  return prefix + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function privateThread(spaceId, id, owner, guest) {
+  return normalizePhoneRecord('thread', { schemaVersion: 1, id, spaceId, type: 'private',
+    ownerIdentityId: owner, memberIds: [owner, guest.id], title: guest.displayName });
+}
+const followsHost = row => Boolean(row.sourceProfile) || row.id.startsWith('host-card-') ||
+  row.sourceType === 'protagonist' && !row.sourceBinding;
 
 const postAuthors = row => [row.author, ...row.likes, ...row.comments.map(comment => comment.author),
   ...(row.visibleContactIds ?? []), ...(row.collectedBy ?? [])].filter(id => id != null);
@@ -85,6 +95,7 @@ export function createPhoneStorageAdapter({ context }) {
         timelineMode: hostStoryId ? 'story' : 'realtime', createdAt: now, updatedAt: now });
       const owner = normalizePhoneRecord('contact', { schemaVersion: 1, id: identity, spaceId: candidate,
         displayName: host?.protagonist?.name || '我', sourceType: isProtagonist ? 'protagonist' : 'custom',
+        ...(isProtagonist && { sourceProfile: { name: host.protagonist.name } }),
         sourceStoryId: isProtagonist ? hostStoryId : null, sourceEntityId: isProtagonist ? 'protagonist' : null,
         relationMode: 'custom' });
       signal?.throwIfAborted();
@@ -150,42 +161,54 @@ export function createPhoneStorageAdapter({ context }) {
     if (!space?.hostStoryId || !context.hostContacts) return;
     const sources = await context.hostContacts(space.hostStoryId);
     if (!sources.length) return;
-    const seen = new Set();
+    const seen = new Map();
     let cursor = null;
     do {
       const page = await db.kvPrefixPage(recordPrefix('contact', space.id), { cursor, limit: 200 });
       for (const [, contact] of page.items) {
-        if (isHostContact(contact, space)) seen.add(contact.sourceEntityId);
+        if (!isHostContact(contact, space)) continue;
+        const prior = seen.get(contact.sourceEntityId);
+        if (!prior || !followsHost(prior) && followsHost(contact)) seen.set(contact.sourceEntityId, contact);
       }
       cursor = page.nextCursor;
     } while (cursor);
-    const candidates = await Promise.all(sources.filter(row => !seen.has(row.sourceEntityId)).map(async row => {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(row.sourceEntityId));
-      const id = 'host-card-' + [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const candidates = await Promise.all(sources.map(async row => {
+      const id = seen.get(row.sourceEntityId)?.id ?? await stableId('host-card-', row.sourceEntityId);
       return normalizePhoneRecord('contact', { ...row, schemaVersion: 1, id, spaceId: space.id,
         sourceStoryId: space.hostStoryId, relationMode: 'story' });
     }));
     signal?.throwIfAborted();
-    if (!candidates.length) return;
     return commit(space.id, candidates.map(row => contactKey(space.id, row.id)), values => {
       signal?.throwIfAborted();
       const latest = values[identityKey(space.id)];
       const updated = {};
+      if (latest.hostStoryId !== space.hostStoryId) return { values: updated };
       for (const row of candidates) {
         const key = contactKey(space.id, row.id);
-        if (!values[key] && !(latest.hiddenHostCards ?? []).includes(row.sourceEntityId) && latest.hostStoryId === space.hostStoryId)
+        if (isHiddenHostContact(row, latest)) continue;
+        const prior = values[key];
+        if (!prior) {
           updated[key] = row;
+          continue;
+        }
+        if (!isHostContact(prior, latest) || !followsHost(prior)) continue;
+        const oldName = prior.sourceProfile?.name ?? prior.sourceBinding?.profileAtFreeze?.match(/^【角色卡·([^】]+)】/u)?.[1];
+        const next = normalizePhoneRecord('contact', { ...prior,
+          displayName: prior.displayName === oldName ? row.displayName : prior.displayName,
+          sourceProfile: row.sourceProfile, sourceBinding: row.sourceBinding });
+        if (JSON.stringify(next) !== JSON.stringify(prior)) updated[key] = next;
       }
       return { values: updated };
     });
   }
 
-  async function appendMessages(messages, { incrementUnread = false, signal } = {}) {
+  async function appendMessages(messages, { incrementUnread = false, signal, proactive } = {}) {
     if (!messages.length) return;
     const rows = messages.map(message => normalizePhoneRecord('message', message));
     const { spaceId, threadId } = rows[0];
     const thread = threadKey(spaceId, threadId);
     const keys = [thread];
+    if (proactive) keys.push(contactKey(spaceId, proactive.owner), contactKey(spaceId, proactive.sender));
     const writes = rows.map(row => {
       if (row.spaceId !== spaceId || row.threadId !== threadId) throw new Error('批次聊天会话不一致');
       const key = recordKey('message', row);
@@ -197,7 +220,17 @@ export function createPhoneStorageAdapter({ context }) {
     });
     return commit(spaceId, keys, values => {
       signal?.throwIfAborted();
-      const prior = requireValue(values[thread]);
+      let prior = values[thread];
+      if (proactive) {
+        const space = values[identityKey(spaceId)];
+        requireIdentity(space, proactive.owner);
+        requireValue(values[contactKey(spaceId, proactive.owner)]);
+        const guest = requireValue(values[contactKey(spaceId, proactive.sender)]);
+        if (isHiddenHostContact(guest, space)) throw new Error('发信人已从通讯录隐藏');
+        prior ??= privateThread(spaceId, threadId, proactive.owner, guest);
+        if (prior.type !== 'private' || prior.ownerIdentityId !== proactive.owner) throw new Error('主动来信会话身份不一致');
+      }
+      requireValue(prior);
       const updated = { ...prior };
       const result = {};
       const inserted = [];
@@ -230,6 +263,13 @@ export function createPhoneStorageAdapter({ context }) {
 
   return {
     warmSpace, warmPage, syncHostContacts, appendMessages,
+    async appendProactiveMessages(spaceId, owner, sender, rows, signal) {
+      if (owner === sender) throw new Error('发信人不能是当前手机身份');
+      const threadId = await stableId('private-', JSON.stringify([owner, sender]));
+      const messages = rows.map(row => ({ ...row, spaceId, threadId, senderId: sender }));
+      await appendMessages(messages, { incrementUnread: true, signal, proactive: { owner, sender } });
+      return messages;
+    },
     async setHostContactHidden(spaceId, contactId, hidden) {
       const target = contactKey(spaceId, contactId);
       const key = identityKey(spaceId);
@@ -370,15 +410,13 @@ export function createPhoneStorageAdapter({ context }) {
       const current = requireValue(await db.kvGet(identityKey(spaceId)));
       const owner = ownerIdentityId ?? current.phoneIdentityId;
       if (contactId === owner) throw new Error('请选择一位联系人');
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([owner, contactId])));
-      const id = 'private-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const id = await stableId('private-', JSON.stringify([owner, contactId]));
       const key = threadKey(spaceId, id);
       const refs = [contactKey(spaceId, owner), contactKey(spaceId, contactId)];
       return commit(spaceId, [key, ...refs], values => {
         requireIdentity(values[identityKey(spaceId)], expectedIdentity);
         if (values[key]) return { values: {}, result: values[key] };
-        const row = normalizePhoneRecord('thread', { schemaVersion: 1, id, spaceId, type: 'private',
-          ownerIdentityId: owner, memberIds: [owner, contactId], title: requireValue(values[refs[1]]).displayName });
+        const row = privateThread(spaceId, id, owner, requireValue(values[refs[1]]));
         requireValue(values[refs[0]]);
         return { values: { [key]: row }, result: row };
       });
@@ -406,7 +444,7 @@ export function createPhoneStorageAdapter({ context }) {
         return { values: { [key]: space }, result: space };
       });
     },
-    async put(kind, record, { expectedIdentity } = {}) {
+    async put(kind, record, { expectedIdentity, preserveDisplayName } = {}) {
       if (!['contact', 'thread', 'post'].includes(kind)) throw new Error('请使用专用 Phone 写入方法');
       const row = normalizePhoneRecord(kind, record);
       const key = recordKey(kind, row);
@@ -417,6 +455,12 @@ export function createPhoneStorageAdapter({ context }) {
       return commit(row.spaceId, [key, ...refs, ...(index ? [index] : [])], values => {
         requireIdentity(values[identityKey(row.spaceId)], expectedIdentity);
         for (const ref of refs) requireValue(values[ref]);
+        const contact = kind === 'contact' && values[key];
+        if (contact?.sourceProfile) {
+          row.sourceProfile = contact.sourceProfile;
+          row.sourceBinding = contact.sourceBinding;
+          if (preserveDisplayName) row.displayName = contact.displayName;
+        }
         if (index && values[index] && values[index] !== key) throw new Error('Phone 帖子时间不能改变');
         if (kind === 'thread') {
           const previous = values[key];

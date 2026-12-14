@@ -11,6 +11,7 @@ import { getMonthSpend } from '../js/cost.js';
 import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+import { recordKey } from '../js/phone/model.js';
 
 if (!['127.0.0.1','localhost'].includes(location.hostname) || location.port !== '8976')
   throw new Error('请在独立的本机 8976 端口运行');
@@ -53,13 +54,19 @@ try {
   await phoneMediaLocal.put({ url: 'https://media.test', token: 'X'.repeat(40) });
   const image = await (await fetch('../assets/phone/wechat.png')).blob();
   const spaceId = await storage.warmSpace({ hostStoryId: storyId });
+  frames.style.width = '100vw';
+  frames.style.border = 0;
   frames.src = '../index.html#/phone/' + storyId;
   document.body.append(frames);
   const w = await until(() => frames.contentWindow?.document.querySelector('.moyu-phone-root') && frames.contentWindow, 'Phone');
   const d = w.document;
   const realFetch = w.fetch.bind(w);
+  let proactiveMode = 'ok';
+  let replyGate;
+  let failReply = false;
   const responseFor = (system, payload) => {
-    if (system.includes('主动给用户')) return { senderId: payload.cast[0].id, text: '海边快要涨潮啦' };
+    if (system.includes('主动给用户')) return { senderId: (payload.cast.find(row => row.name === 'Benny') || payload.cast[0]).id,
+      messages: [{ text: '海边快要涨潮啦' }, { text: '记得早点出发' }] };
     if (system.includes('指定角色')) return { like: true, text: payload.action === 'post' ? '角色的新动态' : '角色来留言', description: '夕阳' };
     if (payload.group) return [
       { senderId: payload.cast[0].id, text: '群聊回复 1', type: 'voice', durationSeconds: 5 },
@@ -109,6 +116,11 @@ try {
     if (url.startsWith('https://model.test/')) {
       const body = JSON.parse(init.body);
       calls.push(body.model);
+      const proactive = body.messages.find(row => row.role === 'system').content.includes('主动给用户');
+      if (proactive && proactiveMode === 'malformed') return json({ choices: [{ message: { content: '{坏' }, finish_reason: 'stop' }] });
+      if (proactive && proactiveMode === 'network') throw new TypeError('Failed to fetch');
+      if (!proactive && replyGate) await replyGate.promise;
+      if (!proactive && failReply) return json({ choices: [{ message: { content: '{坏' }, finish_reason: 'stop' }] });
       return json(answer(fromRequest(body)));
     }
     return realFetch(input, init);
@@ -145,25 +157,109 @@ try {
   await click('微信');
   await page('chats');
   check(w.getComputedStyle(find('.wechat-tabbar')).display === 'flex', '柚月微信底栏进入 Phone');
+  await click('主动来信');
+  await status('没有可主动来信的联系人');
+  await finish();
+  check(calls.length === 0 && !find('.wechat-proactive').disabled, '没有候选时显示具体错误并解除 loading');
   await click('通讯录');
   await page('contacts');
   await addContact('Amy', 'wx-contact');
   await addContact('Benny', '');
   check(find('.contacts-index').textContent === 'AB', '通讯录字母索引与联系人编辑');
+  await click('微信', find('.wechat-tabbar'));
+  await page('chats');
+  proactiveMode = 'network';
+  await click('主动来信');
+  await status('网络错误');
+  await finish();
+  check(!find('.wechat-proactive').disabled, '主动来信网络失败后可重试');
+  proactiveMode = 'malformed';
+  await click('主动来信');
+  await status('格式异常');
+  await finish();
+  check(!find('.chat-item') && !find('.wechat-proactive').disabled, '主动来信坏 JSON 解锁且未创建会话');
+  proactiveMode = 'ok';
+  const beforeProactive = calls.length;
+  await click('主动来信');
+  await status('收到 2 条新消息');
+  await finish();
+  const created = (await storage.list('thread', { spaceId })).items;
+  check(calls.length === beforeProactive + 1 && created.length === 1 && created[0].type === 'private' &&
+    find('.chat-item[data-proactive-highlight]') && find('.chat-badge')?.textContent === '2',
+    '零会话时用一次请求建私聊，高亮并显示两条未读');
+  find('.chat-item').click();
+  await page('chat');
+  await text('记得早点出发');
+  await click('微信内返回');
+  await page('chats');
+  await click('通讯录');
+  await page('contacts');
   await click('Amy', find('.wechat-contacts'));
   await page('contact');
   check(label('使用模型/线路').value === 'wx-contact' && !find('.wechat-form').textContent.includes('fixture-secret'), '联系人线路保存且隐藏敏感字段');
   await click('发消息');
   await page('chat');
+  const geometry = () => {
+    const room = find('.chat-room'), composer = find('.chat-input-area'), bar = find('.chat-input-bar');
+    const rect = node => node.getBoundingClientRect();
+    return room?.firstElementChild?.matches('.chat-messages') && room.lastElementChild === composer &&
+      find('.wechat-app').firstElementChild.matches('.wechat-header') &&
+      w.getComputedStyle(find('.chat-messages')).minHeight === '0px' &&
+      w.getComputedStyle(find('.chat-messages')).overflowY === 'auto' &&
+      w.getComputedStyle(bar).display === 'flex' && bar.children.length === 3 &&
+      Math.abs(rect(composer).bottom - rect(find('.moyu-phone-screen')).bottom) <= 2 &&
+      [...bar.children].every(child => Math.abs((rect(bar).top + rect(bar).bottom - rect(child).top - rect(child).bottom) / 2) < 2);
+  };
+  check(geometry() && find('.wechat-chat-empty'), '空会话原版三段结构和单行输入栏贴底 ' + w.innerWidth + 'px');
+  const viewport = d.documentElement.style;
+  const previousViewport = [viewport.getPropertyValue('--app-h'), viewport.getPropertyValue('--vv-top')];
+  viewport.setProperty('--app-h', '410px');
+  viewport.setProperty('--vv-top', '18px');
+  check(geometry() && Math.round(find('#app').getBoundingClientRect().top) === 18 &&
+    Math.round(find('#app').getBoundingClientRect().height) === 410, '键盘视口缩小时继续使用墨游视口变量');
+  viewport.setProperty('--app-h', previousViewport[0]);
+  viewport.setProperty('--vv-top', previousViewport[1]);
+  replyGate = Promise.withResolvers();
   value('输入消息', '在海边吗');
   await click('发送');
+  await until(() => find('.wechat-header-title-text')?.textContent === '对方正在输入…' && find('.chat-send-btn')?.ariaLabel === '停止回复', '生成标题');
+  check(find('.wechat-feedback').hidden && !find('.chat-input-area').textContent.includes('生成中…'), '私聊生成仅显示顶栏正在输入');
+  replyGate.resolve();
+  replyGate = null;
   await text('收到：在海边吗');
   await finish();
   check(calls.at(-1) === 'wx-contact' && find('.message-right') && find('.message-left .wechat-quote') &&
     find('.wechat-photo-message').textContent.includes('海浪'), '私聊 AI 继承联系人线路，左右气泡、引用和 AI 配图占位');
-  await click('引用消息', find('.message-left'));
+  const mine = find('.message-right'), other = find('.message-left');
+  check(geometry() && mine.lastElementChild.matches('.message-avatar') && other.firstElementChild.matches('.message-avatar') &&
+    w.getComputedStyle(mine.querySelector('.message-text')).backgroundColor === 'rgb(149, 236, 105)' &&
+    w.getComputedStyle(other.querySelector('.message-text')).backgroundColor === 'rgb(255, 255, 255)' &&
+    !find('[data-new-content].chat-message, .chat-message [aria-label="引用消息"]'), '气泡头像方向正确，无常驻引用按钮或橙边 ' + w.innerWidth + 'px');
+  check(find('.wechat-header-title-text').textContent === 'Amy' &&
+    w.getComputedStyle(find('.moyu-phone-chrome')).backgroundColor === w.getComputedStyle(find('.wechat-header')).backgroundColor,
+    '回复完成恢复标题，墨游安全区与顶栏同底色');
+  other.querySelector('.message-text').dispatchEvent(new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await click('引用消息', find('.message-action-menu'));
   check(!find('.wechat-reply-bar').hidden && find('.wechat-reply-bar').textContent.includes('在海边吗'), '可手动引用消息');
   await click('取消引用');
+  failReply = true;
+  value('输入消息', '失败后恢复标题');
+  await click('发送');
+  await status('格式异常');
+  await finish();
+  check(find('.wechat-header-title-text').textContent === 'Amy' && !find('[aria-label="停止回复"]'), '回复失败恢复标题和输入栏');
+  failReply = false;
+  replyGate = Promise.withResolvers();
+  value('输入消息', '停止后不能写回复');
+  await click('发送');
+  await until(() => label('停止回复') && find('.wechat-header-title-text')?.textContent === '对方正在输入…', '可停止回复');
+  await click('停止回复');
+  await status('操作已取消');
+  await finish();
+  replyGate.resolve();
+  replyGate = null;
+  check(find('.wechat-header-title-text').textContent === 'Amy' && !wechat().textContent.includes('收到：停止后不能写回复'),
+    '取消恢复标题，迟到回复不写回');
   await click('聊天资料');
   await page('thread');
   value('使用模型/线路', 'wx-thread');
@@ -175,7 +271,8 @@ try {
   await click('发送');
   await text('收到：会话指定线路');
   await finish();
-  check(calls.at(-1) === 'wx-thread' && (await storage.list('thread', { spaceId })).items[0].pinnedAt > 0, '聊天线路覆盖联系人并保存置顶');
+  check(calls.at(-1) === 'wx-thread' && (await storage.list('thread', { spaceId })).items.some(row => row.pinnedAt > 0 &&
+    row.roleConnectionId === 'wx-thread'), '聊天线路覆盖联系人并保存置顶');
 
   await db.del('connections', 'wx-thread');
   await click('聊天资料');
@@ -243,9 +340,9 @@ try {
   await click('微信', find('.wechat-tabbar'));
   await page('chats');
   await click('主动来信');
-  await status('收到一条新消息');
+  await status('收到 2 条新消息');
   const unread = find('.chat-badge');
-  check(unread?.textContent === '1' && find('.tab-badge')?.textContent === '1', '主动来信更新会话和底栏红点');
+  check(unread?.textContent === '2' && find('.tab-badge')?.textContent === '2', '主动来信更新会话和底栏红点');
   unread.closest('button').click();
   await page('chat');
   await text('海边快要涨潮啦');
@@ -325,7 +422,7 @@ try {
   const preSpend = (await getMonthSpend()).count;
   value('输入消息', '接回测试');
   await click('发送');
-  await until(() => find('[data-error="true"]') && find('.wechat-older')?.textContent === '接回回复', '等待 relay 接回');
+  await until(() => find('[data-error="true"]') && label('接回回复'), '等待 relay 接回');
   await finish();
   await click('返回手机桌面', find('.moyu-phone-root'));
   await click('微信');
@@ -343,6 +440,23 @@ try {
     check(w.getComputedStyle(find('.message-right .message-text')).backgroundColor === 'rgb(149, 236, 105)',
       '微信气泡在 ' + theme + ' 主题隔离');
   }
+  const owner = (await storage.readSpace(spaceId)).phoneIdentityId;
+  const pinned = (await storage.list('thread', { spaceId })).items.find(row => row.pinnedAt);
+  const legacy = (await storage.list('message', { spaceId, threadId: pinned.id })).items.find(row => row.senderId !== owner);
+  await db.kvSet(recordKey('message', legacy), { ...legacy, direction: 'outgoing' });
+  const ownerContact = await storage.read('contact', spaceId, owner);
+  await storage.put('contact', { ...ownerContact, displayName: 'Amy' });
+  await storage.createIdentity(spaceId, '临时马甲');
+  await page('chats');
+  check(!find('[data-thread-id="' + pinned.id + '"]'), '切换手机身份隔离原会话');
+  await storage.switchIdentity(spaceId, owner);
+  await until(() => find('[data-thread-id="' + pinned.id + '"]'), '原手机身份历史会话');
+  find('[data-thread-id="' + pinned.id + '"]').click();
+  await page('chat');
+  const legacyBubble = find('[data-message-id="' + legacy.id + '"]');
+  check(legacyBubble?.matches('.message-left') && legacyBubble.firstElementChild.matches('.message-avatar') &&
+    find('.message-right')?.lastElementChild.matches('.message-avatar'),
+    '切回原身份后按会话所有者识别气泡，即使昵称重复且旧 direction 错误');
   report.textContent = '通过：' + results.length + ' 项微信浏览器验收\n' + results.join('\n');
 } catch (error) {
   report.textContent = results.join('\n') + '\n失败：' + error.stack;
