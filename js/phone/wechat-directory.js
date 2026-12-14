@@ -1,5 +1,5 @@
 import { aiLabel } from './phone-actions.js';
-import { isHostContact, isHiddenHostContact } from './model.js';
+import { isHostContact, isHiddenHostContact, isWechatDirectoryContact } from './model.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { triggerProactiveCheck, previewMessage } from './wechat-service.js';
@@ -32,15 +32,25 @@ export async function renderChatList(env) {
   const proactive = el('button', { type: 'button', class: 'wechat-proactive', 'data-ai-action': 'wechat-proactive',
       onclick: () => run(async signal => {
         const rows = await triggerProactiveCheck({ adapters, space, signal });
-        if (rows) highlightThread(rows[0].threadId);
+        if (rows === null) {
+          status('暂时没有人主动联系');
+          return;
+        }
+        highlightThread(rows[0].threadId);
         await history.refresh();
-        status(rows ? '收到 ' + rows.length + ' 条新消息' : '暂时没有人主动联系');
+        status('收到 ' + rows.length + ' 条新消息');
       }, { action: 'wechat-proactive', cancellable: true }) }, aiLabel('主动来信'));
   if (!ordered.length) return el('div', { class: 'wechat-empty wechat-empty-list' },
     phoneIcon('chat'), el('p', {}, '暂无聊天'), proactive);
-  if (highlight) requestAnimationFrame(() => {
-    if (!signal.aborted) list.querySelector('[data-proactive-highlight]')?.scrollIntoView({ block: 'nearest' });
-  });
+  if (highlight) {
+    const target = list.querySelector('[data-proactive-highlight]');
+    requestAnimationFrame(() => { if (!signal.aborted) target?.scrollIntoView({ block: 'nearest' }); });
+    const timer = setTimeout(() => {
+      target?.removeAttribute('data-proactive-highlight');
+      highlightThread(null);
+    }, 2500);
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  }
   return el('section', { class: 'wechat-list-page' }, list, proactive);
 }
 
@@ -74,7 +84,7 @@ export function renderContacts(env) {
     threadAvatar(thread, names, 'contact-avatar', { media: adapters.media, signal }),
     el('span', { class: 'contact-name' }, thread.title)))));
   const grouped = new Map();
-  const sorted = [...names.values()].filter(item => item.id !== space.phoneIdentityId && !isHiddenHostContact(item, space))
+  const sorted = [...names.values()].filter(item => isWechatDirectoryContact(item, space))
     .sort((a, b) => collation.compare(a.displayName, b.displayName));
   for (const row of sorted) {
     const section = sectionFor(row.displayName);

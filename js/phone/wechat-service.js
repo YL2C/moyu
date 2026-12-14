@@ -1,6 +1,6 @@
 // UI-independent message, proactive and Moments operations.
 import { formatError, generatedJSON as json } from './generated-json.js';
-import { isHiddenHostContact } from './model.js';
+import { isWechatDirectoryContact } from './model.js';
 
 const stamp = () => crypto.randomUUID();
 const clipped = (value, length = 1200) => typeof value === 'string' ? value.trim().slice(0, length) : '';
@@ -92,48 +92,50 @@ export async function generateChatReply({ adapters, space, thread, reference, si
   return rows;
 }
 
-export async function triggerProactiveCheck({ adapters, space, signal, triggerId = stamp(), now }) {
-  const { storage, context, api } = adapters;
-  await storage.syncHostContacts(space, signal);
-  const latest = await storage.readSpace(space.id);
-  if (latest?.phoneIdentityId !== space.phoneIdentityId) throw new Error('手机身份已切换，请重新打开后再操作');
-  const host = await context.readHost(space.hostStoryId);
-  const cast = [];
-  let cursor, found;
+export async function listProactiveContacts(storage, space, signal) {
+  const eligibleContacts = [];
+  let cursor;
   do {
     const page = await storage.list('contact', { spaceId: space.id, cursor, limit: 50 }, signal);
-    const contacts = page.items.filter(row => row.id !== space.phoneIdentityId && row.displayName.trim() && !isHiddenHostContact(row, latest));
-    found ||= contacts.length > 0;
-    cast.push(...(await castContext(context, host, contacts)).filter(role =>
-      role.status !== 'unavailable' || role.profile || role.frozenText || role.relationNote?.trim()));
+    eligibleContacts.push(...page.items.filter(contact => isWechatDirectoryContact(contact, space)));
     cursor = page.nextCursor;
-  } while (cursor && cast.length < 50);
-  if (!cast.length) throw new Error(found ? '可选联系人的来源资料不可用' : '没有可主动来信的联系人，请先添加或恢复联系人');
-  const identity = await storage.read('contact', space.id, space.phoneIdentityId);
+  } while (cursor);
+  return eligibleContacts;
+}
+
+export async function triggerProactiveCheck({ adapters, space, signal, triggerId = stamp(), now }) {
+  const { storage, context, api } = adapters;
+  const latest = await storage.readSpace(space.id);
+  if (latest?.phoneIdentityId !== space.phoneIdentityId) throw new Error('手机身份已切换，请重新打开后再操作');
+  const eligibleContacts = await listProactiveContacts(storage, latest, signal);
+  signal?.throwIfAborted();
+  if (!eligibleContacts.length) return null;
+  const sender = eligibleContacts[Math.floor(Math.random() * eligibleContacts.length)];
+  const identity = await storage.read('contact', space.id, latest.phoneIdentityId);
+  const host = await context.readHost(latest.hostStoryId);
+  const [role] = await castContext(context, host, [sender]);
   const key = space.id + '.proactive.' + triggerId;
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(new Error('等待主动来信超时，请稍后重试')), 90_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   let response;
   try {
-    response = await awaitText(requestSignal, () => api.generateText(key, request(space, { requestId: key, maxTokens: 850,
-      system: '判断当前是否有人会主动给用户发微信。用户是 identity 指定的手机身份。relationMode 为 stranger 的角色只以路人身份联系用户。没有合适人选时返回 JSON null；否则只选一位候选 senderId，返回 {senderId,messages:[{text}]}，按角色口吻连发 2–4 条短气泡，每条最多 300 字。可选 type 和对应的 description、durationSeconds、amount。',
-      messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host, identity), cast: cast.slice(0, 50) }) }] }), { signal: requestSignal, singleRequest: true }));
+    // The API adapter resolves the active Phone connection before issuing this one request.
+    response = await awaitText(requestSignal, () => api.generateText(key, request(latest, { requestId: key, maxTokens: 850,
+      system: '用户已点击主动来信，请用 role 指定的联系人口吻，现在主动给 identity 发微信。relationMode 为 stranger 时按路人关系交流。只输出 {"messages":[{"text":"…"},{"text":"…"}]}，共 2–4 条自然短气泡，每条最多 300 字。',
+      messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host, identity), role }) }] }), { signal: requestSignal, singleRequest: true }));
     requestSignal.throwIfAborted();
   } finally {
     clearTimeout(timer);
   }
   const output = json(response.text);
-  if (output === null) return null;
-  const sender = cast.find(row => row.id === output?.senderId);
-  if (!sender || !Array.isArray(output.messages) || output.messages.length < 2 || output.messages.length > 4)
-    throw formatError('主动来信需要一位有效联系人和 2–4 条短消息');
+  if (!Array.isArray(output?.messages) || output.messages.length < 2 || output.messages.length > 4)
+    throw formatError('主动来信需要 2–4 条短消息');
   const reference = { id: triggerId, createdAt: now ?? Date.now(), anchorNodeId: host?.nodeId };
   const rows = output.messages.map((message, index) => {
-    if (typeof message?.text === 'string' && message.text.trim().length > 300) throw formatError('单条主动来信太长');
-    const row = incoming(space, null, { ...message, senderId: sender.id }, [sender], [], reference, 'proactive', index);
-    if (!row) throw formatError('主动来信缺少消息内容');
-    return row;
+    const text = typeof message?.text === 'string' ? message.text.trim() : '';
+    if (!text || text.length > 300) throw formatError('主动来信每条必须有正文，且不超过 300 字');
+    return incoming(latest, null, { text, senderId: sender.id }, [sender], [], reference, 'proactive', index);
   });
   return storage.appendProactiveMessages(space.id, space.phoneIdentityId, sender.id, rows, signal);
 }

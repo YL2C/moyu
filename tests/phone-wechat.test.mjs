@@ -6,31 +6,36 @@ import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
 import { isPhoneKey } from '../js/phone/model.js';
-import { generateChatReply, makeOutgoing, syncSelection, triggerMomentsReaction, triggerProactiveCheck } from '../js/phone/wechat-service.js';
+import { generateChatReply, listProactiveContacts, makeOutgoing, syncSelection, triggerMomentsReaction, triggerProactiveCheck } from '../js/phone/wechat-service.js';
 
 globalThis.document = { getElementById: () => null };
 const user = (id, storyId, parentId = null) => ({ id, storyId, parentId, role: 'user', text: '刚谈到这次的聚会' });
 const chapter = (id, storyId, parentId) => ({ id, storyId, parentId, role: 'assistant', status: 'done',
   text: '剧情 ' + id, checkpoint: { upTo: 1, early: '此前已有约定' } });
 
-async function setup(t, name) {
+async function prepareSpace(t, name, cards) {
   const storyId = 'wechat-' + name;
   const nodes = [user(name + '-u', storyId), chapter(name + '-a', storyId, name + '-u'), chapter(name + '-b', storyId, name + '-u')];
   for (const node of nodes) await db.put('nodes', node);
-  await db.put('stories', { id: storyId, title: name, headId: nodes[1].id, protagonist: { name: '我' },
-    cards: [{ id: 'card1', name: '小林', voice: '嗨，说重点。' }] });
+  await db.put('stories', { id: storyId, title: name, headId: nodes[1].id, protagonist: { name: '我' }, cards });
   const context = createPhoneContextAdapter();
   const storage = createPhoneStorageAdapter({ context });
   t.after(() => storage.dispose());
   const spaceId = await storage.warmSpace({ hostStoryId: storyId });
   const space = storage.getSpace(spaceId);
+  return { storage, context, spaceId, space, storyId, nodes };
+}
+
+async function setup(t, name) {
+  const env = await prepareSpace(t, name, [{ id: 'card1', name: '小林', voice: '嗨，说重点。' }]);
+  const { storage, context, spaceId, storyId } = env;
   for (const [id, displayName] of [['one', '小林'], ['two', '小宋']]) {
     const sourceBinding = id === 'one' ? await context.bindSource({ storyId, sourceType: 'card', entityId: 'card:card1', hostStoryId: storyId }) : null;
     await storage.put('contact', { schemaVersion: 1, id, spaceId, displayName,
       sourceType: sourceBinding ? 'card' : 'custom', sourceStoryId: sourceBinding?.sourceStoryId,
       sourceEntityId: sourceBinding?.sourceEntityId, sourceBinding });
   }
-  return { storage, context, spaceId, space, storyId, nodes };
+  return env;
 }
 
 test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页', async t => {
@@ -86,30 +91,108 @@ test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页'
   }
 });
 
-test('主动来信使用近期剧情和前情，写入同一私聊并累加未读', async t => {
-  const env = await setup(t, 'proactive');
+test('零线程、三个同步宿主角色：先选一位再请求一次，原子创建私聊并写入未读', async t => {
+  const env = await prepareSpace(t, 'proactive', [{ id: 'x', name: '我' }, { id: 'y', name: '小林' }, { id: 'z', name: '小宋' }]);
   const { storage, space, spaceId, nodes } = env;
+  await storage.syncHostContacts(space);
+  const eligible = await listProactiveContacts(storage, space);
+  assert.equal(eligible.length, 3);
+  assert.equal(eligible.filter(contact => contact.displayName === '我').length, 1);
+  assert.ok(eligible.every(contact => contact.sourceType === 'card' && contact.sourceStoryId === env.storyId && contact.sourceBinding));
+  let calls = 0, sender;
+  const reads = [];
+  const context = { ...env.context, async resolveContact(details) {
+    reads.push(details.contact.id);
+    return env.context.resolveContact(details);
+  } };
   const api = { async generateText(key, request, options) {
+    calls++;
     assert.match(key, /\.proactive\./);
     assert.equal(request.threadId, undefined);
     const prompt = JSON.parse(request.messages[0].content);
     assert.match(prompt.recent.at(-1).text, /proactive-a/);
     assert.equal(prompt.checkpoint, '此前已有约定');
     assert.equal(options.singleRequest, true);
-    return { text: '{"senderId":"one","messages":[{"text":"聚会前联系一下。"},{"text":"你几点到？"}]}' };
+    sender = prompt.role.id;
+    assert.equal(prompt.cast, undefined);
+    assert.ok(eligible.some(contact => contact.id === sender));
+    const wrongSender = eligible.find(contact => contact.id !== sender).id;
+    return { text: JSON.stringify({ senderId: wrongSender, messages: [
+      { senderId: wrongSender, text: '聚会前联系一下。' }, { text: '你几点到？' },
+    ] }) };
   } };
-  const options = { adapters: { ...env, api }, space, triggerId: 'action-1', now: 1000 };
+  const options = { adapters: { storage, context, api }, space, triggerId: 'action-1', now: 1000 };
   assert.equal((await storage.list('thread', { spaceId })).items.length, 0);
-  const [row, next] = await triggerProactiveCheck(options);
-  await triggerProactiveCheck(options);
+  const rows = await triggerProactiveCheck(options);
+  assert.equal(calls, 1);
+  assert.deepEqual(reads, [sender]);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => row.senderId === sender));
+  const [row, next] = rows;
   assert.deepEqual((await storage.read('message', spaceId, row.id)).triggerMeta,
     { triggerId: 'action-1', anchorNodeId: nodes[1].id });
-  const thread = await storage.read('thread', spaceId, row.threadId);
-  assert.deepEqual(thread.memberIds, [space.phoneIdentityId, 'one']);
+  const { items: [thread, ...duplicates] } = await storage.list('thread', { spaceId });
+  assert.equal(duplicates.length, 0);
+  assert.equal(thread.type, 'private');
+  assert.equal(thread.ownerIdentityId, space.phoneIdentityId);
+  assert.deepEqual(thread.memberIds, [space.phoneIdentityId, sender]);
   assert.equal(thread.unreadCount, 2);
   assert.equal(thread.lastMessageId, next.id);
-  const nil = await triggerProactiveCheck({ ...options, adapters: { ...env, api: { generateText: async () => ({ text: 'null' }) } } });
-  assert.equal(nil, null);
+  assert.equal(thread.lastMessageAt, next.createdAt);
+  assert.equal((await storage.list('message', { spaceId, threadId: thread.id })).items.length, 2);
+});
+
+const shortMessages = '{"messages":[{"text":"打个招呼。"},{"text":"你今天怎么样？"}]}';
+
+test('唯一一位手动联系人可主动来信，重放同一批次不重复写入', async t => {
+  const env = await prepareSpace(t, 'proactive-manual', []);
+  const { storage, space, spaceId } = env;
+  await storage.put('contact', { schemaVersion: 1, id: 'manual', spaceId, displayName: '手动角色', sourceType: 'custom' });
+  const api = { async generateText(_key, request) {
+    assert.equal(JSON.parse(request.messages[0].content).role.id, 'manual');
+    return { text: shortMessages };
+  } };
+  const input = { adapters: { ...env, api }, space, triggerId: 'manual-trigger', now: 1000 };
+  const [first] = await triggerProactiveCheck(input);
+  await triggerProactiveCheck(input);
+  assert.equal(first.senderId, 'manual');
+  assert.equal((await storage.read('thread', spaceId, first.threadId)).unreadCount, 2);
+});
+
+test('跨世界主角来源失效后，有本地昵称仍可以主动来信', async t => {
+  const env = await prepareSpace(t, 'proactive-cross', []);
+  const { storage, space, spaceId, context } = env;
+  const remote = await prepareSpace(t, 'proactive-remote', []);
+  const binding = await context.bindSource({ storyId: remote.storyId, sourceType: 'protagonist' });
+  delete binding.profileAtFreeze; // An older cross-world record may have only its local nickname.
+  const contact = await storage.put('contact', { schemaVersion: 1, id: 'remote', spaceId, displayName: '外地客',
+    ...binding, sourceType: 'protagonist', sourceBinding: binding, relationMode: 'stranger' });
+  const api = { async generateText(_key, request) {
+    const { role } = JSON.parse(request.messages[0].content);
+    assert.equal(role.id, contact.id);
+    assert.equal(role.name, '外地客');
+    assert.equal(role.relationMode, 'stranger');
+    return { text: shortMessages };
+  } };
+  const input = { adapters: { ...env, api }, space };
+  assert.equal((await triggerProactiveCheck(input))[0].senderId, contact.id);
+  await db.delStory(remote.storyId);
+  const resolved = await context.resolveContact({ host: await context.readHost(env.storyId), contact });
+  assert.equal(resolved.status, 'unavailable');
+  assert.equal(resolved.profile, undefined);
+  assert.equal((await triggerProactiveCheck(input))[0].senderId, contact.id);
+});
+
+test('没有其他可见联系人时才返回无人联系，且完全不请求模型', async t => {
+  const env = await prepareSpace(t, 'proactive-none', [{ id: 's', name: '已隐藏' }]);
+  const { storage, space, spaceId } = env;
+  const input = { adapters: { ...env, api: { generateText() { assert.fail('不应请求模型'); } } }, space };
+  assert.equal(await triggerProactiveCheck(input), null);
+  await storage.syncHostContacts(space);
+  const [contact] = await listProactiveContacts(storage, space);
+  await storage.setHostContactHidden(spaceId, contact.id, true);
+  assert.equal(await triggerProactiveCheck(input), null);
+  assert.equal((await storage.list('thread', { spaceId })).items.length, 0);
 });
 
 test('主动来信失败、取消或事务冲突均不创建空会话', async t => {
@@ -119,7 +202,9 @@ test('主动来信失败、取消或事务冲突均不创建空会话', async t 
     adapters: { ...env, api: { generateText } }, space, triggerId: 'rollback', signal,
   });
   await assert.rejects(run(async () => { throw new Error('线路不可用'); }), /线路不可用/);
-  await assert.rejects(run(async () => ({ text: '{"messages":' })), /格式异常/);
+  for (const text of ['null', '[]', '{"messages":[]}', '{"messages":', '{"messages":[{"text":"有效"},{"text":"  "}]}' ]) {
+    await assert.rejects(run(async () => ({ text })), /模型返回格式异常/);
+  }
   const controller = new AbortController();
   const started = Promise.withResolvers();
   const waiting = run(() => { started.resolve(); return new Promise(() => {}); }, controller.signal);

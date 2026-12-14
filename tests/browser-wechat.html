@@ -12,6 +12,7 @@ import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
 import { recordKey } from '../js/phone/model.js';
+import { listProactiveContacts } from '../js/phone/wechat-service.js';
 
 if (!['127.0.0.1','localhost'].includes(location.hostname) || location.port !== '8976')
   throw new Error('请在独立的本机 8976 端口运行');
@@ -62,10 +63,11 @@ try {
   const d = w.document;
   const realFetch = w.fetch.bind(w);
   let proactiveMode = 'ok';
+  let proactiveSender;
   let replyGate;
   let failReply = false;
   const responseFor = (system, payload) => {
-    if (system.includes('主动给用户')) return { senderId: (payload.cast.find(row => row.name === 'Benny') || payload.cast[0]).id,
+    if (system.includes('用户已点击主动来信')) return {
       messages: [{ text: '海边快要涨潮啦' }, { text: '记得早点出发' }] };
     if (system.includes('指定角色')) return { like: true, text: payload.action === 'post' ? '角色的新动态' : '角色来留言', description: '夕阳' };
     if (payload.group) return [
@@ -116,8 +118,10 @@ try {
     if (url.startsWith('https://model.test/')) {
       const body = JSON.parse(init.body);
       calls.push(body.model);
-      const proactive = body.messages.find(row => row.role === 'system').content.includes('主动给用户');
+      const proactive = body.messages.find(row => row.role === 'system').content.includes('用户已点击主动来信');
+      if (proactive) proactiveSender = JSON.parse(body.messages.at(-1).content).role.id;
       if (proactive && proactiveMode === 'malformed') return json({ choices: [{ message: { content: '{坏' }, finish_reason: 'stop' }] });
+      if (proactive && proactiveMode === 'null') return json(answer(null));
       if (proactive && proactiveMode === 'network') throw new TypeError('Failed to fetch');
       if (!proactive && replyGate) await replyGate.promise;
       if (!proactive && failReply) return json({ choices: [{ message: { content: '{坏' }, finish_reason: 'stop' }] });
@@ -158,9 +162,9 @@ try {
   await page('chats');
   check(w.getComputedStyle(find('.wechat-tabbar')).display === 'flex', '柚月微信底栏进入 Phone');
   await click('主动来信');
-  await status('没有可主动来信的联系人');
+  await status('暂时没有人主动联系');
   await finish();
-  check(calls.length === 0 && !find('.wechat-proactive').disabled, '没有候选时显示具体错误并解除 loading');
+  check(calls.length === 0 && !find('.wechat-proactive').disabled, '仅有当前身份时显示无人联系，零请求并解除 loading');
   await click('通讯录');
   await page('contacts');
   await addContact('Amy', 'wx-contact');
@@ -172,16 +176,29 @@ try {
   await click('主动来信');
   await status('网络错误');
   await finish();
-  check(!find('.wechat-proactive').disabled, '主动来信网络失败后可重试');
+  check(!find('.wechat-proactive').disabled && !find('.wechat-feedback').textContent.includes('暂时没有人主动联系'), '主动来信网络失败后可重试');
   proactiveMode = 'malformed';
   await click('主动来信');
-  await status('格式异常');
+  await status('模型返回格式异常');
   await finish();
   check(!find('.chat-item') && !find('.wechat-proactive').disabled, '主动来信坏 JSON 解锁且未创建会话');
+  proactiveMode = 'null';
+  const beforeNull = calls.length;
+  await click('主动来信');
+  await status('模型返回格式异常');
+  await finish();
+  check(calls.length === beforeNull + 1 && !find('.wechat-feedback').textContent.includes('暂时没有人主动联系') &&
+    !find('.chat-item') && !find('.wechat-proactive').disabled, '旧版误报回归：模型返回 JSON null 时明确报格式异常');
   proactiveMode = 'ok';
   const beforeProactive = calls.length;
-  await click('主动来信');
-  await status('收到 2 条新消息');
+  const manual = await listProactiveContacts(storage, await storage.readSpace(spaceId));
+  const benny = manual.findIndex(row => row.displayName === 'Benny');
+  const realRandom = w.Math.random;
+  w.Math.random = () => (benny + 0.5) / manual.length;
+  try {
+    await click('主动来信');
+    await status('收到 2 条新消息');
+  } finally { w.Math.random = realRandom; }
   await finish();
   const created = (await storage.list('thread', { spaceId })).items;
   check(calls.length === beforeProactive + 1 && created.length === 1 && created[0].type === 'private' &&
@@ -457,6 +474,35 @@ try {
   check(legacyBubble?.matches('.message-left') && legacyBubble.firstElementChild.matches('.message-avatar') &&
     find('.message-right')?.lastElementChild.matches('.message-avatar'),
     '切回原身份后按会话所有者识别气泡，即使昵称重复且旧 direction 错误');
+
+  const syncedStoryId = 'wechat-proactive-synced';
+  await db.put('stories', { id: syncedStoryId, title: '真机主动来信回归', connectionId: 'wx-host',
+    protagonist: { name: '同名' }, cards: [{ id: 'one', name: '同名' }, { id: 'two', name: '小林' }, { id: 'three', name: '小周' }] });
+  const syncedSpaceId = await storage.warmSpace({ hostStoryId: syncedStoryId });
+  w.location.hash = '#/phone/' + syncedStoryId;
+  await until(() => find('.moyu-phone-desktop'), '打开新故事的手机并由入口同步通讯录');
+  await click('微信');
+  await page('chats');
+  const synced = await storage.readSpace(syncedSpaceId);
+  const candidates = await listProactiveContacts(storage, synced);
+  check(candidates.length === 3 && candidates.every(row => row.sourceStoryId === syncedStoryId && row.sourceBinding) &&
+    candidates.some(row => row.displayName === '同名') && !(await storage.list('thread', { spaceId: syncedSpaceId })).items.length,
+    '真机回归初始状态：三个入口同步联系人，同名角色仍保留，线程为零');
+  const beforeSynced = calls.length;
+  await click('主动来信');
+  await status('收到 2 条新消息');
+  await finish();
+  const { items: syncedThreads } = await storage.list('thread', { spaceId: syncedSpaceId });
+  const [syncedThread] = syncedThreads;
+  const { items: syncedMessages } = await storage.list('message', { spaceId: syncedSpaceId, threadId: syncedThread.id });
+  check(calls.length === beforeSynced + 1 && calls.at(-1) === 'wx-host' && syncedThreads.length === 1 && syncedThread.type === 'private' &&
+    syncedThread.ownerIdentityId === synced.phoneIdentityId && syncedThread.memberIds.includes(proactiveSender) &&
+    candidates.some(row => row.id === proactiveSender) && syncedMessages.length === 2 &&
+    syncedMessages.every(row => row.senderId === proactiveSender) && syncedThread.lastMessageId === syncedMessages.at(-1).id &&
+    syncedThread.lastMessageAt === syncedMessages.at(-1).createdAt && syncedThread.unreadCount === 2 &&
+    find('.chat-item[data-proactive-highlight]')?.dataset.threadId === syncedThread.id && !find('.wechat-proactive').disabled,
+    '一次实际线路请求，按本地指定发送者原子落盘并在列表短暂高亮，loading 结束');
+  await until(() => !find('.chat-item[data-proactive-highlight]'), '高亮自动结束');
   report.textContent = '通过：' + results.length + ' 项微信浏览器验收\n' + results.join('\n');
 } catch (error) {
   report.textContent = results.join('\n') + '\n失败：' + error.stack;

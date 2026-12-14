@@ -40,6 +40,11 @@ export function communityRefreshCount(prefs, app) {
 export const isHostContact = (contact, space) => !!space.hostStoryId && ['card', 'protagonist'].includes(contact?.sourceType) && contact.sourceStoryId === space.hostStoryId;
 export const isHiddenHostContact = (contact, space) => isHostContact(contact, space) &&
   (space.hiddenHostCards ?? []).includes(contact.sourceEntityId);
+export function isWechatDirectoryContact(contact, space) {
+  return typeof contact?.id === 'string' && contact.id.length <= 256 && !!contact.id.trim() &&
+    contact.id !== space.phoneIdentityId && typeof contact.displayName === 'string' && !!contact.displayName.trim() &&
+    !isHiddenHostContact(contact, space);
+}
 export const isPhoneImageSlot = item => item?.type === 'image' && !!item.description?.trim();
 
 const id = value => {
