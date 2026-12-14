@@ -619,14 +619,6 @@ flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;
 flex:none;min-width:54px;padding:3px 12px;border:1px solid #ff284e;border-radius:20px;background:#fff;color:#ff284e;font:inherit;font-size:12px;white-space:nowrap
 }
 
-.moyu-phone-root .rn-header>.sp-icon:first-child {
-width:17px
-}
-
-.moyu-phone-root .rn-header>.sp-icon:last-child {
-margin-left:3px
-}
-
 .moyu-phone-root .rn-gallery {
 position:relative
 }

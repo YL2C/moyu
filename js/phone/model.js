@@ -31,6 +31,12 @@ export const phoneImageErrors = Object.freeze({
 });
 export const phoneImageField = record => record?.platform === 'rednote' && record.gallery?.length ? 'gallery' : 'media';
 export const automaticImages = (prefs, app) => prefs?.imageAutoApps?.[app] ?? (prefs?.imageAuto === true);
+export const communityRefreshDefaults = Object.freeze({ weibo: 4, rednote: 5, moments: 4 });
+export const communityRefreshMax = 8;
+export function communityRefreshCount(prefs, app) {
+  const value = prefs?.communityRefreshCounts?.[app];
+  return Number.isInteger(value) && value >= 1 && value <= communityRefreshMax ? value : communityRefreshDefaults[app];
+}
 export const isHostContact = (contact, space) => !!space.hostStoryId && ['card', 'protagonist'].includes(contact?.sourceType) && contact.sourceStoryId === space.hostStoryId;
 export const isHiddenHostContact = (contact, space) => isHostContact(contact, space) &&
   (space.hiddenHostCards ?? []).includes(contact.sourceEntityId);
@@ -176,6 +182,8 @@ export function normalizePhoneRecord(kind, value) {
       wallpaperAssetId: nullable(value.wallpaperAssetId, asset), apiConnection: normalizePhoneConnection(value.apiConnection),
       timelineMode: oneOf(value.timelineMode ?? 'story', ['story', 'realtime']),
       prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }),
+        ...(prefs.communityRefreshCounts && { communityRefreshCounts: Object.fromEntries(
+          Object.keys(communityRefreshDefaults).map(app => [app, communityRefreshCount(prefs, app)])) }),
         ...(typeof prefs.imageAuto === 'boolean' && { imageAuto: prefs.imageAuto }),
         ...(prefs.imageStyles !== undefined && { imageStyles: imageStyles(prefs.imageStyles) }),
         ...(prefs.imageAutoApps && { imageAutoApps: Object.fromEntries(phoneImageApps.flatMap(app =>

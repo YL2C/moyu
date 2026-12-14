@@ -6,7 +6,8 @@ import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
 import { generatedJSON } from '../js/phone/generated-json.js';
-import { parseCommunityBatch, refreshCommunity } from '../js/phone/community-service.js';
+import { communityRefreshJob, observeCommunityRefresh, parseCommunityBatch, refreshCommunity, startCommunityRefresh } from '../js/phone/community-service.js';
+import { communityRefreshCount, communityRefreshDefaults } from '../js/phone/model.js';
 
 globalThis.document = { getElementById: () => null };
 
@@ -28,16 +29,17 @@ async function fixture(t, storyId) {
   const [a, b] = (await storage.list('contact', { spaceId: id })).items.filter(row => row.sourceType === 'card');
   return { storage, context, space, roles: [a.id, b.id] };
 }
-function batch(platform, roles, suffix = '') {
+function batch(platform, roles, suffix = '', count = communityRefreshDefaults[platform]) {
   const [a, b] = roles;
-  const count = platform === 'weibo' ? 3 : platform === 'rednote' ? 4 : 2;
   const posts = Array.from({ length: count }, (_, i) => ({
-    ...(i === 0 || platform === 'moments' ? { author: a } : { actor }),
+    ...(i === 0 || platform === 'moments' ? { author: a } : { actor: i === 2 && platform === 'weibo'
+      ? { nickname: '码头散步者', verified: false } : actor }),
     title: '笔记' + i, text: '灯节内容' + suffix + i, topics: ['灯市'],
     ...(platform !== 'moments' && { images: [{ description: '沿岸灯火', ratio: '3:4' }] }),
     likes: platform === 'moments' ? [b] : [],
     comments: platform === 'moments' ? [{ author: b, text: '等我一起去' }]
-      : [{ author: b, text: '人多吗' }, { actor: { nickname: '港口路人' }, text: '已经开场了' }],
+      : [{ author: b, text: '人多吗' }, { actor: { nickname: '港口路人' }, text: '已经开场了' },
+        ...(platform === 'rednote' ? [{ actor: { nickname: '小吃摊主' }, text: '今天人多' }] : [])],
   }));
   const hot = Array.from({ length: 5 }, (_, i) => ({ title: '词条' + i, topic: '灯市', score: i === 0 ? '9000' : null }));
   return { posts, ...(platform === 'weibo' && { hot }) };
@@ -56,6 +58,7 @@ test('JSON 容错处理围栏与解释，非法核心结构不能从子对象挽
   assert.equal(parsed.hot[0].badge, '爆');
   assert.equal(parsed.posts[1].actor.nickname, '港口报摊');
   assert.equal(parsed.posts[1].media[0].assetId, undefined);
+  assert.equal(parsed.posts[2].actor.verified, false);
   example.posts[1].comments[0].author = 'unknown';
   assert.throws(() => parseCommunityBatch(JSON.stringify(example), { platform, roleIds: roles, batchId: 'local' }), /作者编号/);
 });
@@ -77,7 +80,7 @@ test('三端分别只发一次请求，作者快照、热搜、图槽、互评�
     } };
     const out = await refreshCommunity({ storage, adapters: { storage, api, context }, space, platform, signal: noAbort() });
     assert.equal(calls, 1);
-    assert.equal(out.posts.length, { weibo: 3, rednote: 4, moments: 2 }[platform]);
+    assert.equal(out.posts.length, { weibo: 4, rednote: 5, moments: 4 }[platform]);
     if (platform === 'weibo') assert.equal((await storage.readSpace(space.id)).weiboHot.batchId, out.batchId);
     if (platform === 'rednote') assert.equal(out.posts[1].gallery[0].ratio, 0.75);
     if (platform === 'moments') assert.deepEqual(out.posts[0].likes, [roles[1]]);
@@ -86,14 +89,14 @@ test('三端分别只发一次请求，作者快照、热搜、图槽、互评�
   assert.equal(inserted.length, 0);
   const snapshot = await captureVaultRecords();
   await restoreVaultRecords(snapshot, 'all');
-  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 9);
+  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 13);
   assert.equal((await storage.readSpace(space.id)).weiboHot.entries.length, 5);
   await storage.updateSpace(space.id, { prefs: { imageAuto: false, imageAutoApps: { rednote: true } } });
   for (const platform of ['weibo', 'rednote']) {
     const api = { generateText: async () => ({ text: JSON.stringify(batch(platform, roles)) }) };
     await refreshCommunity({ adapters: { storage, api, context }, space, platform, signal: noAbort() });
   }
-  assert.equal(inserted.length, 4);
+  assert.equal(inserted.length, 5);
   assert.ok(inserted.every(ref => ref.platform === 'rednote'));
 });
 
@@ -125,8 +128,95 @@ test('双触发合并，取消后迟到响应不会写入，索引碰撞与坏 J
   const existing = current.posts[0];
   await assert.rejects(storage.putCommunityBatch({ spaceId: space.id, identity: space.phoneIdentityId, platform: 'weibo',
     batchId: 'collision', posts: [{ ...existing, id: 'valid-first' }, existing], hot: current.hot, signal: noAbort() }), /已保存/);
-  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 3);
+  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 4);
   assert.equal((await storage.readSpace(space.id)).weiboHot.batchId, current.batchId);
+});
+
+test('刷新条数限制为 1–8，按 App 保存并随 Vault 恢复，严格校验批次数量', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'refresh-counts');
+  assert.equal(communityRefreshCount(space.prefs, 'rednote'), 5);
+  const saved = await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { weibo: 1, rednote: 8, moments: 9 } } });
+  assert.deepEqual(saved.prefs.communityRefreshCounts, { weibo: 1, rednote: 8, moments: 4 });
+  await restoreVaultRecords(await captureVaultRecords(), 'all');
+  assert.deepEqual((await storage.readSpace(space.id)).prefs.communityRefreshCounts, saved.prefs.communityRefreshCounts);
+  const platform = 'weibo';
+  const example = batch(platform, roles, '', 1);
+  delete example.posts[0].author;
+  example.posts[0].actor = actor;
+  const api = { generateText: async (_id, request) => {
+    assert.match(request.system, /恰好有 1 条/);
+    return { text: JSON.stringify(example) };
+  } };
+  const input = { platform, space, signal: noAbort(), adapters: { storage, context, api } };
+  assert.equal((await refreshCommunity(input)).posts.length, 1);
+  example.posts.push(example.posts[0]);
+  await assert.rejects(refreshCommunity(input), /必须恰好有 1 条/);
+  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 1);
+});
+
+test('小红书校验作者与初始评论的路人比例，允许纯路人并且不写通讯录', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'rednote-actor-only');
+  const platform = 'rednote';
+  const input = { platform, roleIds: roles, batchId: 'rednote-actors' };
+  const example = batch(platform, roles);
+  const parse = () => parseCommunityBatch(JSON.stringify(example), input);
+  assert.equal(parse().posts.filter(post => post.actor).length, 4);
+  example.posts[1].author = roles[0];
+  delete example.posts[1].actor;
+  assert.throws(parse, /故事角色最多 1 篇/);
+  for (const post of example.posts) {
+    delete post.author;
+    post.actor = actor;
+  }
+  example.posts[0].comments.pop();
+  assert.throws(parse, /初始评论应以路人/);
+  example.posts[0].comments.shift();
+  await db.updateStory(space.hostStoryId, story => ({ ...story, cards: [...story.cards, { id: 'new', name: '未同步角色' }] }));
+  const contacts = () => storage.list('contact', { spaceId: space.id }).then(page => page.items);
+  const before = await contacts();
+  const api = { generateText: async (_id, request) => {
+    assert.match(request.system, /至少 4 篇由虚构作者发布/);
+    return { text: JSON.stringify(example) };
+  } };
+  await refreshCommunity({ platform, space, signal: noAbort(), adapters: { storage, context, api } });
+  const { items } = await storage.list('post', { spaceId: space.id });
+  assert.ok(items.length === 5 && items.every(post => post.author === null && post.actor.nickname === actor.nickname));
+  assert.deepEqual(await contacts(), before);
+});
+
+test('社区任务独立于观察者与当前身份，旧视角请求完成后仍按原批次落盘', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'detached-community');
+  const entry = Promise.withResolvers();
+  const upstream = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  let leases = 0;
+  let calls = 0;
+  const adapters = { storage, context, retainServices() { leases++; return () => leases--; },
+    api: { generateText() { calls++; entry.resolve(); return upstream.promise; } } };
+  const platform = 'moments';
+  const firstView = controller();
+  const seen = [];
+  observeCommunityRefresh(space.id, platform, event => seen.push(event), firstView.signal);
+  startCommunityRefresh({ adapters, space, platform });
+  await entry.promise;
+  firstView.abort();
+  await storage.switchIdentity(space.id, roles[0]);
+  const active = await storage.readSpace(space.id);
+  assert.equal(communityRefreshJob(active, platform), undefined);
+  assert.equal(communityRefreshJob(space, platform).identity, space.phoneIdentityId);
+  startCommunityRefresh({ adapters, space, platform });
+  assert.equal(calls, 1);
+  assert.equal(leases, 1);
+  const secondView = controller();
+  t.after(() => secondView.abort());
+  observeCommunityRefresh(space.id, platform, finished.resolve, secondView.signal);
+  upstream.resolve({ text: JSON.stringify(batch(platform, roles)) });
+  const result = await finished.promise;
+  assert.equal(result.batch.posts.length, 4);
+  assert.equal(seen.length, 1);
+  assert.equal(leases, 0);
+  assert.equal(communityRefreshJob(space, platform), undefined);
+  assert.equal((await storage.readSpace(space.id)).phoneIdentityId, roles[0]);
 });
 
 test('角色同步幂等，保留个人字段与隐藏标记，可主动恢复', async t => {

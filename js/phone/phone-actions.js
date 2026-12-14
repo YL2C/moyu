@@ -1,4 +1,5 @@
 import { el } from '../util.js';
+import { communityRefreshJob, observeCommunityRefresh, startCommunityRefresh } from './community-service.js';
 
 function errorMessage(error, aborted) {
   const message = error?.message || '操作失败';
@@ -16,9 +17,7 @@ export function createPhoneActions(root, life, className) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示', hidden: true,
     onclick: () => { banner.hidden = true; } }, '×');
-  const cancel = el('button', { type: 'button', class: 'phone-feedback-close', hidden: true,
-    onclick: () => current?.controller.abort() }, '取消');
-  const banner = el('div', { class: className + ' phone-feedback', hidden: true }, text, close, cancel);
+  const banner = el('div', { class: className + ' phone-feedback', hidden: true }, text, close);
   let current;
   root.addEventListener('phone:action-error', event => { feedback(event.detail, true); }, { signal: life });
 
@@ -45,28 +44,21 @@ export function createPhoneActions(root, life, className) {
     }
   }
 
-  async function run(operation, options = {}) {
+  async function run(operation, { action } = {}) {
     if (current || life.aborted) return;
-    const controller = new AbortController();
-    const { action, signal: routeSignal, cancellable } = options;
-    const signal = AbortSignal.any([life, controller.signal, ...(routeSignal ? [routeSignal] : [])]);
-    const job = { controller, action, generating: !!action };
-    current = job;
+    current = { action, generating: !!action };
     root.setAttribute('aria-busy', 'true');
-    cancel.hidden = !cancellable;
     if (action) feedback('生成中…');
     else feedback('');
     sync();
     try {
-      signal.throwIfAborted();
-      await operation(signal);
-      if (signal.aborted) feedback('操作已取消', true);
+      await operation(life);
+      if (life.aborted) feedback('操作已取消', true);
       else if (text.textContent === '生成中…') { banner.hidden = true; text.textContent = ''; }
     } catch (error) {
-      if (!life.aborted) feedback(errorMessage(error, signal.aborted), true);
+      if (!life.aborted) feedback(errorMessage(error), true);
     } finally {
       current = undefined;
-      cancel.hidden = true;
       root.removeAttribute('aria-busy');
       sync();
     }
@@ -75,6 +67,58 @@ export function createPhoneActions(root, life, className) {
 }
 
 export const aiLabel = text => el('span', { 'data-ai-label': text }, text);
+
+export function createCommunityRefreshControls(root, life, className, {
+  adapters, spaceId, platform, readSpace, isList, onBatch, unit,
+}) {
+  const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+  const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示',
+    onclick: () => clear() }, '×');
+  const cancel = el('button', { type: 'button', class: 'phone-feedback-close',
+    onclick: () => job()?.cancel() }, '取消');
+  const banner = el('div', { class: className + ' phone-feedback' }, text, close, cancel);
+  const job = () => communityRefreshJob(readSpace(), platform);
+  let timer;
+  let notice;
+
+  function clear() {
+    clearTimeout(timer);
+    notice = undefined;
+    banner.remove();
+  }
+  function sync() {
+    if (life.aborted || !isList()) return clear();
+    const pending = !!job();
+    const button = root.querySelector('[data-community-refresh]');
+    if (!button) return;
+    button.disabled = pending;
+    button.querySelector('[data-ai-label]').textContent = pending ? '生成中…' : '刷新';
+    if (!pending && !notice) return banner.remove();
+    const header = button.closest('header');
+    if (header.nextElementSibling !== banner) header.after(banner);
+    banner.dataset.error = String(!pending && !!notice?.error);
+    text.textContent = pending ? '生成中…' : notice.text;
+    close.hidden = pending;
+    cancel.hidden = !pending;
+  }
+  observeCommunityRefresh(spaceId, platform, ({ identity, pending, batch, error }) => {
+    if (batch) onBatch(batch, identity === readSpace()?.phoneIdentityId);
+    if (identity !== readSpace()?.phoneIdentityId) return;
+    clear();
+    if (!isList()) return;
+    if (!pending) {
+      notice = error ? { text: errorMessage(error), error: true }
+        : { text: '已刷新 ' + batch.posts.length + ' 条' + unit };
+      if (!error) timer = setTimeout(clear, 2500);
+    }
+    sync();
+  }, life);
+  life.addEventListener('abort', clear, { once: true });
+  return { clear, sync, isBusy: () => !!job(), start() {
+    const space = readSpace();
+    if (!life.aborted && space && isList()) startCommunityRefresh({ adapters, space, platform });
+  } };
+}
 
 export function bindPullRefresh(container, { enabled, refresh, signal }) {
   let start;

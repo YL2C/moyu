@@ -6,8 +6,7 @@ import { renderChatList, renderContact, renderContacts, renderThreadSettings, th
 import { renderChat } from './wechat-chat.js';
 import { renderDiscover, renderMomentComposer, renderMomentRole, renderMoments } from './wechat-moments.js';
 
-import { aiLabel, createPhoneActions } from './phone-actions.js';
-import { refreshCommunity } from './community-service.js';
+import { aiLabel, createCommunityRefreshControls, createPhoneActions } from './phone-actions.js';
 
 const tabs = [['chats', '微信', 'chat'], ['contacts', '通讯录', 'contacts'], ['discover', '发现', 'discover']];
 const pageTitles = {
@@ -27,39 +26,34 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const nav = el('nav', { class: 'wechat-tabbar', 'aria-label': '微信栏目' });
   const replyKeys = new Set();
   let view;
-  let refreshScope = new AbortController();
-  const leaveMomentFeed = () => { refreshScope.abort(); refreshScope = new AbortController(); };
-  let activeIdentity;
+  let activeSpace;
   root.replaceChildren(header, banner, content, nav);
   const current = () => routes.at(-1);
+  const refresh = createCommunityRefreshControls(root, life, 'wechat-feedback', {
+    adapters, spaceId, platform: 'moments', readSpace: () => activeSpace, isList: () => current().name === 'moments', unit: '动态',
+    onBatch(batch, sameIdentity) {
+      if (current().name !== 'moments') return;
+      if (sameIdentity) {
+        current().highlight = batch.posts[0].id;
+        current().scrollTop = 0;
+      }
+      void paint();
+    },
+  });
   const isCurrent = route => !life.aborted && current() === route;
   const isChatReading = id => !life.aborted && !document.hidden && current().name === 'chat' && current().id === id;
   const history = {
-    push(route) { leaveMomentFeed(); routes.push(route); status(''); return paint(); },
-    replace(route) { leaveMomentFeed(); routes.splice(-1, 1, route); status(''); return paint(); },
+    push(route) { refresh.clear(); routes.push(route); status(''); return paint(); },
+    replace(route) { refresh.clear(); routes.splice(-1, 1, route); status(''); return paint(); },
     back() {
       if (routes.length === 1) { onExit(); return; }
-      leaveMomentFeed();
+      refresh.clear();
       routes.pop();
       status('');
       return paint();
     },
     refresh: () => paint(),
   };
-  function refreshMoments() {
-    const route = current();
-    return run(async signal => {
-      if (route.name !== 'moments') return;
-      const space = await adapters.storage.readSpace(spaceId);
-      const batch = await refreshCommunity({ adapters, space, platform: 'moments', signal });
-      if (!batch) { status('朋友圈正在刷新'); return; }
-      route.highlight = batch.posts[0].id;
-      route.scrollTop = 0;
-      await paint();
-      status('已刷新 ' + batch.posts.length + ' 条动态');
-    }, { action: 'community-refresh', signal: refreshScope.signal, cancellable: true });
-  }
-
   function chrome(route, env) {
     const { names, threads, space } = env;
     const inTabs = routes.length === 1;
@@ -88,7 +82,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     }
     if (route.name === 'moments') {
       headerRight.append(el('button', { type: 'button', class: 'wechat-header-btn phone-refresh-button',
-        'aria-label': '刷新', 'data-ai-action': 'community-refresh', onclick: refreshMoments }, phoneIcon('refresh'), aiLabel('刷新')),
+        'aria-label': '刷新', 'data-community-refresh': '', onclick: refresh.start }, phoneIcon('refresh'), aiLabel('刷新')),
         iconButton('spark', '角色发朋友圈', () => history.push({ name: 'moment-role' })),
         iconButton('camera', '发朋友圈', () => history.push({ name: 'moment-compose' })));
     }
@@ -110,6 +104,8 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     try {
       const space = await adapters.storage.readSpace(spaceId);
       if (!space) throw new Error('此手机空间已不可用，请返回桌面后重试');
+      signal.throwIfAborted();
+      activeSpace = space;
       if (route.name === 'contacts') await adapters.storage.syncHostContacts(space, signal);
       const [contacts, allThreads] = await Promise.all([
         allDirectoryRows(adapters.storage, 'contact', spaceId, signal),
@@ -124,7 +120,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         refresh: history.refresh,
       };
       const env = { adapters, space, names, threads, history: navigation, life, signal, taskSignal: life,
-        refreshMoments, isBusy, highlightMoment: id => {
+        refreshMoments: refresh.start, isBusy: () => isBusy() || refresh.isBusy(), highlightMoment: id => {
           const feed = routes.at(-2);
           if (feed?.name === 'moments') { feed.highlight = id; feed.scrollTop = 0; }
         }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status, startReply: id => replyKeys.add(id),
@@ -147,7 +143,6 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
           break;
       }
       if (signal.aborted) return;
-      activeIdentity = space.phoneIdentityId;
       chrome(route, env);
       content.dataset.wechatPage = route.name;
       if (page.matches('form, .wechat-form, .phone-social-form')) {
@@ -156,8 +151,10 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       }
       content.replaceChildren(page);
       actions.sync();
+      refresh.sync();
     } catch (error) {
       if (signal.aborted) return;
+      refresh.clear();
       heading.textContent = pageTitles[route.name];
       headerLeft.replaceChildren(iconButton('back', '微信内返回', history.back));
       status(error.message, true);
@@ -167,8 +164,8 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
 
   const unsubscribe = adapters.storage.subscribe(spaceId, () => {
     const next = adapters.storage.getSpace(spaceId)?.phoneIdentityId;
-    if (next && activeIdentity && next !== activeIdentity) {
-      leaveMomentFeed();
+    if (next && activeSpace && next !== activeSpace.phoneIdentityId) {
+      refresh.clear();
       routes.splice(0, routes.length, { name: 'chats' });
       void paint();
     } else if (!isBusy() && current().name === 'chats') void paint();

@@ -54,14 +54,15 @@ export function renderWeiboFeed(posts, ui, route) {
     el('div', { class: 'weibo-profile-section' }, el('div', { class: 'weibo-profile-info' },
       el('div', { class: 'weibo-profile-name-row' }, el('strong', { class: 'weibo-nickname' }, ui.name(ui.identity))))));
   const bar = el('nav', { class: 'weibo-tabs', 'aria-label': '微博频道' }, ...tabs.map(([tab, name]) =>
-    textButton(name, () => ui.tab(tab), 'weibo-tab' + (tab === route.tab ? ' active' : ''))),
+    el('button', { type: 'button', class: 'weibo-tab' + (tab === route.tab ? ' active' : ''),
+      'aria-current': tab === route.tab ? 'page' : null, onclick: () => ui.tab(tab) }, name)),
   el('span', { class: 'weibo-tab-indicator', style: { width: '33.333%', transform: 'translateX(' + selected * 100 + '%)' } }));
   if (route.tab === 'hot') {
     const hot = ui.hot?.entries ?? weiboTrends(posts).map(({ topic, score }, i) => ({ title: topic, topic, rank: i + 1, score }));
     const rows = hot.map(({ title, topic, rank, score, badge }) => el('button', { type: 'button', class: 'weibo-hot-item', 'aria-label': title,
       onclick: () => ui.openTopic(topic) }, el('span', { class: 'weibo-hot-rank' + (rank <= 3 ? ' top3' : '') }, rank),
     el('span', { class: 'weibo-hot-info' }, el('span', { class: 'weibo-hot-title' }, title),
-      el('span', { class: 'weibo-hot-heat' }, score)),
+      el('span', { class: 'weibo-hot-heat' }, '热度 ' + score)),
     badge && el('span', { class: 'weibo-hot-tag ' + ({ '爆': 'tag-explosive', '热': 'tag-hot', '新': 'tag-new' }[badge]) }, badge), phoneIcon('chevron')));
     return el('div', { class: 'weibo-feed' }, el('div', { class: 'weibo-banner-spacer' }), profile, bar,
       el('div', { class: 'weibo-hot-list' }, ...rows, !rows.length && el('p', { class: 'weibo-empty' }, '还没有热搜话题。')), ui.more);

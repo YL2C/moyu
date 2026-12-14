@@ -49,22 +49,28 @@ try {
   const find = selector => d.querySelector(selector);
   const status = () => find('.phone-feedback:not([hidden])');
   const calls = { weibo: 0, rednote: 0, moments: 0, role: 0, images: 0 };
-  let waitWeibo, resolveLate, pauseWeibo = 'first', breakRednote = true, breakRole = true;
-  let pending = new Promise(resolve => { waitWeibo = resolve; });
+  let deferred = null, breakRednote = true, breakRole = true;
+  const pauseRefresh = platform => {
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    deferred = { platform, started, reply };
+    return started.promise;
+  };
   const actor = { nickname: '港口大V', title: '本地博主', verified: true };
-  const makeBatch = (platform, number) => {
-    const size = { weibo: 3, rednote: 4, moments: 2 }[platform];
+  const makeBatch = (platform, number, size) => {
     return {
       ...(platform === 'weibo' && { hot: Array.from({ length: 5 }, (_, i) => ({
         title: '灯会词条 ' + i, topic: '港湾', score: i === 0 ? '8080' : null,
       })) }),
       posts: Array.from({ length: size }, (_, i) => ({
-        ...(platform === 'moments' || i === 0 ? { author: roles[0] } : { actor }),
+        ...(platform === 'moments' || i === 0 ? { author: roles[0] } : { actor: i === 2 && platform === 'weibo'
+          ? { nickname: '临街散步的人', verified: false } : actor }),
         title: '第 ' + number + ' 轮笔记 ' + i, text: '第 ' + number + ' 轮内容 ' + i, topics: ['港湾'],
         images: [{ description: '港口风景', ratio: '4:3' }],
         likes: platform === 'moments' ? [roles[1]] : [],
         comments: platform === 'moments' ? [{ author: roles[1], text: '带上我' }]
-          : [{ author: roles[1], text: '看见啦' }, { actor: { nickname: '路过群众' }, text: '真热闹' }],
+          : [{ author: roles[1], text: '看见啦' }, { actor: { nickname: '路过群众' }, text: '真热闹' },
+            ...(platform === 'rednote' ? [{ actor: { nickname: '匿名游客' }, text: '周末也想去' }] : [])],
       })),
     };
   };
@@ -85,14 +91,16 @@ try {
     } else {
       const platform = prompt.platform;
       const number = ++calls[platform];
-      if (platform === 'weibo' && pauseWeibo !== '') {
-        const action = pauseWeibo;
-        pauseWeibo = '';
-        if (action === 'first') await new Promise(resolve => { waitWeibo(resolve); });
-        else await new Promise(resolve => { resolveLate = resolve; waitWeibo(); });
+      const size = Number(body.messages[0].content.match(/恰好有 (\d+) 条/)?.[1]);
+      if (!size) throw new Error('刷新提示词没有精确条数');
+      if (deferred?.platform === platform) {
+        const { started, reply } = deferred;
+        deferred = null;
+        started.resolve({ finish: reply.resolve, signal: init.signal });
+        await reply.promise;
       }
       reply = platform === 'rednote' && breakRednote ? '提供坏内容 {"posts":[{"text":"局部内容"}]'
-        : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number)) + '\n' + fence + '请查收';
+        : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size)) + '\n' + fence + '请查收';
     }
     return Response.json({ choices: [{ message: { content: reply }, finish_reason: 'stop' }] });
   };
@@ -101,7 +109,8 @@ try {
       (node.getAttribute('aria-label') === label || node.textContent.trim() === label)), label)).click();
   }
   const page = view => until(() => find('[data-social-page="' + view + '"],[data-wechat-page="' + view + '"]'), view);
-  const clear = () => until(() => !find('.weibo-app[aria-busy],.rednote-app[aria-busy],.wechat-app[aria-busy]'), '生成已结束');
+  const clear = () => until(() => !find('[data-community-refresh][disabled],[aria-busy="true"].weibo-app,[aria-busy="true"].rednote-app,[aria-busy="true"].wechat-app'),
+    '生成已结束');
   const field = label => find('[aria-label="' + label + '"]');
   const home = () => click('返回手机桌面');
   const posts = async platform => (await storage.list('post', { spaceId, limit: 100 })).items.filter(row => row.platform === platform);
@@ -116,10 +125,33 @@ try {
   check(!find('.moyu-phone-status') && find('.moyu-phone-back').getBoundingClientRect().height <= 32,
     '保留紧凑墨游返回胶囊，移除伪造的状态栏');
 
+  await click('设置');
+  await until(() => field('微博刷新条数'), '社区刷新条数设置');
+  check(field('微博刷新条数').value === '4' && field('小红书刷新条数').value === '5' && field('朋友圈刷新条数').value === '4',
+    '三端各自显示默认刷新条数');
+  for (const [label, value] of [['微博刷新条数', '3 条'], ['小红书刷新条数', '6 条'], ['朋友圈刷新条数', '2 条']]) {
+    await click('选择' + label);
+    await click(value, find('[role="listbox"]:not([hidden])'));
+  }
+  await click('保存刷新条数');
+  await until(() => find('.settings-app').textContent.includes('已保存刷新条数'), '保存社区刷新条数');
+  check((await storage.readSpace(spaceId)).prefs.communityRefreshCounts.rednote === 6, '社区条数写入当前 PhoneSpace');
+  await click('返回手机桌面', find('.settings-app'));
+
   await click('微博');
   await page('feed');
+  const tabButtons = [...d.querySelectorAll('.weibo-tab')];
+  for (const theme of ['default', 'paper', 'patent']) {
+    d.documentElement.dataset.theme = theme;
+    check(tabButtons.map(tab => tab.textContent).join('/') === '热搜/推荐/我的' && tabButtons.every(tab => {
+      const css = w.getComputedStyle(tab);
+      return css.color !== 'rgb(255, 255, 255)' && css.visibility === 'visible' && tab.getBoundingClientRect().width > 32;
+    }), '微博三个 Tab 可见且有对比度 ' + theme);
+  }
+  d.documentElement.dataset.theme = 'default';
+  let pending = pauseRefresh('weibo');
   await click('刷新');
-  const release = await pending;
+  const { finish: release } = await pending;
   check(field('刷新').disabled && field('刷新').textContent.includes('生成中') && status().textContent.includes('生成中'),
     '点刷新立即禁用并显示顶栏生成态');
   pull(find('.phone-social-content'));
@@ -129,22 +161,29 @@ try {
   await clear();
   check((await posts('weibo')).length === 3 && find('.weibo-post').textContent.includes('第 1 轮') && calls.weibo === 1,
     '一轮微博原子落盘三条帖子，自动展示新内容');
+  check(['阿蓝', '港口大V', '临街散步的人'].every(name => find('.weibo-tab-content').textContent.includes(name)),
+    '微博推荐混排故事角色、本地大V和路人');
+  await until(() => status()?.textContent.includes('已刷新 3 条内容'), '微博刷新横幅');
   await click('热搜');
   await until(() => find('.weibo-hot-list'), '站内热搜');
   check(find('.weibo-hot-list').children.length === 5 && find('.weibo-hot-tag').textContent === '爆' &&
-    find('.weibo-hot-heat').textContent === '8080', '微博热搜包含排名、热度和彩色标签');
+    find('.weibo-hot-heat').textContent === '热度 8080' && d.querySelectorAll('.weibo-hot-rank.top3').length === 3, '微博热搜包含排名、热度和彩色标签');
+  await click('灯会词条 0');
+  await page('topic');
+  check(find('.weibo-topic-page').textContent.includes('第 1 轮') && !status(), '点热搜词条筛选帖子，话题页无刷新横幅');
+  await click('微博返回');
+  await page('feed');
   await click('推荐');
   await until(() => find('.weibo-post'), '推荐');
   await click('打开微博', find('.weibo-post'));
   await page('post');
-  check(find('.weibo-comment-thread').textContent.includes('路过群众'), '微博初始路人热评可读');
+  check(find('.weibo-comment-thread').textContent.includes('路过群众') && !status(), '微博详情显示路人热评且无刷新横幅');
   await click('微博返回');
   await page('feed');
 
-  pauseWeibo = 'late';
-  pending = new Promise(resolve => { waitWeibo = resolve; });
+  pending = pauseRefresh('weibo');
   pull(find('.phone-social-content'));
-  await pending;
+  const { finish: resolveLate } = await pending;
   await click('取消', status());
   await clear();
   check(status().textContent.includes('操作已取消'), '取消社区刷新时显示可关闭提示');
@@ -165,6 +204,15 @@ try {
   await click('触发角色互动');
   await page('feed');
   await until(() => find('.weibo-post[data-new-content]')?.textContent.includes('角色实时动态'), '新角色微博定位');
+  await click('发微博');
+  await page('publish');
+  field('正文').value = '这是自己的微博';
+  await click('发布', find('.phone-social-form'));
+  await page('feed');
+  await click('我的');
+  await until(() => field('微博频道').querySelector('[aria-current="page"]')?.textContent === '我的', '微博我的页');
+  check(find('.weibo-nickname').textContent === '小舟' && d.querySelectorAll('.weibo-post').length === 1 &&
+    find('.weibo-post').textContent.includes('这是自己的微博'), '我的页展示当前身份资料和自己的微博');
 
   await home();
   await click('小红书');
@@ -176,16 +224,58 @@ try {
   await until(() => status()?.textContent.includes('模型返回格式异常'), '显示刷新解析错误');
   check((await posts('rednote')).length === 0 && calls.rednote === 1, '坏 JSON 无部分写入');
   await clear();
+  await new Promise(resolve => setTimeout(resolve, 2600));
+  check(status()?.textContent.includes('模型返回格式异常'), '刷新错误不自动关闭');
+  await click('关闭提示', status());
   breakRednote = false;
   await click('刷新');
   await until(() => find('.rn-feed-card[data-new-content]'), '笔记新批次');
-  check((await posts('rednote')).length === 4 && calls.rednote === 2 && find('.rn-feed-grid').children.length === 4,
-    '一键生成四条双列笔记');
+  check((await posts('rednote')).length === 6 && calls.rednote === 2 && find('.rn-feed-grid').children.length === 6,
+    '小红书按设置生成六条双列笔记');
+  await until(() => status()?.textContent.includes('已刷新 6 条内容'), '小红书刷新横幅');
   await click('查看笔记 第 2 轮笔记 0');
   await page('post');
+  check(!status() && field('小红书返回').getBoundingClientRect().height >= 36 &&
+    w.getComputedStyle(field('小红书返回')).color !== 'rgb(255, 255, 255)' &&
+    find('.rn-app-title').textContent === '笔记详情', '笔记详情显示返回顶栏且无刷新横幅');
   pull(find('.rn-comments'));
   pull(find('.rn-track'), 90, 12);
   check(calls.rednote === 2 && find('.rn-track'), '评论滚动及画廊手势不刷新社区');
+  await click('小红书返回');
+  await page('feed');
+  pending = pauseRefresh('rednote');
+  await click('刷新');
+  const detached = await pending;
+  await click('查看笔记 第 2 轮笔记 0');
+  await page('post');
+  check(!status() && !detached.signal.aborted, '生成中打开笔记不取消请求也不显示列表提示');
+  await home();
+  await click('微博');
+  await page('feed');
+  check(!status() && !detached.signal.aborted, '切到另一应用不取消请求且没有串页提示');
+  w.location.hash = '#/play/' + storyId;
+  await until(() => !find('.moyu-phone-root') && find('.play-mode-switch'), '退回主故事');
+  check(!detached.signal.aborted, '退回主故事后刷新继续运行');
+  w.location.hash = '#/phone/' + storyId;
+  await until(() => find('.moyu-phone-app'), '重新进入手机');
+  await click('小红书');
+  await page('feed');
+  await until(() => field('刷新')?.disabled && status()?.textContent.includes('生成中'), '重新进入显示同一任务加载态');
+  check(calls.rednote === 3, '重入小红书没有重新发起请求');
+  detached.finish();
+  await until(() => status()?.textContent.includes('已刷新 6 条内容'), '后台结果发布到重入的列表');
+  const shownAt = Date.now();
+  await until(() => find('.rn-feed-card[data-new-content]')?.textContent.includes('第 3 轮'), '重入后渲染后台批次');
+  check((await posts('rednote')).length === 12 && find('.rn-feed-card[data-new-content]')?.textContent.includes('第 3 轮'),
+    '离开再进入后后台批次完整落盘并显示');
+  await new Promise(resolve => setTimeout(resolve, 1700));
+  check(status()?.textContent.includes('已刷新 6 条内容'), '刷新成功提示短暂保留');
+  await until(() => !status(), '2.5 秒后成功提示消失');
+  check(Date.now() - shownAt >= 2100 && Date.now() - shownAt < 4000, '成功横幅约 2.5 秒自动关闭');
+  await click('刷新');
+  await until(() => status()?.textContent.includes('已刷新 6 条内容'), '下一条成功横幅');
+  await click('关闭提示', status());
+  check(!status(), '成功横幅也可立即关闭');
 
   await home();
   await click('微信');
@@ -194,11 +284,25 @@ try {
   await page('discover');
   await click('朋友圈');
   await page('moments');
+  pending = pauseRefresh('moments');
   await click('刷新');
-  await until(() => find('.moment-item[data-new-content]'), '朋友圈新鲜动态');
+  const moments = await pending;
+  await home();
+  w.location.hash = '#/play/' + storyId;
+  await until(() => !find('.moyu-phone-root') && find('.play-mode-switch'), '朋友圈退回主故事');
+  moments.finish();
+  await until(async () => (await posts('moments')).length === 2, '应用未挂载时朋友圈仍完整落盘');
+  w.location.hash = '#/phone/' + storyId;
+  await until(() => find('.moyu-phone-app'), '朋友圈完成后重新进入手机');
+  await click('微信');
+  await page('chats');
+  await click('发现', find('.wechat-tabbar'));
+  await page('discover');
+  await click('朋友圈');
+  await page('moments');
   check((await posts('moments')).length === 2 && calls.moments === 1 &&
     find('.interaction-likes') && find('.interaction-comments').textContent.includes('带上我'),
-    '一次朋友圈请求生成动态、互赞和斗嘴评论');
+    '朋友圈在手机关闭时一次落盘，重入后直接显示动态、互赞与评论');
   check(calls.images === 0 && (await storage.list('contact', { spaceId })).items.length === 3, '默认不自动生图，路人和大V不进入通讯录');
 
   await click('微信内返回');

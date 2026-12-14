@@ -7,7 +7,7 @@ const leaseMs = 180_000; // Used only by browsers without cross-tab Web Locks.
 const lockName = id => 'moyu.phone.image.' + id;
 const aborted = () => new DOMException('Image generation stopped', 'AbortError');
 
-export function createPhoneImageAdapter({ storage, media, spaceId, signal }) {
+export function createPhoneImageAdapter({ storage, media, spaceId, signal, manualSignal = signal, retainAutomatic }) {
   const generatePhoneImage = createPhoneImageProvider({
     getConfig: phoneImageLocal.get,
     getStyles: async () => (await storage.readSpace(spaceId))?.prefs.imageStyles,
@@ -19,7 +19,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal }) {
     return storage.finishImageGeneration(ref, id, result);
   }
 
-  async function run(ref, attemptId, aspectRatio, automatic) {
+  async function run(ref, attemptId, aspectRatio, automatic, signal) {
     const controller = new AbortController();
     const requestSignal = AbortSignal.any([controller.signal, signal]);
     requestSignal.throwIfAborted();
@@ -64,10 +64,16 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal }) {
   }
 
   async function start(ref, { aspectRatio = '1:1', automatic = false } = {}) {
-    if (ref.spaceId !== spaceId || signal.aborted) return;
+    const lifetime = automatic ? signal : manualSignal;
+    if (ref.spaceId !== spaceId || lifetime.aborted) return;
     const attemptId = crypto.randomUUID();
-    const work = () => run(ref, attemptId, aspectRatio, automatic);
-    return locks ? locks.request(lockName(attemptId), work) : work();
+    const work = () => run(ref, attemptId, aspectRatio, automatic, lifetime);
+    const release = automatic && retainAutomatic?.();
+    try {
+      return await (locks ? locks.request(lockName(attemptId), work) : work());
+    } finally {
+      if (release) release();
+    }
   }
 
   async function recover(ref, slot) {

@@ -7,6 +7,7 @@ import { renderMediaSettings } from './media-settings.js';
 import { mountWechat } from './wechat.js';
 import { mountPhoneSocial } from './social-app.js';
 import { renderIdentitySettings, renderPhoneContacts } from './identity-settings.js';
+import { communityRefreshCount, communityRefreshMax } from './model.js';
 
 const images = {
   wechat: new URL('../../assets/phone/wechat.png', import.meta.url).href,
@@ -103,11 +104,14 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
       const mediaPanel = settingSection('媒体服务与壁纸');
       const image = settingSection();
       const identity = settingSection();
-      body.append(connections, mediaPanel, image, identity);
+      const community = settingSection('社区刷新条数');
+      body.append(connections, mediaPanel, image, identity, community);
       await renderPhoneConnectionSettings(connections, { api: adapters.api, storage, spaceId, signal: life });
       await renderMediaSettings(mediaPanel, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
       if (adapters.api.images) await renderImageSettings(image, { images: adapters.api.images, storage, spaceId, signal: life });
       await renderIdentitySettings(identity, { storage, spaceId, signal: life, openContacts: () => openApp('contacts', '全局联系人管理') });
+      const space = await storage.readSpace(spaceId);
+      if (space && !life.aborted) renderCommunitySettings(community, { storage, space, life });
       skinPhoneControls(body);
     }
     catch (error) { if (!life.aborted) body.textContent = error.message; }
@@ -123,4 +127,27 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
     unsubscribe();
     currentWallpaper?.release();
   };
+}
+
+function renderCommunitySettings(panel, { storage, space, life }) {
+  const submit = el('button', { type: 'submit' }, '保存刷新条数');
+  const status = el('p', { role: 'status' });
+  const fields = Object.fromEntries([['weibo', '微博'], ['rednote', '小红书'], ['moments', '朋友圈']].map(([app, name]) => {
+    const field = el('select', { 'aria-label': name + '刷新条数' },
+      ...Array.from({ length: communityRefreshMax }, (_, i) => el('option', { value: i + 1 }, (i + 1) + ' 条')));
+    field.value = String(communityRefreshCount(space.prefs, app));
+    return [app, { name, field }];
+  }));
+  panel.append(el('form', { onsubmit: async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      const communityRefreshCounts = Object.fromEntries(Object.entries(fields).map(([app, { field }]) => [app, Number(field.value)]));
+      await storage.updateSpace(space.id, { prefs: { communityRefreshCounts } });
+      status.textContent = '已保存刷新条数';
+    } catch (error) {
+      if (!life.aborted) status.textContent = error.message;
+    } finally { submit.disabled = false; }
+  } }, ...Object.values(fields).map(({ name, field }) => el('label', {}, el('span', {}, name + '刷新条数'), field)), submit, status));
 }

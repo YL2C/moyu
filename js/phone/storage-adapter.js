@@ -249,11 +249,10 @@ export function createPhoneStorageAdapter({ context }) {
       const rows = posts.map(post => normalizePhoneRecord('post', { ...post, spaceId, platform, batchId }));
       const keys = rows.flatMap(row => [recordKey('post', row), indexKey('post', row)]);
       if (new Set(keys).size !== keys.length) throw new Error('社区帖子编号重复');
-      const refs = [...new Set(rows.flatMap(postAuthors))].map(id => contactKey(spaceId, id));
+      const refs = [...new Set([identity, ...rows.flatMap(postAuthors)])].map(id => contactKey(spaceId, id));
       const spaceKey = identityKey(spaceId);
       return commit(spaceId, [...keys, ...refs], values => {
         signal?.throwIfAborted();
-        requireIdentity(values[spaceKey], identity);
         for (const key of refs) requireValue(values[key]);
         if (keys.some(key => values[key])) throw new Error('这个社区批次已保存');
         const output = {};

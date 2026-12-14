@@ -1,6 +1,6 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
-import { formatTime, iconButton, textButton } from './wechat-dom.js';
+import { formatTime, textButton } from './wechat-dom.js';
 import { phoneImageField } from './model.js';
 
 const galleryOf = post => post[phoneImageField(post)] || [];
@@ -102,7 +102,7 @@ export const RednoteAdapter = {
     const liked = post.likes.includes(ui.identity);
     const collected = post.collectedBy?.includes(ui.identity) || false;
     return el('article', { class: 'social-rednote', 'data-platform': 'rednote', 'data-post-id': post.id },
-      el('header', { class: 'rn-header' }, iconButton('back', '小红书返回', ui.back, 'rn-header-back'),
+      el('div', { class: 'rn-header' },
         ui.authorAvatar(post, 'soc-avatar'), el('b', { class: 'rn-owner' }, ui.authorName(post), post.actor?.title && el('small', {}, post.actor.title)),
         textButton('角色互动', () => ui.role(post.id), 'rn-follow')),
       gallery(post, ui),

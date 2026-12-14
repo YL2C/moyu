@@ -1,9 +1,9 @@
 import { formatError, generatedJSON } from './generated-json.js';
-import { isHiddenHostContact, phoneImageRatios } from './model.js';
+import { communityRefreshCount, communityRefreshDefaults, isHiddenHostContact, phoneImageRatios } from './model.js';
 import { socialTopics } from './social-service.js';
 
-const limits = { weibo: [3, 5], rednote: [4, 6], moments: [1, 3] };
 const active = new Map();
+const keyOf = (space, platform) => JSON.stringify([space.id, platform, space.phoneIdentityId]);
 const string = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const number = (value, fallback = 0) => {
   const converted = typeof value === 'string' ? Number(value.trim()) : value;
@@ -34,12 +34,12 @@ function picture(item) {
   return { type: 'image', description, generationStatus: 'idle', ratio: aspect ? width / height : null };
 }
 
-export function parseCommunityBatch(text, { platform, roleIds, batchId, now = Date.now() }) {
+export function parseCommunityBatch(text, { platform, roleIds, batchId, count = communityRefreshDefaults[platform], now = Date.now() }) {
   const roles = new Set(roleIds);
   const result = generatedJSON(text);
   if (!result || typeof result !== 'object' || Array.isArray(result)) throw formatError('缺少社区对象');
-  const [min, max] = limits[platform];
-  const posts = range(result.posts, min, max, '帖子').map((row, index) => {
+  if (!Array.isArray(result.posts) || result.posts.length !== count) throw formatError('帖子必须恰好有 ' + count + ' 条');
+  const posts = result.posts.map((row, index) => {
     const origin = author(row, roles, platform);
     const body = string(row?.text, 4000);
     const title = string(row?.title, 120);
@@ -54,18 +54,25 @@ export function parseCommunityBatch(text, { platform, roleIds, batchId, now = Da
         if (!text || platform === 'moments' && writer.author === origin.author) throw formatError('初始评论作者或内容无效');
         return { ...writer, id: batchId + '-comment-' + index + '-' + ordinal, text, createdAt: now + ordinal };
       });
+    if (platform === 'rednote' && comments.filter(comment => comment.actor).length <= comments.length / 2)
+      throw formatError('笔记初始评论应以路人网友为主');
     let likes = [];
     if (platform === 'moments') {
       likes = [...new Set(range(row.likes ?? [], canReply ? 1 : 0, roles.size, '点赞角色'))];
       if (likes.some(id => !roles.has(id) || id === origin.author)) throw formatError('点赞角色编号无效');
     }
-    return { schemaVersion: 1, id: batchId + '-' + index, createdAt: now + max - index, ...origin,
+    return { schemaVersion: 1, id: batchId + '-' + index, createdAt: now + count - index, ...origin,
       text: body, comments, likes, ...(platform !== 'moments' && { likeCount: number(row.likeCount) }),
       ...(platform === 'rednote' ? { title, tags: topics, gallery: images } : { media: images }),
-      ...(platform === 'weibo' && { topics, verified: row.verified === true || origin.actor?.verified === true }) };
+      ...(platform === 'weibo' && { topics, reposts: number(row.reposts), verified: row.verified === true || origin.actor?.verified === true }) };
   });
-  if (platform !== 'moments' && (!posts.some(post => post.actor) || roles.size && !posts.some(post => post.author)))
+  if (platform === 'weibo' && (!posts.some(post => post.actor) || count > 1 && roles.size && !posts.some(post => post.author)))
     throw formatError('广场需要混排路人与故事角色');
+  if (platform === 'weibo' && count >= (roles.size ? 3 : 2) &&
+      (!posts.some(post => post.actor?.verified === false) || !posts.some(post => post.actor?.verified === true)))
+    throw formatError('微博推荐需同时包含路人与本地大V');
+  if (platform === 'rednote' && posts.filter(post => post.author).length > rednoteRoleLimit(count))
+    throw formatError('这批笔记应以路人和本地博主为主，故事角色最多 ' + rednoteRoleLimit(count) + ' 篇');
   const hot = platform === 'weibo' ? range(result.hot, 5, 8, '热搜').map((row, i) => {
     const title = string(row?.title, 80);
     if (!title) throw formatError('热搜词条缺失');
@@ -77,15 +84,16 @@ export function parseCommunityBatch(text, { platform, roleIds, batchId, now = Da
   return { posts, hot };
 }
 
-async function requestBatch({ adapters, space, platform, signal }) {
+const rednoteRoleLimit = count => Math.min(2, Math.floor(count / 3));
+
+async function requestBatch({ adapters, space, platform, signal }, interrupted) {
   const { storage, context, api } = adapters;
-  await storage.syncHostContacts(space, signal);
   const [host, page, current] = await Promise.all([
     context.readHost(space.hostStoryId), storage.list('contact', { spaceId: space.id, limit: 200 }, signal),
     storage.readSpace(space.id),
   ]);
-  if (!current || current.phoneIdentityId !== space.phoneIdentityId) throw new Error('手机身份已切换');
-  const [min, max] = limits[platform];
+  if (!current) throw new Error('手机空间已不可用');
+  const count = communityRefreshCount(current.prefs, platform);
   const cards = page.items.filter(row => row.id !== space.phoneIdentityId && !isHiddenHostContact(row, current) &&
     (!space.hostStoryId || row.sourceStoryId)).slice(0, 30);
   if (platform === 'moments' && !cards.length) throw new Error('请先添加可参与朋友圈的角色');
@@ -96,30 +104,34 @@ async function requestBatch({ adapters, space, platform, signal }) {
   const batchId = crypto.randomUUID();
   const rules = platform === 'moments'
     ? '只允许使用角色编号 author。每帖的 likes 是其他角色编号数组，comments 是其他角色的短评，多人自然斗嘴。只有一个角色时允许空互动。'
-    : '混排故事角色、虚构路人和本地大V/博主。角色行填 author 为候选 ID；路人行用 actor:{nickname,title,avatar,verified}，其中 avatar 是头像描述。评论同样带作者。';
-  const layout = platform === 'weibo' ? '并输出 hot 数组（5–8 条），每项是 {title,topic,score,badge}。每帖 2–4 条初始评论，至少部分帖子关联榜单话题。'
+    : '角色行填 author 为候选 ID；虚构路人行用 actor:{nickname,title,avatar,verified}，其中 avatar 是头像描述。评论同样带作者。' +
+      (platform === 'rednote'
+        ? '结合世界观虚构不同的路人、本地博主、探店/校园匿名号或吃瓜网友。至少 ' + (count - rednoteRoleLimit(count)) +
+          ' 篇由虚构作者发布，故事角色最多 ' + rednoteRoleLimit(count) + ' 篇，也可以全由路人发布。每篇的初始评论过半必须是虚构路人，可自然穿插少量故事角色。'
+        : '有候选且至少生成两条时，至少一条由故事角色发布；其余由虚构作者发布，有两个虚构名额时同时安排普通路人（verified:false）和本地大V（verified:true）。');
+  const layout = platform === 'weibo' ? '可填写 reposts 转发数，并输出 hot 数组（5–8 条），每项是 {title,topic,score,badge}。每帖 2–4 条初始评论，至少部分帖子关联榜单话题。'
     : platform === 'rednote' ? '每条要有 title、topics、至少一张 images 图集占位卡与 1–4 条初始评论。' : '';
   signal.throwIfAborted();
-  const output = await api.generateText(batchId, {
+  const output = await Promise.race([interrupted, api.generateText(batchId, {
     spaceId: space.id, requestId: batchId, maxTokens: 5500,
-    system: '一次生成虚构社区的完整批次。只输出 JSON 对象。posts 是 ' + min + '–' + max +
+    system: '一次生成虚构社区的完整批次。只输出 JSON 对象。posts 必须恰好有 ' + count +
       ' 条帖子，每帖 {author 或 actor,text,title,topics,images,comments,likes,likeCount}。comments 每项含 author 或 actor 及 text。' +
-      '图片只返回 description 与 ratio（如 3:4），不返回 URL 或 Base64。' + rules + layout,
+      '正文与评论保持精炼以便完整生成。图片只返回 description 与 ratio（如 3:4），不返回 URL 或 Base64。' + rules + layout,
     messages: [{ role: 'user', content: JSON.stringify({ platform, world: host?.world || host?.title,
       recent: host?.recent, protagonist: host?.protagonist, identity: page.items.find(row => row.id === space.phoneIdentityId)?.displayName,
       checkpoint: host?.checkpoint?.early?.slice(0, 1600), profiles }) }],
-  }, { signal, singleRequest: true });
+  }, { signal, singleRequest: true })]);
   signal.throwIfAborted();
-  const batch = parseCommunityBatch(output.text, { platform, roleIds: cards.map(card => card.id), batchId });
+  const batch = parseCommunityBatch(output.text, { platform, roleIds: cards.map(card => card.id), batchId, count });
   const posts = await storage.putCommunityBatch({ spaceId: space.id, identity: space.phoneIdentityId, platform, batchId, signal, ...batch });
   return { posts, hot: batch.hot, batchId };
 }
 
 export async function refreshCommunity(input) {
   const { space, platform, signal } = input;
-  if (!Object.hasOwn(limits, platform)) throw new Error('社区应用未启用刷新');
+  if (!Object.hasOwn(communityRefreshDefaults, platform)) throw new Error('社区应用未启用刷新');
   signal.throwIfAborted();
-  const key = JSON.stringify([space.id, platform, space.phoneIdentityId]);
+  const key = keyOf(space, platform);
   if (active.has(key)) return null;
   const attempt = Symbol(key);
   active.set(key, attempt);
@@ -128,12 +140,51 @@ export async function refreshCommunity(input) {
     cancel = () => reject(signal.reason);
     signal.addEventListener('abort', cancel, { once: true });
   });
+  // An abort can occur while loading context, before the upstream request starts.
+  void interrupted.catch(() => {});
   try {
-    const run = () => Promise.race([requestBatch(input), interrupted]);
+    const run = () => requestBatch(input, interrupted);
     const locks = globalThis.navigator?.locks;
     return await (locks ? locks.request('moyu-phone-refresh:' + key, { ifAvailable: true }, lock => lock && run()) : run());
   } finally {
     signal.removeEventListener('abort', cancel);
     if (active.get(key) === attempt) active.delete(key);
   }
+}
+
+const jobs = new Map();
+const events = new EventTarget();
+
+export function communityRefreshJob(space, platform) {
+  return space && jobs.get(keyOf(space, platform));
+}
+
+export function observeCommunityRefresh(spaceId, platform, callback, signal) {
+  events.addEventListener('refresh', ({ detail }) => {
+    if (detail.spaceId === spaceId && detail.platform === platform) callback(detail);
+  }, { signal });
+}
+
+export function startCommunityRefresh({ adapters, space, platform }) {
+  const key = keyOf(space, platform);
+  if (jobs.has(key)) return;
+  const controller = new AbortController();
+  const release = adapters.retainServices?.();
+  const job = { spaceId: space.id, platform, identity: space.phoneIdentityId, cancel: () => controller.abort() };
+  jobs.set(key, job);
+  const publish = result => events.dispatchEvent(new CustomEvent('refresh', { detail: { ...job, ...result } }));
+  publish({ pending: true });
+  void (async () => {
+    let result;
+    try {
+      const batch = await refreshCommunity({ adapters, space, platform, signal: controller.signal });
+      result = batch ? { batch } : { error: new Error('此社区正在其他页面刷新') };
+    } catch (error) {
+      result = { error };
+    } finally {
+      jobs.delete(key);
+      release?.();
+    }
+    publish(result);
+  })();
 }

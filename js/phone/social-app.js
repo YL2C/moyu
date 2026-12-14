@@ -6,8 +6,7 @@ import { allDirectoryRows, avatar, bindSwipeBack, byId, editInput, fileInput, ic
 import { listSocialPosts, publishSocialPost, triggerSocialRole } from './social-service.js';
 import { renderWeiboFeed, renderWeiboPost } from './weibo-view.js';
 import { RednoteAdapter } from './rednote-adapter.js';
-import { refreshCommunity } from './community-service.js';
-import { aiLabel, bindPullRefresh, createPhoneActions } from './phone-actions.js';
+import { aiLabel, bindPullRefresh, createCommunityRefreshControls, createPhoneActions } from './phone-actions.js';
 import { isHiddenHostContact } from './model.js';
 
 export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: life, onExit }) {
@@ -21,14 +20,20 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   const content = el('main', { class: 'phone-social-content' });
   const feed = { items: [], cursor: null, ready: false };
   let view;
-  let refreshScope = new AbortController();
-  let identity;
+  let activeSpace;
   root.append(bar, actions.banner, content);
 
   const current = () => routes.at(-1);
+  const refresh = createCommunityRefreshControls(root, life, 'phone-social-feedback', {
+    adapters, spaceId, platform, readSpace: () => activeSpace, isList: () => current().name === 'feed', unit: '内容',
+    onBatch(batch, sameIdentity) {
+      resetFeed();
+      if (sameIdentity) routes[0].highlight = batch.posts[0].id;
+      if (current().name === 'feed' || current().name === 'topic') void paint(sameIdentity ? 0 : root.scrollTop);
+    },
+  });
   const push = route => {
-    refreshScope.abort();
-    refreshScope = new AbortController();
+    refresh.clear();
     current().scrollTop = root.scrollTop;
     routes.push(route);
     return paint(0);
@@ -43,23 +48,11 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     }
     if (current() === route) return paint(route.scrollTop ?? 0);
   };
-  function refreshFeed() {
-    return run(async signal => {
-      const space = await storage.readSpace(spaceId);
-      const batch = await refreshCommunity({ adapters, space, platform, signal });
-      if (!batch) { feedback('此社区正在刷新'); return; }
-      resetFeed();
-      routes[0].tab = 'discover';
-      routes[0].highlight = batch.posts[0].id;
-      await paint(0);
-      feedback('已刷新 ' + batch.posts.length + ' 条内容');
-    }, { action: 'community-refresh', signal: refreshScope.signal, cancellable: true });
-  }
-
   async function loadPage(signal) {
     const { items, nextCursor } = await listSocialPosts(storage, {
       spaceId, platform, cursor: feed.ready ? feed.cursor : null,
     }, signal);
+    signal.throwIfAborted();
     feed.items = [...new Map([...feed.items, ...items].map(post => [post.id, post])).values()];
     feed.cursor = nextCursor;
     feed.ready = true;
@@ -81,10 +74,11 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
 
   function header(route, ui) {
     const atHome = routes.length === 1;
-    bar.hidden = !weibo && route.name === 'post';
+    bar.hidden = false;
     const title = route.name === 'topic' ? '#' + route.topic + '#'
       : route.name === 'publish' ? (weibo ? '发微博' : '发布笔记')
       : route.name === 'repost' ? '转发微博'
+      : route.name === 'post' && !weibo ? '笔记详情'
       : route.name === 'role' ? '角色互动' : name;
     bar.replaceChildren(
       el('div', { class: weibo ? 'weibo-nav-left' : 'rn-app-left' },
@@ -92,7 +86,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       el('h1', { class: weibo ? 'weibo-nav-title' : 'rn-app-title' }, title),
       el('div', { class: weibo ? 'weibo-nav-right' : 'rn-app-right' },
         atHome && el('button', { type: 'button', class: 'phone-social-icon phone-refresh-button',
-          'aria-label': '刷新', 'data-ai-action': 'community-refresh', onclick: refreshFeed }, phoneIcon('refresh'), aiLabel('刷新')),
+          'aria-label': '刷新', 'data-community-refresh': '', onclick: refresh.start }, phoneIcon('refresh'), aiLabel('刷新')),
         atHome && iconButton('spark', '角色发帖', openRole, 'phone-social-icon'),
         atHome && iconButton('add', weibo ? '发微博' : '发布笔记', openCompose, 'phone-social-icon')));
     bar.dataset.identity = ui.name(ui.identity);
@@ -110,6 +104,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       ]);
       if (!space) throw new Error('手机空间已不可用');
       signal.throwIfAborted();
+      activeSpace = space;
       if ((route.name === 'feed' || route.name === 'topic') && !feed.ready) await loadPage(signal);
       const names = byId(contacts);
       const ui = {
@@ -196,7 +191,6 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         } });
       }
       if (signal.aborted) return;
-      identity = space.phoneIdentityId;
       header(route, ui);
       content.dataset.socialPage = route.name;
       if (page.matches('form, .wechat-form, .phone-social-form')) {
@@ -206,9 +200,11 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       content.replaceChildren(page);
       root.scrollTop = scrollTop;
       actions.sync();
+      refresh.sync();
     } catch (error) {
       if (signal.aborted) return;
       bar.hidden = false;
+      refresh.clear();
       bar.replaceChildren(iconButton('back', name + '返回', back, 'phone-social-icon'), el('strong', {}, name));
       feedback(error.message, true);
       content.replaceChildren();
@@ -217,15 +213,15 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
 
   const unsubscribe = storage.subscribe(spaceId, () => {
     const next = storage.getSpace(spaceId)?.phoneIdentityId;
-    if (identity && next && next !== identity) {
-      refreshScope.abort();
-      refreshScope = new AbortController();
+    if (activeSpace && next && next !== activeSpace.phoneIdentityId) {
+      refresh.clear();
       routes.splice(0, routes.length, { name: 'feed', tab: 'discover' });
       void paint(0);
     }
   });
   life.addEventListener('abort', unsubscribe, { once: true });
-  bindPullRefresh(root, { enabled: () => current().name === 'feed' && !actions.isBusy(), refresh: refreshFeed, signal: life });
+  bindPullRefresh(root, { enabled: () => current().name === 'feed' && !actions.isBusy() && !refresh.isBusy(),
+    refresh: refresh.start, signal: life });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back, signal: life });
   void paint();
 }
