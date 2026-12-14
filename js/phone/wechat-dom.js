@@ -34,14 +34,20 @@ export async function allDirectoryRows(storage, kind, spaceId, signal) {
   return items;
 }
 
-export function showImage(container, assetId, { media, signal, description = '' }) {
+export function showImage(container, assetId, { media, signal, description = '', replace = false }) {
   if (!assetId) return;
   void media.acquireImage(assetId, { signal }).then(handle => {
     if (signal.aborted) { handle.release(); return; }
     signal.addEventListener('abort', handle.release, { once: true });
     const image = el('img', { src: handle.url, alt: description, loading: 'lazy' });
-    image.addEventListener('error', () => { image.remove(); handle.release(); }, { once: true });
-    container.append(image);
+    const fallback = replace ? [...container.childNodes] : [];
+    image.addEventListener('error', () => {
+      if (!signal.aborted && replace && image.parentNode === container) container.replaceChildren(...fallback);
+      else image.remove();
+      handle.release();
+    }, { once: true });
+    if (replace) container.replaceChildren(image);
+    else container.append(image);
   }).catch(() => {});
 }
 export function avatar(contact, style, env) {
@@ -59,7 +65,7 @@ export function threadAvatar(thread, contacts, style, env) {
 export function messageMedia(item, env) {
   const body = el('div', { class: 'moment-img-placeholder' });
   renderPhoneImageCard(body, item, { ...env, renderImage: (assetId, signal) =>
-    showImage(body, assetId, { media: env.media, signal, description: item.description || '图片' }) });
+    showImage(body, assetId, { media: env.media, signal, description: item.description || '图片', replace: true }) });
   return body;
 }
 export async function persistWithImages(files, { media, signal }, persist) {

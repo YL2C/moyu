@@ -153,7 +153,9 @@ try {
     };
     const status = string => until(() => find('.phone-image-settings [role=status]')?.textContent === string, string);
     const card = (description, state) => until(() => [...w.document.querySelectorAll('.phone-image-card')].find(node =>
-      node.querySelector('.phone-image-description')?.textContent === description && (!state || node.dataset.imageState === state)), description + '/' + state);
+      (!state || node.dataset.imageState === state) &&
+      (node.querySelector('.phone-image-description')?.textContent === description || node.querySelector('img')?.alt === description)),
+    description + '/' + state);
     const showImage = async description => {
       await card(description, 'ready');
       return until(async () => {
@@ -256,11 +258,22 @@ try {
     !app.find('.moments-feed img[src^="https:"]'), '媒体转存失败保持可重试状态，不渲染临时外链');
   failMoments = false;
   await app.click('重试', await app.card('朋友圈风景', 'error'));
-  await app.showImage('朋友圈风景');
+  const momentsImage = await app.showImage('朋友圈风景');
+  const imageSize = momentsImage.getBoundingClientRect();
+  const imageFrame = momentsImage.parentElement.getBoundingClientRect();
+  check(!momentsImage.parentElement.textContent.trim() && Math.abs(imageSize.width - imageFrame.width) < 2 &&
+    Math.abs(imageSize.height - imageFrame.height) < 2, '朋友圈图片替换描述并铺满原图框');
   const latest = requests.at(-1);
   check(latest.image_size === '1024x1024' && latest.prompt === '朋友圈风景\n胶片颗粒' && !Object.hasOwn(latest, 'size'),
     '朋友圈走硅基流动尺寸和独立预设，上传完成才出图');
 
+  await app.click('微信内返回');
+  await app.pane('discover');
+  await app.click('朋友圈');
+  await app.pane('moments');
+  const priorMomentCalls = requests.length;
+  await app.showImage('朋友圈风景');
+  check(requests.length === priorMomentCalls, '重进朋友圈直接显示图片且不会重新生成');
   await app.click('微信内返回');
   await app.pane('discover');
   await app.click('微信', app.find('.wechat-tabbar'));

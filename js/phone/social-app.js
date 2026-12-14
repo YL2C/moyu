@@ -21,6 +21,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   const feed = { items: [], cursor: null, ready: false };
   let view;
   let activeSpace;
+  let coverUpdates;
   root.append(bar, actions.banner, content);
 
   const current = () => routes.at(-1);
@@ -104,6 +105,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     view?.abort();
     view = new AbortController();
     const signal = AbortSignal.any([view.signal, life]);
+    const covers = coverUpdates = new Map();
     const route = current();
     try {
       const [space, contacts] = await Promise.all([
@@ -126,9 +128,12 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         avatar: (id, className) => avatar(names.get(id), className, { media: adapters.media, signal }),
         image: (post, item, index) => messageMedia(item, { media: adapters.media, images: adapters.api.images, signal,
           ref: { kind: 'post', spaceId, id: post.id, platform, createdAt: post.createdAt, index } }),
-        thumbnail: item => {
+        thumbnail: (post, item) => {
           const thumb = el('span', { class: 'rn-card-photo' }, item.description || '图片');
-          showImage(thumb, item.assetId, { media: adapters.media, signal, description: item.description || '图片' });
+          const showCover = ({ assetId, description }) =>
+            showImage(thumb, assetId, { media: adapters.media, signal, description: description || '图片', replace: true });
+          covers.set(post.id, showCover);
+          showCover(item);
           return thumb;
         },
         source: id => feed.items.find(item => item.id === id),
@@ -149,6 +154,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       };
       const viewFor = weibo ? renderWeiboFeed : RednoteAdapter.renderFeed;
       const post = route.id ? await storage.read('post', spaceId, route.id) : null;
+      signal.throwIfAborted();
       if (route.id && post?.platform !== platform) throw new Error('帖子已不可用');
       let page;
       if (route.name === 'feed') {
@@ -169,6 +175,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
               onclick: refresh.start }, aiLabel('围绕该热搜再刷一波'))))
           : RednoteAdapter.renderTopic(list, ui);
       } else if (route.name === 'post') {
+        updateFeedPost(post);
         Object.assign(ui, comments(ui.authorName, input => run(async () => saved(await storage.interactWithPost(post, {
           author: space.phoneIdentityId, expectedIdentity: space.phoneIdentityId, comment: input,
         })))));
@@ -226,13 +233,22 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     }
   }
 
-  const unsubscribe = storage.subscribe(spaceId, () => {
+  const unsubscribe = storage.subscribe(spaceId, readyPostId => {
     const next = storage.getSpace(spaceId)?.phoneIdentityId;
     if (activeSpace && next && next !== activeSpace.phoneIdentityId) {
       refresh.clear();
       routes.splice(0, routes.length, { name: 'feed', tab: 'discover' });
       void paint(0);
+      return;
     }
+    if (!readyPostId || !feed.items.some(post => post.id === readyPostId)) return;
+    void storage.read('post', spaceId, readyPostId).then(post => {
+      if (life.aborted || post?.platform !== platform) return;
+      const oldCover = feed.items.find(item => item.id === post.id)?.gallery?.[0]?.assetId;
+      updateFeedPost(post);
+      const cover = post.gallery?.[0];
+      if (cover?.assetId && cover.assetId !== oldCover) coverUpdates?.get(post.id)?.(cover);
+    }).catch(error => feedback(error.message, true));
   });
   life.addEventListener('abort', unsubscribe, { once: true });
   bindPullRefresh(root, { enabled: () => canRefresh() && !actions.isBusy() && !refresh.isBusy(),

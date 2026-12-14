@@ -54,15 +54,16 @@ export function createPhoneStorageAdapter({ context }) {
       if (!disposed && stamp === revision && current) spaces.set(id, readOnly(normalizePhoneRecord('space', current)));
     }));
   }
-  function notify(spaceId) {
+  function notify(spaceId, readyPostId) {
     for (const [id, set] of observers) if (!spaceId || id === spaceId)
-      for (const callback of set) callback();
+      for (const callback of set) callback(readyPostId);
   }
   const onUpdate = ({ data }) => {
-    if (typeof data !== 'string') return;
-    const warm = spaces.has(data) || observers.has(data);
-    invalidate(data);
-    if (warm) void reload([data]).catch(() => {}).finally(() => { if (!disposed) notify(data); });
+    const { spaceId, readyPostId } = typeof data === 'string' ? { spaceId: data } : data ?? {};
+    if (typeof spaceId !== 'string') return;
+    const warm = spaces.has(spaceId) || observers.has(spaceId);
+    invalidate(spaceId);
+    if (warm) void reload([spaceId]).catch(() => {}).finally(() => { if (!disposed) notify(spaceId, readyPostId); });
   };
   const onRestore = () => {
     const spaceIds = [...new Set([...spaces.keys(), ...observers.keys()])];
@@ -116,20 +117,21 @@ export function createPhoneStorageAdapter({ context }) {
 
   async function commit(spaceId, reads, update) {
     const key = identityKey(spaceId);
-    let space, inserted, changed;
+    let space, inserted, changed, readyPostId;
     const result = await db.kvUpdate([...new Set([key, ...reads])], values => {
       requireValue(values[key]);
       const change = update(values);
       space = change.values[key] ?? values[key];
       inserted = change.inserted;
+      readyPostId = change.readyPostId;
       changed = Object.keys(change.values).length > 0;
       return change;
     });
     if (disposed || !changed) return result;
     invalidate(spaceId);
     spaces.set(spaceId, readOnly(normalizePhoneRecord('space', space)));
-    notify(spaceId);
-    if (!disposed) bus?.postMessage(spaceId);
+    notify(spaceId, readyPostId);
+    if (!disposed) bus?.postMessage(readyPostId ? { spaceId, readyPostId } : spaceId);
     for (const { kind, row } of inserted ? (Array.isArray(inserted) ? inserted : [inserted]) : []) {
       if (!automaticImages(space.prefs, row.platform ?? 'wechat')) continue;
       row[phoneImageField(row)].forEach((item, index) => {
@@ -153,7 +155,9 @@ export function createPhoneStorageAdapter({ context }) {
       if (!next) return { values: {}, result: null };
       const media = row[field].map((original, position) => position === index ? next : original);
       const saved = normalizePhoneRecord(kind, { ...row, [field]: media });
-      return { values: { [key]: saved }, result: saved[phoneImageField(saved)][index] };
+      const result = saved[field][index];
+      return { values: { [key]: saved }, result,
+        ...(kind === 'post' && result.assetId && result.assetId !== item.assetId && { readyPostId: saved.id }) };
     });
   }
 

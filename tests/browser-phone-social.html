@@ -31,8 +31,7 @@ async function until(fn, label) {
 const storyId = 'phone-social-story';
 const sourceId = 'phone-social-source';
 const mediaToken = 'm'.repeat(40);
-const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ9kAAAAASUVORK5CYII='),
-  char => char.charCodeAt(0));
+const png = await (await fetch('../assets/phone/wechat.png')).blob();
 const imageCalls = [];
 const textCalls = [];
 const storage = createPhoneStorageAdapter({ context: createPhoneContextAdapter() });
@@ -61,6 +60,7 @@ try {
   const d = w.document;
   const nativeFetch = w.fetch.bind(w);
   let imports = 0;
+  let finishCoverImport;
   w.fetch = async (input, init = {}) => {
     const url = String(input);
     if (url.startsWith('https://text.social.test/')) {
@@ -83,7 +83,8 @@ try {
       if (url.endsWith('/media/import')) {
         const input = JSON.parse(init.body).url;
         if (!input.startsWith('https://signed.social.test/token=')) return Response.json({}, { status: 400 });
-        return Response.json({ assetId: String(++imports).padStart(48, 'a'), mime: 'image/png', width: 1, height: 1 });
+        if (input.endsWith(encodeURIComponent('自己笔记封面'))) await new Promise(resolve => { finishCoverImport = resolve; });
+        return Response.json({ assetId: String(++imports).padStart(48, 'a'), mime: 'image/png', width: 1280, height: 1280 });
       }
       if (init.method === 'GET') return new Response(png, { headers: { 'Content-Type': 'image/png' } });
     }
@@ -112,6 +113,17 @@ try {
   const weiboCard = text => until(() => cards().find(card => card.querySelector('.weibo-post-content')?.textContent === text), text);
   const imageCard = text => until(() => [...d.querySelectorAll('.phone-image-card')].find(card =>
     card.querySelector('.phone-image-description')?.textContent === text), text);
+  const loaded = (selector, scope = d) => until(() => {
+    const image = scope.querySelector(selector + ' > img[src^="blob:"]');
+    return image?.complete && image.naturalWidth > 0 && image;
+  }, '已加载 ' + selector);
+  const imageFills = (image, fit) => {
+    const rect = image.getBoundingClientRect();
+    const box = image.parentElement.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && Math.abs(rect.width - box.width) < 2 && Math.abs(rect.height - box.height) < 2 &&
+      Math.abs(rect.left - box.left) < 2 && Math.abs(rect.top - box.top) < 2 && w.getComputedStyle(image).objectFit === fit &&
+      image.parentElement.textContent.trim() === '';
+  };
   const swipeBack = async target => {
     const left = find('.moyu-phone-root').getBoundingClientRect().left;
     for (const [type, x] of [['pointerdown', 7], ['pointermove', 40], ['pointerup', 100]]) {
@@ -165,9 +177,15 @@ try {
   await click('推荐');
   post = await weiboCard('角色微博说灯市');
   check(!!post.querySelector('[aria-label="认证"]'), '角色微博保留认证与热搜字段');
+  await click('打开微博', post);
+  await social('post');
   await click('生成', await imageCard('微博生图描述'));
-  await until(() => post.querySelector('img[src^="blob:"]'), '微博出图');
-  check(imageCalls[0] === '微博生图描述', '微博占位卡完成生成与转存');
+  check(imageFills(await loaded('.weibo-post-images .phone-image-card'), 'cover') && imageCalls[0] === '微博生图描述',
+    '微博详情生成后图片替换描述并铺满图片框');
+  await click('微博返回');
+  await social('feed');
+  post = await weiboCard('角色微博说灯市');
+  check(imageFills(await loaded('.phone-image-card', post), 'cover'), '微博返回推荐流立即显示已生成图片');
 
   await home();
   await socialHome('小红书');
@@ -179,6 +197,8 @@ try {
   await click('发布');
   await social('feed');
   await idle();
+  const ownNote = (await storage.list('post', { spaceId })).items.find(row => row.title === '自己写的笔记');
+  await storage.put('post', { ...ownNote, gallery: [{ type: 'image', description: '自己笔记封面', generationStatus: 'idle' }] });
   await click('角色发帖');
   await social('role');
   await click('触发角色互动');
@@ -187,11 +207,22 @@ try {
   check(w.getComputedStyle(find('.rn-feed-grid')).gridTemplateColumns.split(' ').length === 2, '小红书双列信息流');
   await click('查看笔记 角色的多图笔记');
   await social('post');
-  const article = find('.social-rednote');
+  let article = find('.social-rednote');
   check(article.querySelectorAll('.rn-slide').length === 2 && article.querySelector('.rn-owner').textContent === '林友' &&
     article.querySelector('.rn-toolbar'), '授权小红书的作者栏、画廊与底栏结构');
   await click('生成', await imageCard('小红书图一'));
-  await until(() => article.querySelector('.rn-slide img[src^="blob:"]'), '小红书出图');
+  const generated = await loaded('.rn-slide:first-child .phone-image-card', article);
+  check(imageFills(generated, 'contain') && generated.alt === '小红书图一', '小红书详情图片居中铺满，描述只保留为替代文本');
+  const afterImageCalls = imageCalls.length;
+  await click('小红书返回');
+  await social('feed');
+  const roleCard = '查看笔记 角色的多图笔记';
+  check(imageFills(await loaded('.rn-card-photo', field(roleCard)), 'cover'), '生成后直接返回发现页，首图已成为封面');
+  await click(roleCard);
+  await social('post');
+  article = find('.social-rednote');
+  check(imageFills(await loaded('.rn-slide:first-child .phone-image-card', article), 'contain') && imageCalls.length === afterImageCalls,
+    '重新进详情直接读取已存 assetId，无需刷新或再次生成');
   const track = article.querySelector('.rn-track');
   track.scrollLeft = track.clientWidth;
   await until(() => article.querySelector('.rn-counter').textContent === '2/2', '横滑切换页码');
@@ -216,11 +247,24 @@ try {
   await idle();
   check(!!field('取消收藏') && textCalls.every(row => row.model === 'chosen-fixture'), '收藏、点赞、楼中楼及角色调用沿用宿主线路');
   await swipeBack(find('.phone-social-content'));
-  await until(() => field('查看笔记 角色的多图笔记')?.querySelector('img[src^="blob:"]'), '返回后笔记封面刷新');
-  check(true, '从笔记返回信息流显示新生成的封面');
+  check(imageFills(await loaded('.rn-card-photo', field(roleCard)), 'cover'), '滑动返回信息流仍显示已生成封面');
   await click('收藏');
   await until(() => find('.rn-feed-tabs .active')?.textContent === '收藏', '收藏频道');
-  check(!!field('查看笔记 角色的多图笔记'), '收藏视图显示当前身份收藏');
+  check(imageFills(await loaded('.rn-card-photo', field(roleCard)), 'cover'), '收藏视图显示同一张已生成封面');
+
+  await click('我的', find('.rn-feed-tabs'));
+  await until(() => find('.rn-feed-tabs .active')?.textContent === '我的', '我的频道');
+  const myCard = '查看笔记 自己写的笔记';
+  await click(myCard);
+  await social('post');
+  await click('生成', await imageCard('自己笔记封面'));
+  await until(() => finishCoverImport, '收到转存请求');
+  await click('小红书返回');
+  await social('feed');
+  check(field(myCard)?.querySelector('.rn-card-photo')?.textContent === '自己笔记封面', '转存中返回我的列表仍显示占位');
+  finishCoverImport();
+  check(imageFills(await loaded('[aria-label="' + myCard + '"] .rn-card-photo'), 'cover'),
+    '转存随后完成时，已打开的我的列表同步显示真实封面');
 
   await home();
   await click('设置');

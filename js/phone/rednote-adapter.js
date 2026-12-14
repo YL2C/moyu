@@ -124,7 +124,7 @@ function feedCards(posts, ui) {
   return el('div', { class: 'rn-feed-results' }, el('div', { class: 'rn-feed-grid' }, ...posts.map(post => {
     const image = galleryOf(post)[0];
     return el('button', { type: 'button', class: 'rn-feed-card', onclick: () => ui.openPost(post.id), 'aria-label': '查看笔记 ' + post.title, 'data-post-id': post.id, 'data-new-content': ui.highlight === post.id ? '' : null },
-      image && ui.thumbnail(image), el('strong', {}, post.title),
+      image && ui.thumbnail(post, image), el('strong', {}, post.title),
       el('span', { class: 'rn-card-meta' }, ui.authorAvatar(post, 'soc-avatar'), ui.authorName(post),
         el('span', { class: 'rn-card-count' }, phoneIcon('heart'), (post.likeCount ?? 0) + post.likes.length)));
   })), !posts.length && el('p', { class: 'rn-unavailable' }, '还没有笔记。'), ui.more);
