@@ -25,7 +25,6 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const { banner, feedback: status, run, isBusy } = actions;
   const content = el('main', { class: 'wechat-content', tabindex: '-1', 'aria-label': '微信内容' });
   const nav = el('nav', { class: 'wechat-tabbar', 'aria-label': '微信栏目' });
-  const replyKeys = new Set();
   const typingThreads = new Map();
   let view;
   let activeSpace;
@@ -34,7 +33,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const current = () => routes.at(-1);
   function syncTitle() {
     const typing = current().name === 'chat' && typingThreads.get(current().id);
-    headingText.textContent = typing ? typing === 'group' ? '群聊成员正在输入…' : '对方正在输入…' : heading.dataset.title;
+    headingText.textContent = typing ? typing.type === 'group' ? '群聊成员正在输入…' : '对方正在输入…' : heading.dataset.title;
   }
   const refresh = createCommunityRefreshControls(root, life, 'wechat-feedback', {
     adapters, spaceId, platform: 'moments', readSpace: () => activeSpace, isList: () => current().name === 'moments', unit: '动态',
@@ -137,9 +136,9 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status,
         cancelAction: actions.cancel,
         highlight: route.highlight, highlightThread: id => { route.highlight = id; },
-        startReply(id, thread) { replyKeys.add(id); typingThreads.set(thread.id, thread.type); syncTitle(); },
-        endReply(id, thread) { replyKeys.delete(id); typingThreads.delete(thread.id); syncTitle(); },
-        replyInProgress: id => replyKeys.has(id) };
+        startReply(key, thread) { typingThreads.set(thread.id, { key, type: thread.type }); syncTitle(); },
+        endReply(thread) { typingThreads.delete(thread.id); syncTitle(); },
+        activeReplyKey: id => typingThreads.get(id)?.key };
       let page;
       switch (route.name) {
         case 'chats': page = await renderChatList(env); break;

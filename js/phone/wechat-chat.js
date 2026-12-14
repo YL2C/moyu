@@ -1,7 +1,7 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { avatar, editInput, fileInput, formatTime, iconButton, labelField, messageMedia, persistWithImages, textButton } from './wechat-dom.js';
-import { generateChatReply, makeOutgoing, previewMessage, replyTaskKey } from './wechat-service.js';
+import { generateChatReply, makeOutgoing, previewMessage, repliesToMessage, replyTaskKey } from './wechat-service.js';
 
 const pageSize = 30;
 const cardTypes = { packet: '红包', transfer: '转账', voice: '语音' };
@@ -77,25 +77,30 @@ export async function renderChat(env, route) {
       !mine && portrait, content, mine && portrait));
   });
   const latestOutgoing = rows.findLast(row => row.origin === 'user');
-  const awaiting = latestOutgoing && !rows.some(row => row.id.startsWith('reply-' + latestOutgoing.id + '-'));
+  const latestReply = latestOutgoing && rows.findLast(row => repliesToMessage(row, latestOutgoing.id));
   const readHere = () => env.isChatReading(thread.id);
-  async function playReply(reference, taskSignal) {
-    env.startReply(reference.id, thread);
+  async function playReply(reference, taskSignal, afterReplyAt) {
+    env.startReply(replyTaskKey(space.id, reference.id, afterReplyAt), thread);
     try {
       await history.refresh();
-      await generateChatReply({ adapters, space, thread, reference, signal: taskSignal, isReading: readHere });
+      await generateChatReply({ adapters, space, thread, reference, afterReplyAt, signal: taskSignal, isReading: readHere });
     } finally {
-      env.endReply(reference.id, thread);
+      env.endReply(thread);
       if (readHere() || env.isChatList()) await history.refresh();
     }
   }
+  const activeKey = env.activeReplyKey(thread.id);
   let retry;
-  if (awaiting && !env.replyInProgress(latestOutgoing.id)) {
-    const key = replyTaskKey(space.id, latestOutgoing.id);
-    const task = await adapters.api.getTextTask(key);
+  if (latestOutgoing) {
+    const afterReplyAt = latestReply?.createdAt;
+    const key = replyTaskKey(space.id, latestOutgoing.id, afterReplyAt);
+    const task = activeKey ? null : await adapters.api.getTextTask(key);
     const canResume = ['running', 'pending', 'done'].includes(task?.state);
-    retry = iconButton('refresh', canResume ? '接回回复' : '重试回复',
-      () => run(taskSignal => playReply(latestOutgoing, taskSignal), { quiet: true, cancellable: true }), 'input-btn wechat-retry');
+    const label = canResume ? '接回回复' : latestReply ? '重新生成回复' : '重试回复';
+    retry = iconButton('refresh', label,
+      () => run(taskSignal => playReply(latestOutgoing, taskSignal, afterReplyAt), { quiet: true, cancellable: true }),
+      'input-btn wechat-retry');
+    retry.disabled = !!activeKey;
   }
   const inputFile = fileInput('上传聊天图片');
   inputFile.hidden = true;
@@ -129,10 +134,9 @@ export async function renderChat(env, route) {
   updateAccessory();
   accessory.append(labelField('消息样式', type), amount, duration, fileStatus, removeFile);
   if (route.type && route.type !== 'text' || route.file) accessory.hidden = false;
-  const typing = latestOutgoing && env.replyInProgress(latestOutgoing.id);
-  const send = typing ? iconButton('stop', '停止回复', () => {
+  const send = activeKey ? iconButton('stop', '停止回复', () => {
     env.cancelAction();
-    void adapters.api.cancelTextTask(replyTaskKey(space.id, latestOutgoing.id)).catch(error => env.status(error.message, true));
+    void adapters.api.cancelTextTask(activeKey).catch(error => env.status(error.message, true));
   }, 'input-btn chat-send-btn') :
     el('button', { class: 'input-btn chat-send-btn', type: 'submit', 'aria-label': '发送' }, phoneIcon('send'));
   const form = el('form', { class: 'chat-input-area' }, accessory, replyBar,

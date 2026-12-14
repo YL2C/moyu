@@ -2,7 +2,7 @@ import { connLabel, getConnections, getDefaultConnId } from '../state.js';
 import { db } from '../db.js';
 import { guessFormat, normalizeUrl, streamWithRetry } from '../api.js';
 import { getRelay } from '../relay.js';
-import { getTask, resumeTask, startTask, stopTask } from '../background.js';
+import { clearTask, getTask, resumeTask, startTask, stopTask } from '../background.js';
 import { computeCost, normalizeUsage, recordUsage } from '../cost.js';
 import { identityKey, normalizePhoneConnection, recordKey } from './model.js';
 
@@ -142,6 +142,7 @@ export function createPhoneApiAdapter({ images } = {}) {
       return adapter.streamText(request, { signal });
     },
     getTextTask: key => getTask(phoneTaskKey(key)),
+    clearTextTask: key => clearTask(phoneTaskKey(key)),
     resumeTextTask: key => resumeTask(phoneTaskKey(key)),
     cancelTextTask: async key => { await stopTask(phoneTaskKey(key)); },
   };
@@ -149,7 +150,7 @@ export function createPhoneApiAdapter({ images } = {}) {
 }
 
 function phoneTaskResult(task) {
-  if (task?.state === 'done') return { text: task.text };
+  if (task?.state === 'done') return { text: task.text, fromRelay: true };
   const error = new Error(task?.error || '还没有可接回的回复');
   error.canResume = task?.state === 'pending' || task?.state === 'running';
   throw error;

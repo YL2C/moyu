@@ -91,6 +91,45 @@ test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页'
   }
 });
 
+test('手动重新生成独立记账并可接回，保留原始回复，丢弃不可接回的无效 relay 结果', async t => {
+  const env = await setup(t, 'manual-reply');
+  const { storage, spaceId, space } = env;
+  const thread = await storage.ensurePrivateThread(spaceId, 'one');
+  const reference = makeOutgoing({ space, thread, body: '几点到？' });
+  await storage.appendMessage(reference);
+  const calls = [], cleared = [];
+  let malformed = false;
+  const api = {
+    async generateText(key, request, { resume }) {
+      const { previousReply } = JSON.parse(request.messages[0].content);
+      calls.push({ key, resume, previousReply });
+      assert.equal(request.requestId, key);
+      return { fromRelay: true, text: malformed ? '{坏' : JSON.stringify([
+        { senderId: 'one', text: previousReply ? '大概九点。' : '八点。', replyToId: reference.id },
+      ]) };
+    },
+    async clearTextTask(key) { cleared.push(key); },
+  };
+  const input = { adapters: { ...env, api }, space, thread, reference, isReading: () => true };
+  const [first] = await generateChatReply(input);
+  const next = { ...input, afterReplyAt: first.createdAt };
+  malformed = true;
+  await assert.rejects(generateChatReply(next), { code: 'phone_format' });
+  assert.deepEqual(cleared, [calls[1].key]);
+  assert.equal((await storage.list('message', { spaceId, threadId: thread.id })).items.length, 2);
+  malformed = false;
+  const [variant] = await generateChatReply(next);
+  await generateChatReply({ ...next, resume: true });
+  assert.notEqual(calls[0].key, calls[2].key);
+  assert.deepEqual(calls[2].previousReply, ['八点。']);
+  assert.equal(calls[2].key, calls[3].key);
+  assert.equal(calls[3].resume, true);
+  assert.equal(variant.replyToId, reference.id);
+  assert.deepEqual((await storage.list('message', { spaceId, threadId: thread.id })).items.map(row => row.text),
+    ['几点到？', '八点。', '大概九点。']);
+  assert.equal((await storage.read('thread', spaceId, thread.id)).lastMessageId, variant.id);
+});
+
 test('零线程、三个同步宿主角色：先选一位再请求一次，原子创建私聊并写入未读', async t => {
   const env = await prepareSpace(t, 'proactive', [{ id: 'x', name: '我' }, { id: 'y', name: '小林' }, { id: 'z', name: '小宋' }]);
   const { storage, space, spaceId, nodes } = env;

@@ -236,15 +236,22 @@ try {
     Math.round(find('#app').getBoundingClientRect().height) === 410, '键盘视口缩小时继续使用墨游视口变量');
   viewport.setProperty('--app-h', previousViewport[0]);
   viewport.setProperty('--vv-top', previousViewport[1]);
+  const beforePrivateSend = calls.length;
   replyGate = Promise.withResolvers();
   value('输入消息', '在海边吗');
   await click('发送');
   await until(() => find('.wechat-header-title-text')?.textContent === '对方正在输入…' && find('.chat-send-btn')?.ariaLabel === '停止回复', '生成标题');
   check(find('.wechat-feedback').hidden && !find('.chat-input-area').textContent.includes('生成中…'), '私聊生成仅显示顶栏正在输入');
+  value('输入消息', '生成期间不应发出这条消息');
+  find('.chat-input-area').requestSubmit();
+  value('输入消息', '');
+  check(label('重试回复').disabled && find('.message-right')?.textContent.includes('在海边吗'), '发送后己方气泡已上屏，生成时禁用手动回复');
   replyGate.resolve();
   replyGate = null;
   await text('收到：在海边吗');
   await finish();
+  check(calls.length === beforePrivateSend + 1 && d.querySelectorAll('.message-right').length === 1,
+    '私聊发送自动只请求一次，生成中重复提交不重入');
   check(calls.at(-1) === 'wx-contact' && find('.message-right') && find('.message-left .wechat-quote') &&
     find('.wechat-photo-message').textContent.includes('海浪'), '私聊 AI 继承联系人线路，左右气泡、引用和 AI 配图占位');
   const mine = find('.message-right'), other = find('.message-left');
@@ -259,6 +266,22 @@ try {
   await click('引用消息', find('.message-action-menu'));
   check(!find('.wechat-reply-bar').hidden && find('.wechat-reply-bar').textContent.includes('在海边吗'), '可手动引用消息');
   await click('取消引用');
+  const beforeRegenerate = calls.length;
+  const countOwn = () => d.querySelectorAll('.message-right').length;
+  const countReplies = () => d.querySelectorAll('.message-left').length;
+  const priorOwn = countOwn();
+  const priorReplies = countReplies();
+  failReply = true;
+  await click('重新生成回复');
+  await status('格式异常');
+  await finish();
+  check(countOwn() === priorOwn && countReplies() === priorReplies &&
+    find('.wechat-header-title-text').textContent === 'Amy', '手动重新生成失败时仍保留原气泡并恢复顶栏');
+  failReply = false;
+  await click('重新生成回复');
+  await finish();
+  check(countOwn() === priorOwn && countReplies() === priorReplies + 2 && calls.length === beforeRegenerate + 2,
+    '左下角重新生成可再请求一轮，无需重发己方消息');
   failReply = true;
   value('输入消息', '失败后恢复标题');
   await click('发送');
@@ -344,10 +367,16 @@ try {
   await click('创建群聊');
   await page('chat');
   await finish();
+  const beforeGroupSend = calls.length;
+  replyGate = Promise.withResolvers();
   value('输入消息', '集合');
   await click('发送');
+  await until(() => find('.wechat-header-title-text')?.textContent === '群聊成员正在输入…', '群聊自动生成标题');
+  replyGate.resolve();
+  replyGate = null;
   await text('群聊回复 2');
   await finish();
+  check(calls.length === beforeGroupSend + 1 && find('.wechat-header-title-text').textContent === '海边群', '群聊发送自动只请求一次并恢复标题');
   const speakers = [...new Set([...d.querySelectorAll('.wechat-message-nick')].map(node => node.textContent))].sort();
   check(calls.at(-1) === 'wx-host' && speakers.join(',') === 'Amy,Benny', '群聊含当前身份和两角色，显示昵称，排除成员线路');
   check(find('.message-voice summary').textContent.includes('5″') && find('.message-redpacket').textContent.includes('8.88') &&

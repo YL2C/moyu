@@ -5,6 +5,7 @@ import { isWechatDirectoryContact } from './model.js';
 const stamp = () => crypto.randomUUID();
 const clipped = (value, length = 1200) => typeof value === 'string' ? value.trim().slice(0, length) : '';
 const mediaHint = description => ({ type: 'image', description, assetId: null, generationStatus: 'idle' });
+export const repliesToMessage = (row, messageId) => row.id.startsWith('reply-' + messageId + '-');
 export const previewMessage = message => message?.text || ({
   image: '[图片]', voice: '[语音]', packet: '[红包]', transfer: '[转账]',
 }[message?.type] || '暂无消息');
@@ -57,10 +58,11 @@ function incoming(space, threadId, output, contacts, history, reference, kind, s
     ...(kind === 'proactive' && { triggerMeta: { triggerId: reference.id, anchorNodeId: reference.anchorNodeId } }) };
 }
 
-export function replyTaskKey(spaceId, messageId) {
-  return spaceId + '.reply.' + messageId;
+export function replyTaskKey(spaceId, messageId, afterReplyAt) {
+  const key = spaceId + '.reply.' + messageId;
+  return afterReplyAt === undefined ? key : key + '.' + afterReplyAt;
 }
-export async function generateChatReply({ adapters, space, thread, reference, signal, resume = false, isReading = () => false }) {
+export async function generateChatReply({ adapters, space, thread, reference, afterReplyAt, signal, resume = false, isReading = () => false }) {
   const { storage, api, context } = adapters;
   const contacts = (await Promise.all(thread.memberIds.filter(id => id !== thread.ownerIdentityId)
     .map(id => storage.read('contact', space.id, id)))).filter(Boolean);
@@ -73,21 +75,34 @@ export async function generateChatReply({ adapters, space, thread, reference, si
   const identity = await storage.read('contact', space.id, thread.ownerIdentityId);
   const payload = { ...roleContext(host, identity), group: thread.type === 'group', cast,
     chat: history.map(row => ({ id: row.id, senderId: row.senderId, text: previewMessage(row).slice(0, 480),
-      replyToId: row.replyToId })) };
-  const key = replyTaskKey(space.id, reference.id);
+      replyToId: row.replyToId })),
+    ...(afterReplyAt !== undefined && { previousReply: page.items.filter(row => row.createdAt <= afterReplyAt && repliesToMessage(row, reference.id))
+      .slice(0, 4).reverse().map(row => previewMessage(row).slice(0, 300)) }) };
+  const key = replyTaskKey(space.id, reference.id, afterReplyAt);
   const response = await awaitText(signal, () => api.generateText(key, request(space, { requestId: key,
     threadId: thread.id,
-    maxTokens: 1600, system: responseType, messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal, resume }));
+    maxTokens: 1600, system: responseType + (afterReplyAt === undefined ? '' : '请为同一条用户消息生成另一版回复，避免重复 previousReply。'),
+    messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal, resume }));
   signal?.throwIfAborted();
-  const parsed = json(response.text);
-  if (!Array.isArray(parsed) || !parsed.length || parsed.length > 4) throw formatError('需要 1–4 条微信消息');
-  const rows = parsed.map((item, index) => {
-    if (!contacts.some(contact => contact.id === item?.senderId)) throw formatError('微信发信人不属于当前会话');
-    if (typeof item.text === 'string' && item.text.trim().length > 300) throw formatError('单条微信消息太长，请改用短气泡');
-    const row = incoming(space, thread.id, item, contacts, history, reference, 'reply', index);
-    if (!row) throw formatError('微信消息缺少内容');
-    return row;
-  });
+  const anchor = afterReplyAt === undefined ? reference :
+    { id: reference.id + '-' + afterReplyAt, createdAt: afterReplyAt };
+  let rows;
+  try {
+    const parsed = json(response.text);
+    if (!Array.isArray(parsed) || !parsed.length || parsed.length > 4) throw formatError('需要 1–4 条微信消息');
+    rows = parsed.map((item, index) => {
+      if (!contacts.some(contact => contact.id === item?.senderId)) throw formatError('微信发信人不属于当前会话');
+      if (typeof item.text === 'string' && item.text.trim().length > 300) throw formatError('单条微信消息太长，请改用短气泡');
+      const row = incoming(space, thread.id, item, contacts, history, anchor, 'reply', index);
+      if (!row) throw formatError('微信消息缺少内容');
+      return row;
+    });
+  } catch (error) {
+    // A completed relay task with invalid JSON cannot be recovered by replaying it.
+    // Release its cached result so the manual button can issue a fresh request.
+    if (response.fromRelay && error.code === 'phone_format') await api.clearTextTask(key);
+    throw error;
+  }
   await storage.appendMessages(rows, { incrementUnread: !isReading(), signal });
   return rows;
 }
