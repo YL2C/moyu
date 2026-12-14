@@ -248,3 +248,28 @@ test('自动生图与转存共用两个并发名额，队列中取消不请求�
   assert.equal(started, 5);
   assert.equal(peak, 2);
 });
+
+test('上传遇断网、非用户中断和网关超时复用同一文件，不再次生图', async t => {
+  const media = createPhoneMediaAdapter();
+  const { storage, images, write } = await fixture(t, 'mobile-transfer', media);
+  await media.saveSettings({ url: 'https://media.fixture.test', token: 'm'.repeat(40) });
+  let generations = 0;
+  const files = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.startsWith(upstream)) {
+      generations++;
+      return Response.json({ data: [{ b64_json: base64 }] });
+    }
+    files.push(init.body.get('file'));
+    if (files.length === 1) throw new TypeError('Failed to fetch');
+    if (files.length === 2) throw new DOMException('Interrupted', 'AbortError');
+    if (files.length === 3) return new Response('', { status: 504 });
+    return Response.json({ assetId }, { status: 201 });
+  });
+  const ref = await write('mobile-upload');
+  await images.start(ref);
+  assert.equal((await storage.readImageSlot(ref)).assetId, assetId);
+  assert.equal(generations, 1);
+  assert.equal(files.length, 4);
+  assert.ok(files[0] instanceof Blob && files.every(file => file === files[0]));
+});

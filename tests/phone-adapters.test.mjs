@@ -85,3 +85,44 @@ test('Media 仅带头认证，页面对象 URL 共享，并在释放/退出/晚�
   await assert.rejects(pending);
   assert.equal(created, 1);
 });
+
+test('会话缓存最多 80 张，命中更新顺序，释放最久未使用的 URL', async t => {
+  const media = createPhoneMediaAdapter();
+  await media.saveSettings({ url: 'https://media.test', token: 'm'.repeat(40) });
+  const id = i => i.toString(16).padStart(48, '0');
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  t.mock.method(globalThis, 'fetch', async () => new Response('image', { headers: { 'Content-Type': 'image/png' } }));
+  const urls = [];
+  for (let i = 0; i < 80; i++) {
+    const handle = await media.acquireImage(id(i));
+    urls.push(handle.url);
+    handle.release();
+  }
+  media.acquireCachedImage(id(0)).release();
+  (await media.acquireImage(id(80))).release();
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments[0]), [urls[1]]);
+  assert.equal(media.acquireCachedImage(id(1)), null);
+  assert.equal(media.acquireCachedImage(id(0)).url, urls[0]);
+  media.dispose();
+  assert.equal(revoke.mock.callCount(), 81);
+});
+
+test('媒体导入超时与 502 可恢复，主动取消后停止重试', async t => {
+  const media = createPhoneMediaAdapter();
+  await media.saveSettings({ url: 'https://media.test', token: 'm'.repeat(40) });
+  const controller = new AbortController();
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    attempts++;
+    if (attempts === 1) throw new DOMException('Timeout', 'TimeoutError');
+    if (attempts === 2) return new Response('', { status: 502 });
+    if (attempts === 3) return Response.json({ assetId: 'b'.repeat(48) });
+    controller.abort();
+    throw controller.signal.reason;
+  });
+  const url = 'https://cdn.test/photo';
+  assert.equal((await media.importUrl(url)).assetId, 'b'.repeat(48));
+  await assert.rejects(media.importUrl(url, { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(attempts, 4);
+  media.dispose();
+});

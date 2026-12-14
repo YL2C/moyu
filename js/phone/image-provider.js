@@ -73,6 +73,64 @@ function readImage(result, provider) {
   throw imageFailure('invalid_image_response', '生图服务没有返回可转存的 HTTPS 图片或图片数据');
 }
 
+// A signed CDN URL may disallow browser reads. Keep server-side import as the
+// fallback, without sending the provider key or media token to the CDN.
+async function downloadGeneratedImage(url, signal) {
+  const host = new URL(url).hostname;
+  if (!host.includes('.') || /(?:\.local|\.localhost|\.\d+)\.?$/.test(host)) return null;
+  try {
+    const response = await fetch(url, {
+      mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]),
+    });
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+    if (!response.ok || !['image/jpeg', 'image/webp', 'image/png', 'application/octet-stream'].includes(type) ||
+        Number(response.headers.get('Content-Length')) > maxBytes) {
+      await response.body?.cancel();
+      return null;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return bytes ? new Blob(chunks, { type }) : null;
+      if ((bytes += value.byteLength) > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  }
+}
+
+async function compressGeneratedImage(source) {
+  let bitmap, canvas;
+  try {
+    bitmap = await createImageBitmap(source);
+    const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
+    canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    for (const [type, quality] of [['image/webp', 0.82], ['image/jpeg', 0.85]]) {
+      // Unsupported encoders can silently return PNG.
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, type, quality)).catch(() => null);
+      if (blob?.type === type && blob.size) return blob;
+    }
+  } catch {
+    // A decode or canvas failure must not discard an already paid-for image.
+  } finally {
+    bitmap?.close();
+    if (canvas) canvas.width = canvas.height = 0;
+  }
+  return source;
+}
+
 export function createPhoneImageProvider({ getConfig, getStyles, media }) {
   return async function generatePhoneImage({ app, prompt, aspectRatio = '1:1', references = [], signal }) {
     if (!Array.isArray(references) || references.length)
@@ -116,7 +174,14 @@ export function createPhoneImageProvider({ getConfig, getStyles, media }) {
     const { url, blob } = readImage(result, provider);
     try {
       // Return the permanent asset even when a late transfer completes. The slot owner uses it for cleanup.
-      return url ? await media.importUrl(url, { signal }) : await media.upload(blob, { signal });
+      if (typeof createImageBitmap !== 'function' || typeof document === 'undefined')
+        return url ? await media.importUrl(url, { signal }) : await media.upload(blob, { signal });
+      const source = blob ?? await downloadGeneratedImage(url, signal);
+      signal?.throwIfAborted();
+      if (!source) return await media.importUrl(url, { signal });
+      const file = await compressGeneratedImage(source);
+      signal?.throwIfAborted();
+      return await media.upload(file, { signal });
     } catch (error) {
       signal?.throwIfAborted();
       const reason = Number.isInteger(error?.status) ? error.message : error?.name === 'TimeoutError' ? '媒体服务响应超时' :

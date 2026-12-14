@@ -12,7 +12,7 @@ const json = (res, code, payload) => res.writeHead(code, { 'Content-Type': 'appl
 const timeoutError = () => mediaError(504, 'timeout', '媒体操作已超时');
 
 export async function createMediaServer({ token, origins = [], directory, maxBytes = DEFAULT_MAX_BYTES,
-  timeoutMs = 20_000, maxConcurrent = Number(process.env.MEDIA_MAX_CONCURRENT ?? 12), resolve, request } = {}) {
+  timeoutMs = 20_000, maxConcurrent = Number(process.env.MEDIA_MAX_CONCURRENT ?? 24), resolve, request } = {}) {
   if (!/^[\x21-\x7e]{32,256}$/.test(token || '')) throw new Error('MEDIA_TOKEN 需要至少 32 个非空白 ASCII 字符');
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1)
     throw new Error('MEDIA_MAX_CONCURRENT 须为正整数');

@@ -63,6 +63,7 @@ try {
   let finishCoverImport;
   w.fetch = async (input, init = {}) => {
     const url = String(input);
+    if (url.startsWith('https://signed.social.test/')) throw new TypeError('CORS');
     if (url.startsWith('https://text.social.test/')) {
       const request = JSON.parse(init.body);
       const payload = JSON.parse(request.messages.at(-1).content);

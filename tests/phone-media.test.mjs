@@ -175,14 +175,14 @@ test('过期暂存清理、失败写入无残留、DNS 卡住时响应取消', a
   await assert.rejects(operation, { name: 'AbortError' });
 });
 
-test('媒体服务默认允许十二个请求，环境变量可调整共享上限', async t => {
+test('媒体服务默认允许二十四个请求，环境变量可调整共享上限', async t => {
   const prior = process.env.MEDIA_MAX_CONCURRENT;
   t.after(() => {
     if (prior === undefined) delete process.env.MEDIA_MAX_CONCURRENT;
     else process.env.MEDIA_MAX_CONCURRENT = prior;
   });
-  for (const limit of [12, 2]) {
-    if (limit === 12) delete process.env.MEDIA_MAX_CONCURRENT;
+  for (const limit of [24, 2]) {
+    if (limit === 24) delete process.env.MEDIA_MAX_CONCURRENT;
     else process.env.MEDIA_MAX_CONCURRENT = String(limit);
     const gate = Promise.withResolvers();
     const pending = [];

@@ -6,6 +6,7 @@
 <style>iframe{width:min(100%,420px);height:680px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
 <pre id="report">正在验证微信与朋友圈生图…</pre>
 <script type="module">
+import { createPhoneImageProvider } from '../js/phone/image-provider.js';
 import { db, phoneMediaLocal } from '../js/db.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
@@ -35,7 +36,7 @@ const groupAsset = '2'.repeat(48);
 const momentsAsset = '3'.repeat(48);
 const autoAsset = '4'.repeat(48);
 const cdn = 'https://cdn.fixture.test/signed?private=';
-const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ9kAAAAASUVORK5CYII=';
+const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
 const image = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
 const result = assetId => Response.json({ assetId, mime: 'image/png', width: 1, height: 1, bytes: image.length });
 const storage = createPhoneStorageAdapter({ context: createPhoneContextAdapter() });
@@ -49,6 +50,43 @@ let groupCalls = 0;
 let failMoments = true;
 
 try {
+  const large = document.createElement('canvas');
+  large.width = 1600;
+  large.height = 800;
+  large.getContext('2d').fillRect(0, 0, 1600, 800);
+  const source = await new Promise(resolve => large.toBlob(resolve));
+  const nativeFetch = window.fetch;
+  const encode = HTMLCanvasElement.prototype.toBlob;
+  let transferred;
+  try {
+    window.fetch = async (url, init) => {
+      if (url === cdn + privateAsset) {
+        if (init.credentials !== 'omit' || init.headers) throw new Error('CDN 凭证泄漏');
+        return new Response(source);
+      }
+      return Response.json({ images: [{ url: cdn + privateAsset }] });
+    };
+    const generate = createPhoneImageProvider({
+      getConfig: () => ({ provider: 'siliconflow', model: 'Kwai-Kolors/Kolors', baseUrl: 'https://sf.fixture.test' }),
+      getStyles: () => ({}),
+      media: { getSettings: () => ({}), upload: file => { transferred = file; } },
+    });
+    for (const format of ['image/webp', 'image/jpeg', 'image/png']) {
+      HTMLCanvasElement.prototype.toBlob = function(callback, type, quality) {
+        if (format === 'image/png') throw new Error('编码失败');
+        return encode.call(this, callback, format === 'image/jpeg' && type === 'image/webp' ? 'image/png' : type, quality);
+      };
+      await generate({ app: 'rednote', prompt: '压缩测试' });
+      const bitmap = await createImageBitmap(transferred);
+      const width = format === 'image/png' ? 1600 : 1024;
+      check(transferred.type === format && bitmap.width === width && bitmap.height === width / 2,
+        '临时 URL 转存可解码，比例与长边正确 ' + format);
+      bitmap.close();
+    }
+  } finally {
+    HTMLCanvasElement.prototype.toBlob = encode;
+    window.fetch = nativeFetch;
+  }
   await db.delStory(browserFixture);
   await phoneMediaLocal.put(null);
   await db.put('stories', { id: browserFixture, title: '手机生图验收', connectionId: textConnection, protagonist: { name: '我' } });
@@ -89,6 +127,7 @@ try {
     w.URL.revokeObjectURL = url => { revoked.push(url); nativeRevoke(url); };
     w.fetch = async (input, init = {}) => {
       const url = String(input);
+      if (url.startsWith(cdn)) throw new TypeError('CORS');
       if (url.startsWith('https://text.fixture.test/')) {
         return Response.json({ choices: [{ message: { content: JSON.stringify([
           { senderId: 'friend', type: 'image', description: '新消息配图' },
@@ -227,7 +266,7 @@ try {
   await app.showImage('群聊风景');
   releaseOldGroup();
   await secondApp.showImage('群聊风景');
-  check(groupCalls === 2 && uploads.length === 1 && uploads[0].type === 'image/png' && imports.length === 1,
+  check(groupCalls === 2 && uploads.length === 1 && uploads[0].type === 'image/webp' && imports.length === 1,
     '跨页面取消与重试隔离尝试，迟到响应未转存，群聊 Base64 以 Blob 上传');
   secondApp.frame.remove();
 

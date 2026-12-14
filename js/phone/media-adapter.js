@@ -24,7 +24,17 @@ function waitFor(promise, signal) {
   });
 }
 
-const busyDelays = [500, 1200, 2500];
+const retryDelays = [500, 1500, 3000];
+const maxCachedImages = 80;
+
+async function readImage(response) {
+  if (!/^image\/(?:jpeg|png|webp)$/.test(response.headers.get('Content-Type') || '')) {
+    await response.body?.cancel();
+    throw new Error('媒体服务返回的文件格式无效');
+  }
+  return response.blob();
+}
+
 function backoff(ms, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -53,33 +63,39 @@ export function createPhoneMediaAdapter() {
     for (const [id, entry] of entries) evict(id, entry);
     controller = new AbortController();
   }
-  async function request(path, { signal, method = 'GET', body, json = false } = {}) {
+  async function request(path, { signal, method = 'GET', body, json = false }, read = response => response.json()) {
     if (disposed) throw new Error('Phone 页面已关闭');
-    const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
+    const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
     const settings = await phoneMediaLocal.get();
     combined.throwIfAborted();
     if (!settings) throw new Error('请先配置 Phone 媒体服务');
     const headers = { Authorization: 'Bearer ' + settings.token };
     if (json) headers['Content-Type'] = 'application/json';
-    let response;
+    // Reuse the original FormData/JSON. Only the per-attempt deadline is renewed.
     for (let attempt = 0; ; attempt++) {
-      response = await fetch(settings.url + path, { method, body, headers,
-        signal: combined, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
-      if (response.status !== 503 || method === 'DELETE' || attempt >= busyDelays.length) break;
-      await response.body?.cancel();
-      await backoff(busyDelays[attempt], combined);
+      combined.throwIfAborted();
+      const deadline = AbortSignal.any([combined, AbortSignal.timeout(30_000)]);
+      try {
+        const response = await fetch(settings.url + path, { method, body, headers,
+          signal: deadline, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+        if (response.ok) return await read(response);
+        await response.body?.cancel().catch(() => {});
+        const reason = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
+          413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片',
+          503: '媒体服务繁忙，稍后重试', 504: '媒体服务响应超时' }[response.status];
+        throw Object.assign(new Error('媒体服务返回 HTTP ' + response.status + (reason ? '：' + reason : '')), { status: response.status });
+      } catch (error) {
+        combined.throwIfAborted();
+        const transient = [502, 503, 504].includes(error.status) ||
+          ['TypeError', 'NetworkError', 'TimeoutError', 'AbortError'].includes(error.name);
+        if (!transient || method === 'DELETE' || attempt >= retryDelays.length) throw error;
+        await backoff(retryDelays[attempt], combined);
+      }
     }
-    if (!response.ok) {
-      await response.body?.cancel();
-      const reason = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
-        413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片', 503: '媒体服务繁忙，稍后重试' }[response.status];
-      throw Object.assign(new Error('媒体服务返回 HTTP ' + response.status + (reason ? '：' + reason : '')), { status: response.status });
-    }
-    return response;
   }
 
   async function assetResult(path, input) {
-    const value = await (await request(path, input)).json();
+    const value = await request(path, input);
     return { assetId: validAsset(value.assetId), mime: value.mime,
       width: value.width, height: value.height, bytes: value.bytes };
   }
@@ -95,9 +111,27 @@ export function createPhoneMediaAdapter() {
     };
   }
 
+  // Map insertion order tracks recency. In-flight reads have no Blob to reclaim.
+  function touch(assetId, entry) {
+    entries.delete(assetId);
+    entries.set(assetId, entry);
+    if (entries.size <= maxCachedImages) return;
+    let loaded = 0, oldest;
+    for (const pair of entries) {
+      if (!pair[1].url) continue;
+      oldest ??= pair;
+      if (++loaded > maxCachedImages) {
+        evict(...oldest);
+        break;
+      }
+    }
+  }
+
   function acquireCachedImage(assetId) {
     const entry = entries.get(assetId);
-    return entry?.url ? { url: entry.url, release: retain(assetId, entry) } : null;
+    if (!entry?.url) return null;
+    touch(assetId, entry);
+    return { url: entry.url, release: retain(assetId, entry) };
   }
 
   return {
@@ -133,14 +167,10 @@ export function createPhoneMediaAdapter() {
         entries.set(assetId, entry);
         const loading = entry;
         loading.promise = (async () => {
-          const response = await request('/media/assets/' + assetId, { signal: loading.controller.signal });
-          if (!/^image\/(?:jpeg|png|webp)$/.test(response.headers.get('Content-Type') || '')) {
-            await response.body?.cancel();
-            throw new Error('媒体服务返回的文件格式无效');
-          }
-          const blob = await response.blob();
+          const blob = await request('/media/assets/' + assetId, { signal: loading.controller.signal }, readImage);
           loading.controller.signal.throwIfAborted();
           loading.url = URL.createObjectURL(blob);
+          touch(assetId, loading);
           return loading.url;
         })();
       }
@@ -153,7 +183,7 @@ export function createPhoneMediaAdapter() {
     },
     async delete(assetId, { signal } = {}) {
       validAsset(assetId);
-      await (await request('/media/assets/' + assetId, { method: 'DELETE', signal })).json();
+      await request('/media/assets/' + assetId, { method: 'DELETE', signal });
       if (entries.has(assetId)) evict(assetId, entries.get(assetId));
     },
     dispose() {
