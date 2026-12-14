@@ -248,6 +248,7 @@ export function normalizePhoneRecord(kind, value) {
       likes: array(value.likes ?? [], id, socialInteractionMax),
       comments: array(value.comments ?? [], comment, socialInteractionMax), ...postDetails(platform, value),
       ...(value.batchId && { batchId: id(value.batchId) }),
+      ...(value.publishedAt != null && { publishedAt: time(value.publishedAt) }),
       ...(value.commentCount != null && { commentCount: time(value.commentCount) }),
       ...(value.likeCount != null && { likeCount: time(value.likeCount) }) };
   }

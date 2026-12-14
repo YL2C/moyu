@@ -1,4 +1,5 @@
-import { settingSection, skinPhoneControls } from './phone-controls.js';
+import { createPhoneActions } from './phone-actions.js';
+import { settingError, settingSection, skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { renderPhoneConnectionSettings } from './connection-settings.js';
@@ -92,6 +93,11 @@ export function renderPhoneShell(container, { adapters, spaceId, hostStoryId, ti
       el('button', { type: 'button', 'aria-label': '返回手机桌面', class: 'app-back-btn', onclick: renderHome }, phoneIcon('back')),
       el('h1', {}, label)));
     const body = el('div', { class: 'moyu-phone-panel-body app-body yzp-settings-body' });
+    const actions = createPhoneActions(view, life, 'phone-social-feedback');
+    view.querySelector('header').append(actions.banner);
+    body.addEventListener('click', event => {
+      if (event.target.closest('button')) actions.feedback('');
+    }, { capture: true, signal: life });
     view.append(body);
     screen.replaceChildren(view);
     try {
@@ -116,7 +122,7 @@ export function renderPhoneShell(container, { adapters, spaceId, hostStoryId, ti
       if (space && !life.aborted) renderCommunitySettings(community, { storage, space, life });
       skinPhoneControls(body);
     }
-    catch (error) { if (!life.aborted) body.textContent = error.message; }
+    catch (error) { if (!life.aborted) actions.feedback(error.message, true); }
   }
 
   renderHome();
@@ -156,7 +162,7 @@ function renderCommunitySettings(panel, { storage, space, life }) {
       await storage.updateSpace(space.id, { prefs: { communityRefreshCounts } });
       status.textContent = '已保存刷新条数';
     } catch (error) {
-      if (!life.aborted) status.textContent = error.message;
+      if (!life.aborted) settingError(status, error);
     } finally { submit.disabled = false; }
   } }, ...Object.values(fields).map(({ name, field }) => el('label', {}, el('span', {}, name + '刷新条数'), field)), submit, status));
 }

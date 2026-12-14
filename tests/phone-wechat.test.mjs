@@ -234,6 +234,23 @@ test('没有其他可见联系人时才返回无人联系，且完全不请求�
   assert.equal((await storage.list('thread', { spaceId })).items.length, 0);
 });
 
+test('主动来信与正常回复保留超过 300 字的正文，兼容 messages 和 content', async t => {
+  const env = await setup(t, 'long-bubbles');
+  const { storage, space, spaceId } = env;
+  const body = '写给你的长消息。'.repeat(45);
+  const api = { generateText: async () => ({ text: JSON.stringify({ messages: [
+    { text: ' ', content: body, senderId: 'one' }, { text: '晚安', senderId: 'one' },
+  ] }) }) };
+  const adapters = { ...env, api };
+  const [first] = await triggerProactiveCheck({ adapters, space });
+  assert.equal(first.text, body);
+  const thread = await storage.ensurePrivateThread(spaceId, 'one');
+  const reference = makeOutgoing({ space, thread, body: '在吗' });
+  await storage.appendMessage(reference);
+  const [reply] = await generateChatReply({ adapters, space, thread, reference });
+  assert.equal((await storage.read('message', spaceId, reply.id)).text, body);
+});
+
 test('主动来信失败、取消或事务冲突均不创建空会话', async t => {
   const env = await setup(t, 'proactive-failure');
   const { storage, space, spaceId } = env;

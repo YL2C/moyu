@@ -1,4 +1,5 @@
 import { el } from '../util.js';
+import { settingError } from './phone-controls.js';
 import { phoneImageApps, automaticImages } from './model.js';
 
 const defaults = { siliconflow: 'https://api.siliconflow.cn/v1', openai: 'https://api.openai.com/v1' };
@@ -48,7 +49,7 @@ export async function renderImageSettings(root, { images, storage, spaceId, sign
         const message = await action();
         if (!signal.aborted) status.textContent = message;
       } catch (error) {
-        if (!signal.aborted) status.textContent = error.message;
+        if (!signal.aborted) settingError(status, error);
       } finally { node.disabled = saving = false; }
     } }, name);
   }

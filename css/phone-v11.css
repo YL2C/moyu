@@ -920,8 +920,25 @@ padding:22px;color:#999
 .moyu-phone-root .toggle-switch input:focus-visible + .toggle-slider { outline: 2px solid #005b92; outline-offset: 2px; }
 .moyu-phone-root .phone-refresh-button { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; }
 .moyu-phone-root .phone-refresh-button svg { width: 15px; height: 15px; flex-shrink: 0; }
-.moyu-phone-root :is(.weibo-nav-right,.rn-app-right) { width: auto; }
-.moyu-phone-root .moments-header-style .wechat-header-right { width: auto; }
+/* Keep the title on the screen axis even when only one side has actions. */
+.moyu-phone-root :is(.weibo-nav-bar,.rn-app-bar,.moments-header-style),
+.moyu-phone-root .settings-app .app-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(calc(100% - 156px)) minmax(0, 1fr);
+}
+.moyu-phone-root :is(.weibo-nav-title,.rn-app-title) {
+  max-width: 100%;
+  min-width: 0;
+  text-align: center;
+}
+.moyu-phone-root :is(.weibo-nav-right,.rn-app-right),
+.moyu-phone-root .moments-header-style .wechat-header-right {
+  justify-self: end;
+  width: auto;
+  padding-top: 0;
+  white-space: nowrap;
+}
+.moyu-phone-root .settings-app .app-back-btn { justify-self: start; }
 .moyu-phone-root .phone-feedback {
   position: sticky;
   top: 44px;
@@ -933,6 +950,7 @@ padding:22px;color:#999
   justify-content: space-between;
 }
 .moyu-phone-root .wechat-app .phone-feedback { top: 0; }
+.moyu-phone-root .settings-app .app-header .phone-feedback { position: absolute; inset: 100% 0 auto; }
 .moyu-phone-root .phone-feedback-close {
   margin-left: auto;
   background: transparent;

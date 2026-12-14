@@ -1,4 +1,5 @@
 import { el } from '../util.js';
+import { settingError } from './phone-controls.js';
 
 export async function renderPhoneConnectionSettings(root, { api, storage, spaceId, signal }) {
   const [options, resolved] = await Promise.all([api.listConnections(), api.resolveConnection({ spaceId })]);
@@ -32,8 +33,7 @@ export async function renderPhoneConnectionSettings(root, { api, storage, spaceI
     field.disabled = save.disabled = true;
     try {
       if (selected && !(await api.listConnections()).some(option => option.id === selected)) {
-        status.textContent = '所选线路已不可用，请重新选择';
-        return;
+        throw new Error('所选线路已不可用，请重新选择');
       }
       signal.throwIfAborted();
       await storage.updateSpace(spaceId, { apiConnection: selected
@@ -41,7 +41,7 @@ export async function renderPhoneConnectionSettings(root, { api, storage, spaceI
       const current = await api.resolveConnection({ spaceId });
       if (!signal.aborted) showEffective(current);
     } catch (error) {
-      if (!signal.aborted) status.textContent = error.message || '保存线路失败';
+      if (!signal.aborted) settingError(status, error);
     } finally {
       field.disabled = false;
       save.disabled = !canSave();

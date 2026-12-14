@@ -19,7 +19,7 @@ export function renderWeiboPost(post, ui, { detail = false, source = ui.source(p
         el('div', { class: 'weibo-post-blogger' }, ui.authorName(post),
           post.actor?.title && el('span', { class: 'weibo-post-type' }, post.actor.title),
           post.verified && el('span', { class: 'weibo-post-type', title: '虚构角色认证', 'aria-label': '认证' }, phoneIcon('verify'))),
-        el('time', { class: 'weibo-post-time-device' }, formatTime(post.createdAt, { date: true }))),
+        el('time', { class: 'weibo-post-time-device' }, formatTime(post.publishedAt ?? post.createdAt, { date: true }))),
       !detail && textButton('打开微博', () => ui.openPost(post.id), 'weibo-open-post')),
     el('div', { class: 'weibo-post-content' }, post.text),
     topics.length > 0 && el('div', { class: 'weibo-post-topics' }, ...topics.map(topic =>

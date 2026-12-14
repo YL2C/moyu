@@ -368,7 +368,9 @@ export function createPhoneStorageAdapter({ context }) {
             collectCount: Math.max(0, current.collectCount + (collect ? 1 : -1)),
           };
         }
-        const updated = normalizePhoneRecord('post', { ...current, likes, comments, ...collection });
+        const updated = normalizePhoneRecord('post', { ...current, likes, comments, ...collection,
+          ...(comments !== current.comments && current.commentCount != null &&
+            { commentCount: Math.max(current.commentCount, current.comments.length) + 1 }) });
         return { values: { [key]: updated }, result: updated };
       });
     },

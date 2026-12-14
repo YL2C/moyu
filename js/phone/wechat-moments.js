@@ -34,15 +34,17 @@ function postView(post, env) {
     event.preventDefault();
     void run(async () => {
       if (!input.value.trim()) throw new Error('请输入评论');
-      await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId,
+      const updated = await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId,
         comment: { id: crypto.randomUUID(), text: input.value.trim(), replyToId, createdAt: Date.now() } });
+      env.updateMoment(updated);
       await history.refresh();
     });
   });
   const liked = post.likes.includes(identityId);
   const menu = el('div', { class: 'action-popup', hidden: true },
     textButton(liked ? '取消点赞' : '点赞', () => void run(async () => {
-      await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId, like: !liked });
+      const updated = await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId, like: !liked });
+      env.updateMoment(updated);
       await history.refresh();
     }), 'action-popup-btn'),
     textButton('评论', () => { menu.hidden = true; activate(); }, 'action-popup-btn'),
@@ -72,7 +74,7 @@ function postView(post, env) {
           ref: { kind: 'post', spaceId: post.spaceId, id: post.id, platform: post.platform, createdAt: post.createdAt, index },
         }))),
       post.location && el('div', { class: 'moments-location' }, post.location),
-      el('div', { class: 'moment-footer' }, el('time', { class: 'moment-time' }, formatTime(post.createdAt, { date: true })),
+      el('div', { class: 'moment-footer' }, el('time', { class: 'moment-time' }, formatTime(post.publishedAt ?? post.createdAt, { date: true })),
         post.visibility !== 'all' && el('span', { class: 'moment-time' }, post.visibility === 'private' ? '仅自己可见' : '部分可见'),
         el('div', { class: 'wechat-moment-actions' }, menu,
           iconButton('more', '动态操作', () => { menu.hidden = !menu.hidden; }, 'moment-action-btn'))),
@@ -83,7 +85,7 @@ export async function renderMoments(env, route) {
   const { adapters, space, names, signal, history, run } = env;
   const query = { spaceId: space.id, reverse: true, limit: 20 };
   const page = await adapters.storage.list('post', query, signal);
-  const all = [...new Map([...page.items, ...(route.older || [])].map(item => [item.id, item])).values()]
+  const all = [...new Map([...(route.older || []), ...page.items].map(item => [item.id, item])).values()]
     .sort((a, b) => b.createdAt - a.createdAt || (encodeURIComponent(a.id) > encodeURIComponent(b.id) ? -1 : 1));
   const rows = all.filter(post => post.platform === 'moments' && visibleTo(post, space.phoneIdentityId));
   const cursor = route.older ? route.cursor : page.nextCursor;
@@ -156,7 +158,8 @@ export async function renderMomentRole(env, id) {
     el('button', { type: 'button', class: 'wechat-primary', 'data-ai-action': 'moments-role',
       onclick: () => run(async signal => {
         const sent = await triggerMomentsReaction({ adapters, space, post, action: action.value, contactId: people.value, signal });
-        if (sent?.id) env.highlightMoment(sent.id);
+        if (sent?.id && post) env.updateMoment(sent);
+        else if (sent?.id) env.highlightMoment(sent.id);
         await history.back();
         status(sent ? '角色已互动' : '角色没有互动');
       }, { action: 'moments-role' }) }, aiLabel('触发角色互动')));

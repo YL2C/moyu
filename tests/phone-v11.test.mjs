@@ -65,8 +65,8 @@ test('JSON 容错处理围栏与解释，非法核心结构不能从子对象挽
   assert.equal(parsed.posts[1].actor.nickname, '港口报摊');
   assert.equal(parsed.posts[1].media[0].assetId, undefined);
   assert.equal(parsed.posts[2].actor.verified, false);
-  example.posts[1].comments[0].author = 'unknown';
-  assert.equal(parse(example).posts[1].comments[0].actor.nickname, '匿名用户');
+  example.posts[1].comments[0].author = '路过的海鸥';
+  assert.equal(parse(example).posts[1].comments[0].actor.nickname, '路过的海鸥');
   assert.throws(() => parse([]), /缺少社区对象/);
   assert.throws(() => parse({}), /缺少帖子列表/);
   assert.throws(() => parse({ posts: [null, { text: ' ' }, { images: ['https://cdn.invalid/image'] }] }), /没有有效内容/);
@@ -236,6 +236,7 @@ test('三端按实际条数提高线上输出参数，并发送短篇幅要求',
       assert.equal(request.max_tokens, tokens[i]);
       const prompt = request.messages[0].content;
       assert.ok(prompt.includes('恰好有 ' + count + ' 条') && prompt.includes('每条正文 40–' + body + ' 字'));
+      assert.match(prompt, /路人帖子和每条路人评论.*actor.nickname.*禁止使用“匿名用户”/);
       assert.match(prompt, /每条初始评论 10–30 字/);
       assert.match(prompt, /配图描述 description 20–40 字/);
       assert.match(prompt, /禁止 Markdown 代码围栏/);
@@ -305,6 +306,43 @@ test('完整 stop 响应中的无效作者、名字和备注及可选字段偏�
   await restoreVaultRecords(await captureVaultRecords(), 'all');
   const restored = (await storage.list('post', { spaceId: space.id })).items.find(row => row.platform === 'moments' && row.actor?.nickname === '盐灯摊主');
   assert.equal(restored.comments[2].actor.nickname, '沿岸旅客');
+});
+
+test('三端路人多种网名字段、回复关系和时间经过真实落盘和 Vault 往返保留', async t => {
+  const { storage, space, context } = await fixture(t, 'nicknames');
+  const fields = [
+    { authorName: '沿岸旅客' }, { author: '小渔船' }, { nickname: '港口阿叔' }, { name: '骑行社' },
+    { userName: '流浪小熊' }, { displayName: '盐味柠檬' }, { author: { id: 'bad', nickname: '舟舟' } },
+    { actor: { name: '落日' } }, { user: { nickname: '追风' } }, { authorName: '匿名用户', nickname: '听雨' },
+    { author: { name: '云朵' } }, { authorName: ' ', actor: { nickname: '小王' } }, {},
+  ];
+  const expected = ['沿岸旅客', '小渔船', '港口阿叔', '骑行社', '流浪小熊', '盐味柠檬', '舟舟', '落日', '追风', '听雨', '云朵', '小王', '匿名用户'];
+  const comments = fields.map((field, index) => ({ authorId: 'npc_99', ...field, id: index, content: '评论' + index,
+    replyToId: index ? '0' : null, timestamp: '1700000000' }));
+  const payload = { posts: [{ authorId: 'npc_77', author: { nickname: '外地人' }, text: ' ', body: '去赶海',
+    topics: [], tags: [{ name: '#灯塔#' }], createdAt: '2023-11-14T22:13:20Z', comments, commentCount: 100 }] };
+  const api = { generateText: async () => ({ text: JSON.stringify(payload) }) };
+  for (const platform of ['weibo', 'rednote', 'moments']) {
+    const { posts: [post] } = await refreshCommunity({ adapters: { storage, context, api }, space, platform, signal: noAbort() });
+    assert.equal(post.author, null);
+    assert.equal(post.actor.nickname, '外地人');
+    assert.equal(post.text, '去赶海');
+    assert.equal(post.publishedAt, 1700000000000);
+    assert.notEqual(post.createdAt, post.publishedAt);
+    if (platform !== 'moments') assert.deepEqual(post.topics ?? post.tags, ['灯塔']);
+    const action = { author: space.phoneIdentityId, comment: { id: 'local', text: '来啦', createdAt: Date.now() } };
+    await storage.interactWithPost(post, action);
+    await storage.interactWithPost(post, action);
+  }
+  await restoreVaultRecords(await captureVaultRecords(), 'all');
+  const { items } = await storage.list('post', { spaceId: space.id });
+  assert.equal(items.length, 3);
+  for (const post of items) {
+    assert.equal(post.commentCount, 101);
+    assert.equal(post.comments[0].createdAt, 1700000000000);
+    assert.deepEqual(post.comments.slice(0, -1).map(c => c.actor.nickname), expected);
+    assert.ok(post.comments.slice(1, -1).every(c => c.replyToId === post.comments[0].id));
+  }
 });
 
 test('热搜与旧双井号帖子统一匹配，缺少关联和热搜重复时仍保留有效帖子', () => {

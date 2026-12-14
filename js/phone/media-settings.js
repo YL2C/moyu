@@ -1,4 +1,5 @@
 import { el } from '../util.js';
+import { settingError } from './phone-controls.js';
 
 export async function renderMediaSettings(root, { media, storage, spaceId, signal, onWallpaper }) {
   const config = await media.getSettings();
@@ -20,7 +21,7 @@ export async function renderMediaSettings(root, { media, storage, spaceId, signa
       const message = await operation();
       if (!signal.aborted) status.textContent = message;
     } catch (error) {
-      if (!signal.aborted) status.textContent = error?.message || '操作失败';
+      if (!signal.aborted) settingError(status, error);
     } finally { button.disabled = false; busy = false; }
   };
   root.append(

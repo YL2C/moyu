@@ -1,6 +1,12 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 
+export function settingError(status, error) {
+  const message = error?.message || '操作失败';
+  status.textContent = message;
+  status.dispatchEvent(new CustomEvent('phone:action-error', { bubbles: true, detail: message }));
+}
+
 export function settingSection(title) {
   return el('section', { class: 'setting-section' }, title && el('h2', { class: 'setting-section-title' }, title));
 }

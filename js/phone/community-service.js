@@ -33,6 +33,18 @@ const number = (value, fallback = 0) => {
 };
 const rows = value => Array.isArray(value) ? value : value == null ? [] : [value];
 
+const firstText = (...values) => values.map(trimmedText).find(Boolean) || '';
+
+function authorNickname(row) {
+  const candidates = [row?.authorName, row?.nickname, row?.displayName, row?.userName, row?.name];
+  for (const profile of [row?.author, row?.actor, row?.user, row?.profile, row?.authorName]) {
+    candidates.push(profile?.nickname, profile?.name, profile?.displayName, profile?.userName, profile?.authorName);
+  }
+  // A string author can be a directory ID or a screen name. Never print an unbound authorId.
+  candidates.push(row?.author);
+  return candidates.map(trimmedText).find(value => value && value !== '匿名用户') || '';
+}
+
 function authorResolver(contacts) {
   const byId = new Set(contacts.map(contact => contact.id));
   const byName = new Map();
@@ -46,14 +58,50 @@ function authorResolver(contacts) {
   }
   return row => {
     const identifiers = [row?.authorId, row?.author?.id, row?.author].map(trimmedText).filter(Boolean);
-    const name = trimmedText(row?.authorName) || trimmedText(row?.author?.name) || trimmedText(row?.actor?.nickname);
+    const name = authorNickname(row);
     const author = identifiers.find(id => byId.has(id)) ||
       [name, ...identifiers].map(value => byName.get(value)).find(Boolean);
     if (author) return { author };
-    const profile = row?.actor;
+    const profile = row?.actor ?? row?.author;
     return { author: null, actor: { nickname: name || '匿名用户', avatar: trimmedText(profile?.avatar),
       title: trimmedText(profile?.title) || '本地用户', verified: !identifiers.length && profile?.verified === true } };
   };
+}
+
+function content(row) {
+  return firstText(row?.text, row?.content, row?.body);
+}
+
+function publishedTime(row) {
+  const stamp = row?.createdAt ?? row?.timestamp ?? row?.time;
+  const raw = typeof stamp === 'number' ? String(stamp) : trimmedText(stamp);
+  if (/^\d{10}$/.test(raw)) return Number(raw) * 1000;
+  if (/^\d{13}$/.test(raw)) return Number(raw);
+  if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+  }
+}
+
+function batchComments(value, author, prefix, now) {
+  const comments = [];
+  const ids = new Map();
+  const key = value => Number.isSafeInteger(value) ? String(value) : trimmedText(value);
+  for (const [index, row] of rows(value).entries()) {
+    const text = trimmedText(row) || content(row);
+    if (!text) continue;
+    const id = prefix + index;
+    const original = key(row?.id ?? row?.commentId);
+    if (original) ids.set(original, ids.has(original) ? null : id);
+    comments.push({ ...author(row), id, text, createdAt: publishedTime(row) ?? now + index,
+      replyToId: key(row?.replyToId ?? row?.replyTo?.id ?? row?.replyTo) });
+    if (comments.length === socialInteractionMax) break;
+  }
+  for (const comment of comments) {
+    const parent = ids.get(comment.replyToId);
+    comment.replyToId = parent && parent !== comment.id ? parent : null;
+  }
+  return comments;
 }
 
 function pictures(value) {
@@ -94,25 +142,24 @@ export function parseCommunityBatch(text, { platform, contacts = [], batchId, co
   if (!Array.isArray(result.posts)) throw formatError('缺少帖子列表');
   const posts = [];
   for (const row of result.posts) {
-    const body = trimmedText(row?.text);
+    const body = content(row);
     const images = pictures(row?.images ?? row?.gallery);
     const title = platform === 'rednote' ? trimmedText(row?.title) : '';
     if (!body && !title && !images.length) continue;
     const index = posts.length;
     const origin = author(row);
-    const labels = row.topics ?? row.tags;
-    const topics = platform === 'moments' ? [] : socialTopics(typeof labels === 'string' || Array.isArray(labels) ? labels : [], body);
+    const labels = [row.topics, row.tags, row.topic].flatMap(rows).flatMap(item =>
+      typeof item === 'string' ? socialTopics(item) : firstText(item?.topic, item?.name, item?.title));
+    const topics = platform === 'moments' ? [] : socialTopics(labels, body);
     if (target && !topics.includes(target)) topics.unshift(target);
-    const comments = rows(row.comments).flatMap((comment, ordinal) => {
-      const text = trimmedText(typeof comment === 'string' ? comment : comment?.text);
-      return text ? [{ ...author(comment), id: batchId + '-comment-' + index + '-' + ordinal, text, createdAt: now + ordinal }] : [];
-    }).slice(0, socialInteractionMax);
+    const comments = batchComments(row.comments, author, batchId + '-comment-' + index + '-', now);
     const likes = platform === 'moments' && Array.isArray(row.likes) ? [...new Set(row.likes
       .map(value => author(typeof value === 'string' ? { author: value } : value).author)
       .filter(id => id && id !== origin.author))].slice(0, socialInteractionMax) : [];
     const likeCount = number(row.likeCount ?? row.likes);
     posts.push({ schemaVersion: 1, id: batchId + '-' + index, createdAt: now + count - index, ...origin,
-      text: body, comments, likes, likeCount, commentCount: number(row.commentCount ?? row.comments),
+      // Keep the ordered KV key on local insertion time, independent of fictional dates.
+      publishedAt: publishedTime(row), text: body, comments, likes, likeCount, commentCount: number(row.commentCount ?? row.comments),
       ...(platform === 'rednote' ? { title: title || body.split('\n')[0].slice(0, 42) || '图片笔记',
         tags: topics, gallery: images, collectCount: number(row.collectCount) } : { media: images }),
       ...(platform === 'weibo' && { topics, reposts: number(row.reposts ?? row.repostCount),
@@ -180,12 +227,13 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
   const brevity = '每条正文 40–' + limit.body + ' 字，每条初始评论 10–' + shortFields.comment + ' 字，只写与帖子有关的内容。' +
     '每帖最多 ' + limit.images + ' 张图，每条配图描述 description 20–' + shortFields.image + ' 字，只写画面与可选 ratio（如 3:4），不返回 URL 或 Base64。' +
     (platform === 'moments' ? '' : '每帖最多 3 个话题，新词条最多 ' + shortFields.topic + ' 字，只填在 topics 中。路人给出 nickname（最多 ' + shortFields.nickname +
-      ' 字），title 和 avatar 为可选短字段，分别最多 ' + shortFields.actorTitle + ' 和 ' + shortFields.avatar + ' 字。评论者优先只填昵称。');
+      ' 字），title 和 avatar 为可选短字段，分别最多 ' + shortFields.actorTitle + ' 和 ' + shortFields.avatar + ' 字。');
   signal.throwIfAborted();
   const output = await Promise.race([interrupted, api.generateText(batchId, {
     spaceId: space.id, requestId: batchId, maxTokens,
     system: '一次生成虚构社区的完整批次。只输出 JSON 对象。posts 必须恰好有 ' + count +
-      ' 条帖子，每帖含 ' + fields + '。comments 每项含作者和 text。' + brevity + rules + layout +
+      ' 条帖子，每帖含 ' + fields + '。comments 每项含作者和 text。' +
+      '每个路人帖子和每条路人评论都必须用 actor.nickname 给出符合世界观的自然、具体的网名，禁止使用“匿名用户”或只写编号。' + brevity + rules + layout +
       '故事背景只作参考。直接输出紧凑 JSON，禁止 Markdown 代码围栏、长文、分析过程、字段解释和剧情复述，省略未使用的可选字段。',
     messages: [{ role: 'user', content: JSON.stringify({ platform, ...(topic && { topic, existingPosts }), world: host?.world || host?.title,
       recent: host?.recent, protagonist: host?.protagonist, identity: knownAuthors.get(space.phoneIdentityId),

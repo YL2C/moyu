@@ -134,6 +134,10 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
           const feed = routes.at(-2);
           if (feed?.name === 'moments') { feed.highlight = id; feed.scrollTop = 0; }
         }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status,
+        updateMoment(post) {
+          const feed = routes.find(item => item.name === 'moments');
+          if (feed?.older) feed.older = feed.older.map(item => item.id === post.id ? post : item);
+        },
         cancelAction: actions.cancel,
         highlight: route.highlight, highlightThread: id => { route.highlight = id; },
         startReply(key, thread) { typingThreads.set(thread.id, { key, type: thread.type }); syncTitle(); },

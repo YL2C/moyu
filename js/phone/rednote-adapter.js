@@ -72,7 +72,7 @@ function commentSection(post, ui) {
       ui.authorAvatar(row, 'soc-avatar'),
       el('div', { class: 'rn-comment-main' },
         el('div', { class: 'rn-comment-name' }, ui.authorName(row),
-          (row.author !== null ? row.author === post.author : row.actor?.nickname === post.actor?.nickname) && el('span', { class: 'rn-author' }, '作者')),
+          (row.author !== null ? row.author === post.author : row.actor?.nickname !== '匿名用户' && row.actor?.nickname === post.actor?.nickname) && el('span', { class: 'rn-author' }, '作者')),
         el('div', { class: 'rn-comment-body' },
           nested && parent && el('span', { class: 'rn-reply-to' }, '回复 ' + ui.authorName(parent) + '：'), row.text),
         el('div', { class: 'rn-comment-meta' }, el('time', {}, formatTime(row.createdAt, { date: true })),
@@ -80,7 +80,7 @@ function commentSection(post, ui) {
         !nested && el('div', { class: 'rn-reply-list' }, ...(replies.get(row.id) || []).map(row => render(row, true)))));
   }
   return el('section', { class: 'rn-comments social-comment-scroll' },
-    el('div', { class: 'rn-comments-title' }, '共 ' + post.comments.length + ' 条评论'),
+    el('div', { class: 'rn-comments-title' }, '共 ' + Math.max(post.commentCount ?? 0, post.comments.length) + ' 条评论'),
     textButton('说点什么…', () => ui.focusComment(), 'rn-entry'), ui.commentForm, ...roots.map(row => render(row)));
 }
 
@@ -114,7 +114,7 @@ export const RednoteAdapter = {
         el('p', { class: 'rn-text' }, post.text),
         post.tags.length > 0 && el('div', { class: 'rn-tags' }, ...post.tags.map(tag =>
           textButton('#' + tag, () => ui.openTopic(tag), 'rn-tag'))),
-        el('time', { class: 'rn-meta' }, formatTime(post.createdAt, { date: true }))),
+        el('time', { class: 'rn-meta' }, formatTime(post.publishedAt ?? post.createdAt, { date: true }))),
       commentSection(post, ui),
       el('footer', { class: 'rn-toolbar' },
         tool('comment', '写评论', '说点什么…', () => ui.focusComment()),

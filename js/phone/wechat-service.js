@@ -43,9 +43,13 @@ export function makeOutgoing({ space, thread, body, replyToId, media = [], type 
 }
 
 const responseType = '按角色口吻回答。identity 是当前手机身份和本轮用户。relationMode 为 stranger 的角色把用户当作初遇的路人，不把宿主剧情或旧关系当作自己知道的事实。用自然口语连发短气泡，通常 2–4 条，一条只说一两句；群聊允许多人自然接话。仅返回 JSON 数组，1–4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
+function messageText(row) {
+  const value = [row?.text, row?.content, row?.body].find(item => typeof item === 'string' && item.trim());
+  return clipped(value, 24000);
+}
 function incoming(space, threadId, output, contacts, history, reference, kind, serial) {
   const type = ['image', 'voice', 'packet', 'transfer'].includes(output.type) ? output.type : 'text';
-  const text = clipped(output.text);
+  const text = messageText(output);
   const description = clipped(output.description, 300);
   const sender = contacts.find(contact => contact.id === output.senderId);
   if (!sender || !text && !(type === 'image' && description)) return null;
@@ -88,11 +92,11 @@ export async function generateChatReply({ adapters, space, thread, reference, af
     { id: reference.id + '-' + afterReplyAt, createdAt: afterReplyAt };
   let rows;
   try {
-    const parsed = json(response.text);
+    const output = json(response.text);
+    const parsed = output?.messages ?? output;
     if (!Array.isArray(parsed) || !parsed.length || parsed.length > 4) throw formatError('需要 1–4 条微信消息');
     rows = parsed.map((item, index) => {
       if (!contacts.some(contact => contact.id === item?.senderId)) throw formatError('微信发信人不属于当前会话');
-      if (typeof item.text === 'string' && item.text.trim().length > 300) throw formatError('单条微信消息太长，请改用短气泡');
       const row = incoming(space, thread.id, item, contacts, history, anchor, 'reply', index);
       if (!row) throw formatError('微信消息缺少内容');
       return row;
@@ -148,8 +152,8 @@ export async function triggerProactiveCheck({ adapters, space, signal, triggerId
     throw formatError('主动来信需要 2–4 条短消息');
   const reference = { id: triggerId, createdAt: now ?? Date.now(), anchorNodeId: host?.nodeId };
   const rows = output.messages.map((message, index) => {
-    const text = typeof message?.text === 'string' ? message.text.trim() : '';
-    if (!text || text.length > 300) throw formatError('主动来信每条必须有正文，且不超过 300 字');
+    const text = messageText(message);
+    if (!text) throw formatError('主动来信每条必须有正文');
     return incoming(latest, null, { text, senderId: sender.id }, [sender], [], reference, 'proactive', index);
   });
   return storage.appendProactiveMessages(space.id, space.phoneIdentityId, sender.id, rows, signal);
@@ -181,11 +185,10 @@ export async function triggerMomentsReaction({ adapters, space, post, contactId,
     return storage.put('post', { schemaVersion: 1, id, spaceId: space.id, author: contact.id,
       platform: 'moments', text, media: description ? [mediaHint(description)] : [], createdAt: Date.now() });
   } else if (post && (action === 'like' && result.like === true || action === 'comment' && text)) {
-    await storage.interactWithPost(post, { author: contact.id, like: action === 'like' ? true : undefined,
+    return storage.interactWithPost(post, { author: contact.id, like: action === 'like' ? true : undefined,
       comment: action === 'comment' ? { id, text, createdAt: Date.now() } : undefined });
   } else if (action === 'like' && result.like === false) return false;
   else throw formatError('缺少角色互动内容');
-  return true;
 }
 
 export async function syncSelection({ context, host, kind, rows, text, id = stamp() }) {

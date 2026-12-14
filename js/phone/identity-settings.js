@@ -1,4 +1,4 @@
-import { skinPhoneControls } from './phone-controls.js';
+import { settingError, skinPhoneControls } from './phone-controls.js';
 import { isHiddenHostContact } from './model.js';
 import { el } from '../util.js';
 import { allDirectoryRows, byId, editInput, labelField, textButton } from './wechat-dom.js';
@@ -11,7 +11,7 @@ function actions(status, signal) {
     busy = true;
     status.textContent = '';
     try { await operation(); }
-    catch (error) { if (!signal.aborted) status.textContent = error.message; }
+    catch (error) { if (!signal.aborted) settingError(status, error); }
     finally { busy = false; }
   };
 }
