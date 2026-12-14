@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨游 Phone Step 3 浏览器验收</title>
+<style>iframe{width:min(100%,420px);height:700px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
+<pre id="report">正在验证微博、小红书和手机身份…</pre>
+<script type="module">
+import { db, phoneImageLocal, phoneMediaLocal } from '../js/db.js';
+import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
+import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
+
+if (!['127.0.0.1', 'localhost'].includes(location.hostname) || location.port !== '8976')
+  throw new Error('请在独立的本机 8976 端口运行');
+const report = document.querySelector('#report');
+const results = [];
+function check(condition, label) {
+  if (!condition) throw new Error(label);
+  results.push(label);
+  report.textContent = results.join('\n');
+}
+async function until(fn, label) {
+  for (let i = 0; i < 350; i++) {
+    const value = await fn();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('等待超时 ' + label);
+}
+const storyId = 'phone-social-story';
+const sourceId = 'phone-social-source';
+const mediaToken = 'm'.repeat(40);
+const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ9kAAAAASUVORK5CYII='),
+  char => char.charCodeAt(0));
+const imageCalls = [];
+const textCalls = [];
+const storage = createPhoneStorageAdapter({ context: createPhoneContextAdapter() });
+
+try {
+  for (const [id, title, person] of [[storyId, '本世界', '阿真'], [sourceId, '另一世界', '异乡人']]) {
+    await db.put('stories', { id, title, protagonist: { name: person, note: '待人有礼' },
+      headId: id + '-head', connectionId: 'social-fixture', cards: [{ id: 'role', name: '远方商人', base: '码头出入' }] });
+    await db.put('nodes', { id: id + '-head', storyId: id, role: 'assistant', status: 'done', text: '看海。' });
+  }
+  await db.put('connections', { id: 'social-fixture', name: '宿主线路', model: 'chosen-fixture',
+    apiKey: 'fixture-text-key', format: 'openai', baseUrl: 'https://text.social.test/v1', stream: false });
+  await phoneMediaLocal.put({ url: 'https://media.social.test', token: mediaToken });
+  await phoneImageLocal.put({ provider: 'openai', baseUrl: 'https://image.social.test/v1', model: 'gpt-image-1', apiKey: 'fixture-image-key' });
+  const spaceId = await storage.warmSpace({ hostStoryId: storyId });
+  const original = storage.getSpace(spaceId).phoneIdentityId;
+  await storage.put('contact', { schemaVersion: 1, id: 'fixture-role', spaceId, sourceType: 'custom', displayName: '林友' });
+  const oldThread = await storage.ensurePrivateThread(spaceId, 'fixture-role');
+  await storage.appendMessage({ schemaVersion: 1, id: 'history', spaceId, threadId: oldThread.id,
+    senderId: 'fixture-role', type: 'text', text: '原身份的会话', status: 'done', direction: 'incoming', origin: 'reply', createdAt: 5 });
+
+  const frame = document.createElement('iframe');
+  frame.src = '../index.html#/phone/' + storyId;
+  document.body.append(frame);
+  const w = await until(() => frame.contentWindow?.document.querySelector('.moyu-phone-app') && frame.contentWindow, 'Phone 桌面');
+  const d = w.document;
+  const nativeFetch = w.fetch.bind(w);
+  let imports = 0;
+  w.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url.startsWith('https://text.social.test/')) {
+      const request = JSON.parse(init.body);
+      const payload = JSON.parse(request.messages.at(-1).content);
+      textCalls.push({ model: request.model, platform: payload.platform });
+      const result = payload.action === 'comment' ? { text: '角色来留言' } : payload.platform === 'weibo'
+        ? { text: '角色微博说灯市', topics: ['角色灯市'], verified: true, hotRank: 1, images: ['微博生图描述'] }
+        : { title: '角色的多图笔记', text: '码头相见', topics: ['海港'], images: ['小红书图一', '小红书图二'] };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 12, completion_tokens: 8 } });
+    }
+    if (url.startsWith('https://image.social.test/')) {
+      const { prompt } = JSON.parse(init.body);
+      imageCalls.push(prompt);
+      return Response.json({ data: [{ url: 'https://signed.social.test/token=' + encodeURIComponent(prompt) }] });
+    }
+    if (url.startsWith('https://media.social.test/')) {
+      if (init.headers.Authorization !== 'Bearer ' + mediaToken) return Response.json({}, { status: 401 });
+      if (url.endsWith('/media/import')) {
+        const input = JSON.parse(init.body).url;
+        if (!input.startsWith('https://signed.social.test/token=')) return Response.json({}, { status: 400 });
+        return Response.json({ assetId: String(++imports).padStart(48, 'a'), mime: 'image/png', width: 1, height: 1 });
+      }
+      if (init.method === 'GET') return new Response(png, { headers: { 'Content-Type': 'image/png' } });
+    }
+    return nativeFetch(input, init);
+  };
+  const find = selector => d.querySelector(selector);
+  const field = name => find('[aria-label="' + name + '"]');
+  const set = (name, value) => {
+    const control = field(name);
+    control.value = value;
+    control.dispatchEvent(new w.Event('input', { bubbles: true }));
+    control.dispatchEvent(new w.Event('change', { bubbles: true }));
+  };
+  async function click(name, scope) {
+    (await until(() => [...(scope || d).querySelectorAll('button')].find(button => !button.closest('[hidden]') &&
+      !button.disabled && (button.getAttribute('aria-label') === name || button.textContent.trim() === name)), name)).click();
+  }
+  const social = name => until(() => find('[data-social-page="' + name + '"]'), '社交页面 ' + name);
+  const wechat = name => until(() => find('[data-wechat-page="' + name + '"]'), '微信页面 ' + name);
+  const idle = () => until(() => !find('article[aria-busy=true], section[aria-busy=true]'), '提交结束');
+  const home = () => click('返回手机桌面');
+  const topic = label => click(label, find('.weibo-hot-list'));
+  const activeView = () => find('.moyu-phone-screen');
+  async function socialHome(name) { await click(name); await social('feed'); }
+  function cards() { return [...d.querySelectorAll('.weibo-post')]; }
+  const weiboCard = text => until(() => cards().find(card => card.querySelector('.weibo-post-content')?.textContent === text), text);
+  const imageCard = text => until(() => [...d.querySelectorAll('.phone-image-card')].find(card =>
+    card.querySelector('.phone-image-description')?.textContent === text), text);
+  const swipeBack = async target => {
+    const left = find('.moyu-phone-root').getBoundingClientRect().left;
+    for (const [type, x] of [['pointerdown', 7], ['pointermove', 40], ['pointerup', 100]]) {
+      target.dispatchEvent(new w.PointerEvent(type, { pointerId: 12, pointerType: 'touch', isPrimary: true,
+        button: 0, clientX: left + x, clientY: 180, bubbles: true }));
+    }
+    await social('feed');
+  };
+
+  await socialHome('微博');
+  await click('发微博');
+  await social('publish');
+  set('正文', '灯会开门');
+  set('话题', '今日灯会');
+  await click('发布');
+  await social('feed');
+  await idle();
+  let post = await weiboCard('灯会开门');
+  await click('打开微博', post);
+  await social('post');
+  await click('点赞');
+  await until(() => field('取消点赞'), '微博点赞');
+  await idle();
+  await click('评论');
+  set('评论内容', '第一条微博评论');
+  await click('发送评论');
+  await until(() => find('.weibo-comment-thread').textContent.includes('第一条微博评论'), '微博评论');
+  await idle();
+  await click('转发');
+  await social('repost');
+  set('正文', '转给朋友');
+  await click('确认转发');
+  await social('post');
+  await idle();
+  check(field('转发').textContent === '1' && field('取消点赞').textContent === '1', '微博发布、转发计数、点赞和评论');
+  await click('微博返回');
+  await social('feed');
+  post = await weiboCard('转给朋友');
+  check(post.textContent.includes('灯会开门'), '转发卡展示原微博');
+  await click('热搜');
+  await topic('今日灯会');
+  await social('topic');
+  check(!!(await weiboCard('灯会开门')), '热搜话题进入同话题信息流');
+  await swipeBack(find('.phone-social-content'));
+  await idle();
+  await click('角色发帖');
+  await social('role');
+  await click('触发角色互动');
+  await social('feed');
+  await idle();
+  await click('推荐');
+  post = await weiboCard('角色微博说灯市');
+  check(!!post.querySelector('[aria-label="认证"]'), '角色微博保留认证与热搜字段');
+  await click('生成', await imageCard('微博生图描述'));
+  await until(() => post.querySelector('img[src^="blob:"]'), '微博出图');
+  check(imageCalls[0] === '微博生图描述', '微博占位卡完成生成与转存');
+
+  await home();
+  await socialHome('小红书');
+  await click('发布笔记');
+  await social('publish');
+  set('笔记标题', '自己写的笔记');
+  set('正文', '有风的码头');
+  set('标签', '海港');
+  await click('发布');
+  await social('feed');
+  await idle();
+  await click('角色发帖');
+  await social('role');
+  await click('触发角色互动');
+  await social('feed');
+  await idle();
+  check(w.getComputedStyle(find('.rn-feed-grid')).gridTemplateColumns.split(' ').length === 2, '小红书双列信息流');
+  await click('查看笔记 角色的多图笔记');
+  await social('post');
+  const article = find('.social-rednote');
+  check(article.querySelectorAll('.rn-slide').length === 2 && article.querySelector('.rn-owner').textContent === '林友' &&
+    article.querySelector('.rn-toolbar'), '授权小红书的作者栏、画廊与底栏结构');
+  await click('生成', await imageCard('小红书图一'));
+  await until(() => article.querySelector('.rn-slide img[src^="blob:"]'), '小红书出图');
+  const track = article.querySelector('.rn-track');
+  track.scrollLeft = track.clientWidth;
+  await until(() => article.querySelector('.rn-counter').textContent === '2/2', '横滑切换页码');
+  check(field('第 2 张图').getAttribute('aria-current') === 'true', '横向画廊同步页码点');
+  await click('第 1 张图');
+  await until(() => article.querySelector('.rn-counter').textContent === '1/2', '页码点切图');
+  await click('点赞', article);
+  await until(() => field('取消点赞'), '笔记点赞');
+  await idle();
+  await click('收藏笔记');
+  await until(() => field('取消收藏'), '笔记收藏');
+  await idle();
+  await click('写评论');
+  set('评论内容', '笔记评论');
+  await click('发送评论');
+  await until(() => find('.rn-comments').textContent.includes('笔记评论'), '笔记评论');
+  await idle();
+  await click('回复', find('.rn-comments'));
+  set('评论内容', '楼中楼回复');
+  await click('发送评论');
+  await until(() => find('.rn-reply')?.textContent.includes('楼中楼回复'), '楼中楼回复');
+  await idle();
+  check(!!field('取消收藏') && textCalls.every(row => row.model === 'chosen-fixture'), '收藏、点赞、楼中楼及角色调用沿用宿主线路');
+  await swipeBack(find('.phone-social-content'));
+  await until(() => field('查看笔记 角色的多图笔记')?.querySelector('img[src^="blob:"]'), '返回后笔记封面刷新');
+  check(true, '从笔记返回信息流显示新生成的封面');
+  await click('收藏');
+  await until(() => find('.rn-feed-tabs .active')?.textContent === '收藏', '收藏频道');
+  check(!!field('查看笔记 角色的多图笔记'), '收藏视图显示当前身份收藏');
+
+  await home();
+  await click('设置');
+  await until(() => field('手机身份'), '手机设置');
+  await click('全局联系人管理');
+  await click('添加跨世界联系人');
+  await until(() => field('来源故事'), '来源选择');
+  set('来源故事', sourceId);
+  await until(() => [...field('故事角色').options].some(option => option.value === 'protagonist'), '其他故事角色');
+  set('故事角色', 'protagonist');
+  check(field('关系模式').value === 'stranger', '全局跨世界表单可选主角且默认路人');
+  set('关系备注', '码头偶遇');
+  await click('保存联系人');
+  const foreign = await until(async () => (await storage.list('contact', { spaceId })).items.find(row => row.displayName === '异乡人'), '全局联系人保存');
+  check(foreign?.sourceStoryId === sourceId && foreign.sourceBinding.sourceEntityId === 'protagonist' && foreign.relationNote === '码头偶遇',
+    '跨世界联系人保存冻结来源与关系备注');
+  await db.delStory(sourceId);
+  await click('异乡人', find('.phone-identity-settings'));
+  await until(() => activeView().textContent.includes('来源故事或冻结节点已不可用'), '来源安全降级');
+  check(field('昵称').value === '异乡人', '来源移除后仍可管理联系人');
+
+  await home();
+  await click('设置');
+  await until(() => field('马甲名称'), '马甲设置');
+  set('马甲名称', '海风小号');
+  await click('创建并切换');
+  await until(() => find('.phone-identity-settings [role=status]').textContent.includes('海风小号'), '切换马甲');
+  const alias = (await storage.readSpace(spaceId)).phoneIdentityId;
+  await home();
+  await click('微信');
+  await wechat('chats');
+  check(!find('.chat-item') && (await storage.read('thread', spaceId, oldThread.id)).ownerIdentityId === original,
+    '切换马甲隐藏旧身份会话并保留归属');
+  await click('通讯录');
+  await wechat('contacts');
+  check(!![...d.querySelectorAll('.wechat-contacts button')].find(node => node.textContent.includes('添加跨世界联系人')), '微信通讯录也提供跨世界入口');
+  await click('林友', find('.wechat-contacts'));
+  await wechat('contact');
+  await click('发消息');
+  await wechat('chat');
+  const aliasChat = (await storage.list('thread', { spaceId })).items.find(thread => thread.ownerIdentityId === alias);
+  check(aliasChat?.id !== oldThread.id, '马甲为同一联系人创建独立会话');
+  await home();
+  await click('微信');
+  await wechat('chats');
+  await click('发现');
+  await wechat('discover');
+  await click('朋友圈');
+  await wechat('moments');
+  await click('发朋友圈');
+  await wechat('moment-compose');
+  set('朋友圈正文', '马甲的朋友圈');
+  await click('发表');
+  await wechat('moments');
+  await idle();
+
+  await home();
+  await socialHome('微博');
+  await click('发微博');
+  await social('publish');
+  set('正文', '马甲的微博');
+  await click('发布');
+  await social('feed');
+  await idle();
+  await click('我的');
+  check((await weiboCard('马甲的微博')).textContent.includes('海风小号'), '微博我的视图跟随马甲');
+  await home();
+  await socialHome('小红书');
+  await click('我的');
+  await until(() => find('.rn-feed-tabs .active')?.textContent === '我的', '小红书我的频道');
+  check(!field('查看笔记 自己写的笔记') && find('.rn-current-owner').textContent.includes('海风小号'), '小红书我的视图按身份隔离');
+  await click('发布笔记');
+  await social('publish');
+  set('笔记标题', '马甲笔记');
+  set('正文', '新的一天');
+  await click('发布');
+  await social('feed');
+  await idle();
+  const stored = (await storage.list('post', { spaceId })).items;
+  check(stored.some(post => post.platform === 'moments' && post.author === alias && post.text === '马甲的朋友圈') &&
+    stored.some(post => post.platform === 'rednote' && post.author === alias && post.title === '马甲笔记'),
+    '朋友圈与小红书发帖作者跟随当前身份');
+  const snapshot = await captureVaultRecords();
+  await restoreVaultRecords(snapshot, 'all');
+  const restored = (await storage.list('post', { spaceId })).items;
+  check(restored.some(post => post.platform === 'weibo' && post.media[0]?.assetId) &&
+    restored.some(post => post.platform === 'rednote' && post.gallery[0]?.assetId && post.comments[1]?.replyToId),
+    'Vault 全量恢复两端帖子、图片资产和评论关联');
+
+  await click('查看笔记 马甲笔记');
+  await social('post');
+  for (const theme of ['default', 'paper', 'patent']) {
+    d.documentElement.dataset.theme = theme;
+    check(w.getComputedStyle(find('.social-rednote')).backgroundColor === 'rgb(255, 255, 255)', '小红书皮肤隔离 ' + theme);
+  }
+  report.textContent = '通过：' + results.length + ' 项 Phone Step 3 浏览器验收\n' + results.join('\n');
+} catch (error) {
+  report.textContent = results.join('\n') + '\n失败：' + error.stack;
+} finally {
+  storage.dispose();
+}
+</script>

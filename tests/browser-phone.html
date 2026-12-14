@@ -116,8 +116,9 @@ try {
   active().querySelector('.moyu-phone-home').click();
   for (const name of ['微博', '小红书']) {
     button(name).click();
-    check(active().querySelector('.moyu-phone-panel h1')?.textContent === name &&
-      active().textContent.includes('后续版本'), name + ' 仅有占位页');
+    const phoneApp = name === '微博' ? '.weibo-app' : '.rednote-app';
+    await until(() => active().querySelector(phoneApp + ' [data-social-page="feed"]'), name + ' 信息流');
+    check(!!active().querySelector(phoneApp + ' nav'), name + ' 从 Phone 桌面进入');
     active().querySelector('.moyu-phone-home').click();
   }
   await leavePhone();

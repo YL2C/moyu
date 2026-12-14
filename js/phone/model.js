@@ -25,6 +25,7 @@ export const phoneImageErrors = Object.freeze({
   media_transfer_failed: '图片已生成，转存到 Phone 媒体服务失败',
   generation_failed: '生图未完成，请重试',
 });
+export const phoneImageField = record => record?.platform === 'rednote' && record.gallery?.length ? 'gallery' : 'media';
 export const isPhoneImageSlot = item => item?.type === 'image' && !!item.description?.trim();
 
 const id = value => {
@@ -79,11 +80,12 @@ function array(value, convert, limit = 500) {
 const names = (value = {}) => Object.fromEntries(Object.entries(object(value)).map(([key, name]) => [id(key), text(name, 256)]));
 function binding(value) {
   const { sourceStoryId, sourceEntityId, sourceCutoffNodeId, sourceHeadIdAtFreeze, sourceCutoffTurn,
-    sourceCutoffCreatedAt, snapshotRef, mappings } = object(value);
+    sourceCutoffCreatedAt, snapshotRef, mappings, profileAtFreeze } = object(value);
   return { sourceStoryId: id(sourceStoryId), sourceEntityId: id(sourceEntityId),
     sourceCutoffNodeId: id(sourceCutoffNodeId), sourceHeadIdAtFreeze: id(sourceHeadIdAtFreeze),
     sourceCutoffTurn: time(sourceCutoffTurn), sourceCutoffCreatedAt: nullable(sourceCutoffCreatedAt, time),
-    snapshotRef: nullable(snapshotRef, id), mappings: names(mappings) };
+    snapshotRef: nullable(snapshotRef, id), mappings: names(mappings),
+    ...(profileAtFreeze && { profileAtFreeze: text(profileAtFreeze, 1200) }) };
 }
 function media({ type, description, ratio, assetId, generationStatus, generationAttemptId, generationStartedAt, generationError, generationAspectRatio }) {
   if (ratio != null && (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio <= 0)) throw new Error('Phone 图片比例无效');
@@ -116,9 +118,12 @@ function postDetails(platform, value) {
     ? 'selected' : oneOf(details.visibility ?? 'all', ['all', 'private']),
     location: nullable(details.location, text), visibleContactIds: array(details.visibleContactIds ?? [], id) };
   if (platform === 'weibo') return { reposts: time(details.reposts ?? 0), topics: array(details.topics ?? [], t => text(t, 160)),
-    verified: details.verified === true, hotRank: nullable(details.hotRank, time) };
+    verified: details.verified === true, hotRank: nullable(details.hotRank, time),
+    ...(details.repostOf != null && { repostOf: id(details.repostOf) }) };
+  const collectedBy = [...new Set(array(details.collectedBy ?? [], id))];
   return { title: text(details.title ?? '', 256), tags: array(details.tags ?? [], t => text(t, 160)),
-    gallery: mediaList(details.gallery), collectCount: time(details.collectCount ?? 0) };
+    gallery: mediaList(details[phoneImageField(details)]), collectCount: Math.max(time(details.collectCount ?? 0), collectedBy.length),
+    collectedBy };
 }
 
 export function normalizePhoneConnection(value) {
@@ -191,7 +196,7 @@ export function normalizePhoneRecord(kind, value) {
   if (kind === 'post') {
     const platform = oneOf(value.platform, ['moments', 'weibo', 'rednote']);
     return { ...common, spaceId, platform, author: id(value.author), text: text(value.text ?? ''),
-      media: mediaList(value.media), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
+      media: platform === 'rednote' ? [] : mediaList(value.media), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
       comments: array(value.comments ?? [], comment), ...postDetails(platform, value) };
   }
   throw new Error('Phone 记录类型不正确');
@@ -237,7 +242,7 @@ export function portablePhoneRows(entries) {
         throw new Error('Phone 消息引用无效');
     }
     if (kind === 'post' && [record.author, ...record.likes, ...record.comments.map(row => row.author),
-      ...(record.visibleContactIds ?? [])].some(id => !contact(id))) throw new Error('Phone 帖子引用无效');
+      ...(record.visibleContactIds ?? []), ...(record.collectedBy ?? [])].some(id => !contact(id))) throw new Error('Phone 帖子引用无效');
   }
   return [...clean];
 }

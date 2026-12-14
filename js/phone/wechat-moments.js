@@ -31,7 +31,7 @@ function postView(post, env) {
     event.preventDefault();
     void run(async () => {
       if (!input.value.trim()) throw new Error('请输入评论');
-      await adapters.storage.interactWithPost(post, { author: identityId,
+      await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId,
         comment: { id: crypto.randomUUID(), text: input.value.trim(), replyToId, createdAt: Date.now() } });
       await history.refresh();
     });
@@ -39,7 +39,7 @@ function postView(post, env) {
   const liked = post.likes.includes(identityId);
   const menu = el('div', { class: 'action-popup', hidden: true },
     textButton(liked ? '取消点赞' : '点赞', () => void run(async () => {
-      await adapters.storage.interactWithPost(post, { author: identityId, like: !liked });
+      await adapters.storage.interactWithPost(post, { author: identityId, expectedIdentity: identityId, like: !liked });
       await history.refresh();
     }), 'action-popup-btn'),
     textButton('评论', () => { menu.hidden = true; activate(); }, 'action-popup-btn'),
@@ -127,7 +127,7 @@ export function renderMomentComposer(env) {
       await persistWithImages(selected, { media: adapters.media, signal: env.life }, media =>
         adapters.storage.put('post', { schemaVersion: 1, id: crypto.randomUUID(), platform: 'moments',
           spaceId: space.id, author: space.phoneIdentityId, text, createdAt: Date.now(), media,
-          location: location.value.trim() || null, visibility: visibility.value, visibleContactIds }));
+          location: location.value.trim() || null, visibility: visibility.value, visibleContactIds }, { expectedIdentity: space.phoneIdentityId }));
       history.back();
     });
   });

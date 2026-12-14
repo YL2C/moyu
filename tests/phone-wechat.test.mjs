@@ -54,6 +54,7 @@ test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页'
       assert.equal(request.threadId, chat.id);
       const prompt = JSON.parse(request.messages[0].content);
       assert.equal(prompt.group, chat.type === 'group');
+      assert.equal(prompt.identity.id, chat.ownerIdentityId);
       assert.match(prompt.cast[0].profile, /嗨，说重点/);
       assert.ok(prompt.recent.length);
       return { text: JSON.stringify([

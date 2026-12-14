@@ -19,8 +19,9 @@ async function castContext(context, host, contacts) {
     return { ...data, id: row.id, name: row.displayName, ...(frozenText && { frozenText: frozenText.slice(0, 1800) }) };
   }));
 }
-function roleContext(host) {
-  return { world: host?.title || '', protagonist: host?.protagonist?.name || '', recent: host?.recent || [], checkpoint: host?.checkpoint?.early?.slice(0, 1800) || '' };
+function roleContext(host, identity) {
+  return { world: host?.title || '', protagonist: host?.protagonist?.name || '',
+    identity: identity && { id: identity.id, name: identity.displayName }, recent: host?.recent || [], checkpoint: host?.checkpoint?.early?.slice(0, 1800) || '' };
 }
 
 export function makeOutgoing({ space, thread, body, replyToId, media = [], type = 'text', amount, durationSeconds }) {
@@ -29,7 +30,7 @@ export function makeOutgoing({ space, thread, body, replyToId, media = [], type 
     amount, durationSeconds };
 }
 
-const responseType = '按角色口吻回答。仅返回 JSON 数组，最多 4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
+const responseType = '按角色口吻回答。identity 是当前手机身份和本轮用户。relationMode 为 stranger 的角色把用户当作初遇的路人，不把宿主剧情或旧关系当作自己知道的事实。仅返回 JSON 数组，最多 4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
 function incoming(space, thread, output, contacts, history, reference, kind, serial) {
   const type = ['image', 'voice', 'packet', 'transfer'].includes(output.type) ? output.type : 'text';
   const text = clipped(output.text);
@@ -58,7 +59,8 @@ export async function generateChatReply({ adapters, space, thread, reference, si
   const page = await storage.list('message', { spaceId: space.id, threadId: thread.id, reverse: true, limit: 28 }, signal);
   const history = page.items.filter(row => row.createdAt <= reference.createdAt || row.id === reference.id).slice().reverse();
   if (!history.some(row => row.id === reference.id)) history.push(reference);
-  const payload = { ...roleContext(host), group: thread.type === 'group', cast,
+  const identity = await storage.read('contact', space.id, thread.ownerIdentityId);
+  const payload = { ...roleContext(host, identity), group: thread.type === 'group', cast,
     chat: history.map(row => ({ id: row.id, senderId: row.senderId, text: previewMessage(row).slice(0, 480),
       replyToId: row.replyToId })) };
   const key = replyTaskKey(space.id, reference.id);
@@ -80,14 +82,15 @@ export async function triggerProactiveCheck({ adapters, space, signal, triggerId
   if (!contacts.length) throw new Error('请先添加联系人');
   const host = await context.readHost(space.hostStoryId);
   const cast = await castContext(context, host, contacts);
+  const identity = await storage.read('contact', space.id, space.phoneIdentityId);
   const key = space.id + '.proactive.' + triggerId;
   const output = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 600,
-    system: '判断当前是否有人会主动给用户发微信。返回 JSON null 或一个对象，含 senderId、text、可选 type、description。senderId 只能来自候选联系人。',
-    messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host), cast }) }] }), { signal })).text);
+    system: '判断当前是否有人会主动给用户发微信。用户是 identity 指定的手机身份。relationMode 为 stranger 的角色只以路人身份联系用户。返回 JSON null 或一个对象，含 senderId、text、可选 type、description。senderId 只能来自候选联系人。',
+    messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host, identity), cast }) }] }), { signal })).text);
   if (output === null) return null;
   const sender = contacts.find(row => row.id === output?.senderId);
   if (!sender || !clipped(output.text) && !clipped(output.description)) throw new Error('主动来信没有有效的发信人或内容');
-  const thread = await storage.ensurePrivateThread(space.id, sender.id);
+  const thread = await storage.ensurePrivateThread(space.id, sender.id, { ownerIdentityId: space.phoneIdentityId });
   const row = incoming(space, thread, output, contacts, [], { id: triggerId, createdAt: now, anchorNodeId: host?.nodeId }, 'proactive', 0);
   if (row) await storage.appendMessage(row, { incrementUnread: true });
   return row;
@@ -105,7 +108,8 @@ export async function triggerMomentsReaction({ adapters, space, post, contactId,
   const [role] = await castContext(context, host, [contact]);
   const id = stamp();
   const key = space.id + '.moments.' + id;
-  const payload = { ...roleContext(host), role, action, post: post && { text: post.text, comments: post.comments.slice(-8) } };
+  const identity = await storage.read('contact', space.id, space.phoneIdentityId);
+  const payload = { ...roleContext(host, identity), role, action, post: post && { text: post.text, comments: post.comments.slice(-8) } };
   const result = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 700,
     system: '以指定角色互动。只返回 JSON null（无需互动）或 {like:true,text:"评论或新动态",description:"可选图片描述"}。按 action 执行。',
     messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal })).text);

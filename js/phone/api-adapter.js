@@ -59,20 +59,23 @@ async function selectConnection({ spaceId, threadId }) {
   return { connection: available[0] ?? null, source: available.length ? 'default' : null, unavailable, hostStoryId, policy };
 }
 
-async function requireConnection(request) {
-  const result = await selectConnection(request);
-  if (!result.connection) throw new Error('请先配置墨游 API 连接');
-  return result;
-}
+const credentials = Symbol('Phone model credentials');
 
 export function createPhoneApiAdapter({ images } = {}) {
+  async function requireConnection(request) {
+    const result = await adapter.resolveConnection(request, credentials);
+    if (!result.connection) throw new Error('请先配置墨游 API 连接');
+    return result;
+  }
   const adapter = {
     images,
     async listConnections() {
       return (await getConnections()).filter(usable).map(describe);
     },
-    async resolveConnection(input) {
-      const { connection, ...resolution } = await selectConnection(input);
+    async resolveConnection(input, access) {
+      const result = await selectConnection(input);
+      if (access === credentials) return result;
+      const { connection, ...resolution } = result;
       return { ...resolution, connection: connection ? describe(connection) : null };
     },
     async streamText(request, { signal, onText, onProgress } = {}) {

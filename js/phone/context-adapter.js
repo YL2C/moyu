@@ -5,6 +5,15 @@ import { guestEntities, guestPackages, guestPath, isGuestChapter, readGuestSourc
 
 const stable = node => node.role === 'assistant' ? isGuestChapter(node) : !node.status || node.status === 'done';
 
+function entityProfile(story, entityId) {
+  if (entityId === 'protagonist') {
+    const protagonist = story.protagonist;
+    return [protagonist?.name, protagonist?.aliases, protagonist?.note].filter(Boolean).join('\n').slice(0, 1200);
+  }
+  const card = story.cards?.find(row => 'card:' + (row.id || row.name?.normalize('NFKC').trim().toLowerCase()) === entityId);
+  return card ? cardText(card).slice(0, 1200) : '';
+}
+
 export function createPhoneContextAdapter() {
   return {
     async readHost(storyId) {
@@ -33,6 +42,11 @@ export function createPhoneContextAdapter() {
           sourceIds: [...new Set(sourceIds)], createdAt: Date.now() } });
       return saved.id;
     },
+    async listStories(hostStoryId) {
+      return (await db.storyLookupCatalog()).map(({ story }) => story).filter(story => story.id !== hostStoryId)
+        .map(story => ({ id: story.id, title: story.title || '未命名故事' }))
+        .sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    },
     async listEntities(storyId) {
       const story = await db.get('stories', storyId);
       return guestEntities(story).map(entity => ({ ...entity, sourceType: entity.id === 'protagonist' ? 'protagonist' : 'card' }));
@@ -54,6 +68,7 @@ export function createPhoneContextAdapter() {
         sourceHeadIdAtFreeze: saved?.sourceHeadIdAtFreeze ?? source.story.headId, sourceCutoffCreatedAt: cutoff.createdAt ?? null,
         sourceCutoffTurn: saved?.sourceCutoffTurn ?? source.path.slice(0, index + 1).filter(isGuestChapter).length,
         snapshotRef: saved?.id ?? null,
+        profileAtFreeze: entityProfile(source.story, sourceEntityId),
         mappings: Object.fromEntries(Object.entries(saved?.mappings ?? {}).flatMap(([key, value]) => value?.name ? [[key, value.name]] : [])) };
     },
     async resolveContact({ host, contact }) {
@@ -63,15 +78,13 @@ export function createPhoneContextAdapter() {
       const source = await readGuestSource(binding.sourceStoryId);
       const frozen = guestPath(source, binding);
       const available = frozen.status === 'ready';
-      const story = host?.storyId ? await db.get('stories', host.storyId) : null;
-      const snapshot = binding.snapshotRef && guestPackages(story).find(row => row.enabled !== false && row.id === binding.snapshotRef &&
+      const story = binding.snapshotRef && contact.relationMode !== 'stranger' && host?.storyId
+        ? await db.get('stories', host.storyId) : null;
+      const snapshot = story && guestPackages(story).find(row => row.enabled !== false && row.id === binding.snapshotRef &&
         row.sourceStoryId === binding.sourceStoryId && row.sourceEntityId === binding.sourceEntityId &&
         row.sourceCutoffNodeId === binding.sourceCutoffNodeId)?.snapshot;
-      let profile;
-      if (available && binding.sourceStoryId === host?.storyId && !snapshot && contact.sourceType === 'card') {
-        const card = frozen.story.cards?.find(row => 'card:' + (row.id || row.name?.normalize('NFKC').trim().toLowerCase()) === binding.sourceEntityId);
-        if (card) profile = cardText(card).slice(0, 1200);
-      }
+      const profile = binding.profileAtFreeze || (available && binding.sourceStoryId === host?.storyId && !snapshot
+        ? entityProfile(frozen.story, binding.sourceEntityId) : '');
       return { ...result, status: available ? 'ready' : snapshot ? 'frozen' : 'unavailable',
         ...(profile && { profile }), ...(typeof snapshot?.text === 'string' && { frozenText: snapshot.text }) };
     },

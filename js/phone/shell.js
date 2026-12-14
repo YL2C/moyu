@@ -4,6 +4,8 @@ import { renderPhoneConnectionSettings } from './connection-settings.js';
 import { renderImageSettings } from './image-settings.js';
 import { renderMediaSettings } from './media-settings.js';
 import { mountWechat } from './wechat.js';
+import { mountPhoneSocial } from './social-app.js';
+import { renderIdentitySettings, renderPhoneContacts } from './identity-settings.js';
 
 const images = {
   wechat: new URL('../../assets/phone/wechat.png', import.meta.url).href,
@@ -78,17 +80,27 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
       mountWechat(view, { adapters, spaceId, signal: life, onExit: renderHome });
       return;
     }
+    if (id === 'weibo' || id === 'rednote') {
+      const view = el('section', { class: id === 'weibo' ? 'weibo-app' : 'rednote-app', 'aria-label': label });
+      screen.replaceChildren(view);
+      mountPhoneSocial(view, { platform: id, adapters, spaceId, signal: life, onExit: renderHome });
+      return;
+    }
     const view = el('section', { class: 'moyu-phone-panel' }, el('header', {},
       el('button', { type: 'button', 'aria-label': '返回手机桌面', onclick: renderHome }, phoneIcon('back')),
       el('h1', {}, label)));
     const body = el('div', { class: 'moyu-phone-panel-body' });
     view.append(body);
     screen.replaceChildren(view);
-    if (id !== 'settings') { body.append(el('p', {}, '此应用将在后续版本开放。')); return; }
     try {
+      if (id === 'contacts') {
+        await renderPhoneContacts(body, { adapters, spaceId, signal: life });
+        return;
+      }
       await renderPhoneConnectionSettings(body, { api: adapters.api, storage, spaceId, signal: life });
       await renderMediaSettings(body, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
       if (adapters.api.images) await renderImageSettings(body, { images: adapters.api.images, storage, spaceId, signal: life });
+      await renderIdentitySettings(body, { storage, spaceId, signal: life, openContacts: () => openApp('contacts', '全局联系人管理') });
     }
     catch (error) { if (!life.aborted) body.textContent = error.message; }
   }

@@ -30,8 +30,8 @@ export async function renderChat(env, route) {
   const { adapters, space, signal, names, history, run, status } = env;
   const { storage } = adapters;
   const thread = await storage.read('thread', space.id, route.id);
-  if (!thread) throw new Error('会话已不存在');
-  if (thread.unreadCount && !document.hidden && env.isCurrent(route) && !signal.aborted) await storage.markRead(space.id, thread.id);
+  if (!thread || thread.ownerIdentityId !== space.phoneIdentityId) throw new Error('这条会话属于其他手机身份');
+  if (thread.unreadCount && !document.hidden && env.isCurrent(route) && !signal.aborted) await storage.markRead(space.id, thread.id, { expectedIdentity: space.phoneIdentityId });
   const query = { spaceId: space.id, threadId: thread.id, reverse: true, limit: pageSize };
   const page = await storage.list('message', query, signal);
   const rows = [...new Map([...(route.older || []), ...page.items].map(row => [row.id, row])).values()]

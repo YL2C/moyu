@@ -8,7 +8,7 @@ import { renderDiscover, renderMomentComposer, renderMomentRole, renderMoments }
 const tabs = [['chats', '微信', 'chat'], ['contacts', '通讯录', 'contacts'], ['discover', '发现', 'discover']];
 const pageTitles = {
   chats: '微信', contacts: '通讯录', discover: '发现', chat: '微信', contact: '联系人资料',
-  thread: '聊天资料', moments: '朋友圈', 'moment-compose': '发表动态', 'moment-role': '角色互动', sync: '同步回主故事',
+  thread: '聊天资料', 'cross-contact': '添加跨世界联系人', moments: '朋友圈', 'moment-compose': '发表动态', 'moment-role': '角色互动', sync: '同步回主故事',
 };
 
 export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
@@ -23,6 +23,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const replyKeys = new Set();
   let view;
   let busy = false;
+  let activeIdentity;
   root.replaceChildren(header, banner, content, nav);
   const current = () => routes.at(-1);
   const isCurrent = route => !life.aborted && current() === route;
@@ -68,6 +69,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     if (route.name === 'chats' || route.name === 'contacts') {
       const menu = el('div', { class: 'wechat-header-menu', hidden: true },
         textButton('新建联系人', () => history.push({ name: 'contact' })),
+        textButton('添加跨世界联系人', () => history.push({ name: 'cross-contact' })),
         textButton('发起群聊', () => history.push({ name: 'thread' })));
       headerRight.append(iconButton('add', '微信菜单', () => { menu.hidden = !menu.hidden; }), menu);
     }
@@ -99,13 +101,14 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     const signal = AbortSignal.any([life, view.signal]);
     const route = current();
     try {
-      const space = adapters.storage.getSpace(spaceId);
+      const space = await adapters.storage.readSpace(spaceId);
       if (!space) throw new Error('此手机空间已不可用，请返回桌面后重试');
-      const [contacts, threads] = await Promise.all([
+      const [contacts, allThreads] = await Promise.all([
         allDirectoryRows(adapters.storage, 'contact', spaceId, signal),
         allDirectoryRows(adapters.storage, 'thread', spaceId, signal),
       ]);
       const names = byId(contacts);
+      const threads = allThreads.filter(thread => thread.ownerIdentityId === space.phoneIdentityId);
       const navigation = {
         push: next => isCurrent(route) && history.push(next),
         replace: next => isCurrent(route) && history.replace(next),
@@ -122,6 +125,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         case 'discover': page = renderDiscover(env); break;
         case 'chat': page = await renderChat(env, route); break;
         case 'contact': page = await renderContact(env, route.id); break;
+        case 'cross-contact': page = await renderContact(env, null, { crossWorld: true }); break;
         case 'thread': page = await renderThreadSettings(env, route.id); break;
         case 'moments': page = await renderMoments(env, route); break;
         case 'moment-compose': page = renderMomentComposer(env); break;
@@ -132,6 +136,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
           break;
       }
       if (signal.aborted) return;
+      activeIdentity = space.phoneIdentityId;
       chrome(route, env);
       content.dataset.wechatPage = route.name;
       content.replaceChildren(page);
@@ -144,7 +149,11 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   }
 
   const unsubscribe = adapters.storage.subscribe(spaceId, () => {
-    if (!busy && current().name === 'chats') void paint();
+    const next = adapters.storage.getSpace(spaceId)?.phoneIdentityId;
+    if (next && activeIdentity && next !== activeIdentity) {
+      routes.splice(0, routes.length, { name: 'chats' });
+      void paint();
+    } else if (!busy && current().name === 'chats') void paint();
   });
   life.addEventListener('abort', unsubscribe, { once: true });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back: history.back, signal: life });

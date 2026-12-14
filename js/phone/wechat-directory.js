@@ -51,6 +51,7 @@ export function renderContacts(env) {
   const functions = el('div', { class: 'contacts-functions' });
   const links = [
     ['add', '新建联系人', () => history.push({ name: 'contact' })],
+    ['contacts', '添加跨世界联系人', () => history.push({ name: 'cross-contact' })],
     ['group', '发起群聊', () => history.push({ name: 'thread' })],
   ];
   for (const [icon, title, open] of links) functions.append(el('button', { type: 'button', class: 'function-item', onclick: open },
@@ -82,27 +83,69 @@ export function renderContacts(env) {
   return el('section', { class: 'wechat-contacts' }, scroller, grouped.size > 0 && index);
 }
 
-export async function renderContact(env, id) {
+async function sourcePicker(context, space, name, crossWorld, signal) {
+  const source = el('select', { 'aria-label': '故事角色' });
+  const story = el('select', { 'aria-label': '来源故事' }, el('option', { value: '' }, '选择其他故事'));
+  let entities = [];
+  let request = 0;
+  const fill = async storyId => {
+    const stamp = ++request;
+    source.disabled = true;
+    entities = [];
+    source.replaceChildren(el('option', { value: '' }, '请选择角色'));
+    let rows;
+    try { rows = storyId ? await context.listEntities(storyId) : []; }
+    catch (error) {
+      if (signal.aborted || stamp !== request) return;
+      source.replaceChildren(el('option', { value: '' }, '无法读取角色'));
+      return;
+    }
+    if (signal.aborted || stamp !== request) return;
+    entities = crossWorld ? rows : rows.filter(item => item.sourceType === 'card');
+    source.replaceChildren(el('option', { value: '' }, crossWorld ? '请选择角色' : '自定义联系人'),
+      ...entities.map(item => el('option', { value: item.id },
+        item.name + (crossWorld && item.sourceType === 'protagonist' ? '（主角）' : ''))));
+    source.disabled = !entities.length;
+  };
+  if (crossWorld) {
+    const stories = await context.listStories(space.hostStoryId);
+    story.append(...stories.map(item => el('option', { value: item.id }, item.title)));
+    story.addEventListener('change', () => { void fill(story.value); });
+    await fill('');
+  } else await fill(space.hostStoryId);
+  source.addEventListener('change', () => { if (!name.value.trim()) name.value = entities.find(item => item.id === source.value)?.name || ''; });
+  return {
+    fields: [crossWorld && labelField('来源故事', story), (crossWorld || entities.length > 0) && labelField('故事角色', source)],
+    selection: () => ({ storyId: crossWorld ? story.value : space.hostStoryId, entity: entities.find(item => item.id === source.value) }),
+  };
+}
+
+export async function renderContact(env, id, { crossWorld = false, canMessage = true } = {}) {
   const { adapters, space, names, history, run, signal } = env;
   const prior = names.get(id);
   if (id && !prior) throw new Error('联系人已不存在');
   const name = editInput(prior?.displayName, { maxlength: 100, required: true, 'aria-label': '昵称' });
   const note = el('textarea', { maxlength: 1000, rows: 3, 'aria-label': '关系备注' }, prior?.relationNote);
+  const relation = el('select', { 'aria-label': '关系模式' },
+    ...[['story', '沿用故事关系'], ['stranger', '路人'], ['custom', '自定义关系']].map(([value, title]) => el('option', { value }, title)));
+  relation.value = prior?.relationMode || (crossWorld ? 'stranger' : 'custom');
   const pick = fileInput('联系人头像');
   const line = await connectionPicker(adapters.api, { value: prior?.roleConnectionId, spaceId: space.id, placeholder: '跟随 Phone 默认' });
-  const entities = space.hostStoryId && !prior ? await adapters.context.listEntities(space.hostStoryId) : [];
-  const source = el('select', { 'aria-label': '故事角色' }, el('option', { value: '' }, '自定义联系人'),
-    ...((entities || []).filter(item => item.sourceType === 'card').map(item => el('option', { value: item.id }, item.name))));
-  source.addEventListener('change', () => { if (!name.value.trim()) name.value = entities.find(item => item.id === source.value)?.name || ''; });
+  const picker = !prior ? await sourcePicker(adapters.context, space, name, crossWorld, signal) : null;
+  const origin = prior?.sourceBinding ? await adapters.context.resolveContact({
+    host: space.hostStoryId ? { storyId: space.hostStoryId } : null, contact: prior,
+  }) : null;
   const form = el('form', { class: 'wechat-form' },
     el('div', { class: 'wechat-profile-header' }, avatar(prior, 'contact-avatar', { media: adapters.media, signal }),
-      el('strong', {}, prior?.displayName || '新建联系人')),
-    labelField('昵称', name), labelField('关系备注', note),
-    entities?.some(item => item.sourceType === 'card') ? labelField('故事角色', source) : null,
+      el('strong', {}, prior?.displayName || (crossWorld ? '添加跨世界联系人' : '新建联系人'))),
+    origin && el('p', { class: 'wechat-muted', role: 'status' },
+      origin.status === 'unavailable' ? '来源故事或冻结节点已不可用，可按现有昵称与关系继续聊天。' :
+      origin.status === 'frozen' ? '正在使用已冻结的人物资料。' : '已绑定冻结来源。'),
+    ...(picker?.fields ?? []), labelField('昵称', name), labelField('关系模式', relation), labelField('关系备注', note),
     labelField('联系人头像', pick), line.node,
     el('button', { class: 'wechat-primary', type: 'submit' }, '保存联系人'),
-    prior && textButton('发消息', () => run(async () => {
-      const thread = await adapters.storage.ensurePrivateThread(space.id, prior.id);
+    canMessage && prior && prior.id !== space.phoneIdentityId && textButton('发消息', () => run(async () => {
+      const thread = await adapters.storage.ensurePrivateThread(space.id, prior.id, { expectedIdentity: space.phoneIdentityId });
       history.push({ name: 'chat', id: thread.id });
     })));
   form.addEventListener('submit', event => {
@@ -110,14 +153,17 @@ export async function renderContact(env, id) {
     void run(async () => {
       const displayName = name.value.trim();
       if (!displayName) throw new Error('请输入昵称');
-      const binding = source.value ? await adapters.context.bindSource({
-        storyId: space.hostStoryId, sourceType: 'card', entityId: source.value, hostStoryId: space.hostStoryId,
+      const selected = picker?.selection();
+      if (crossWorld && !selected?.entity) throw new Error('请选择其他故事和角色');
+      const sourceType = selected?.entity?.sourceType ?? prior?.sourceType ?? 'custom';
+      const binding = selected?.entity ? await adapters.context.bindSource({
+        storyId: selected.storyId, sourceType, entityId: selected.entity.id, hostStoryId: space.hostStoryId,
       }) : prior?.sourceBinding || null;
       await persistWithImages([...(pick.files || [])], { media: adapters.media, signal: env.life }, async images =>
         adapters.storage.put('contact', { ...prior, schemaVersion: 1, id: prior?.id || crypto.randomUUID(), spaceId: space.id,
-          displayName, relationNote: note.value, relationMode: prior?.relationMode || (binding ? 'story' : 'custom'),
-          sourceBinding: binding, sourceStoryId: binding?.sourceStoryId ?? null,
-          sourceEntityId: binding?.sourceEntityId ?? null, sourceType: prior?.sourceType || (binding ? 'card' : 'custom'),
+          displayName, relationNote: note.value, relationMode: relation.value,
+          sourceBinding: binding, sourceStoryId: binding?.sourceStoryId ?? prior?.sourceStoryId ?? null,
+          sourceEntityId: binding?.sourceEntityId ?? prior?.sourceEntityId ?? null, sourceType,
           roleConnectionId: line.field.value || null, avatarAssetId: images[0]?.assetId ?? prior?.avatarAssetId ?? null }));
       history.back();
     });
@@ -159,7 +205,7 @@ export async function renderThreadSettings(env, id) {
       const row = await adapters.storage.put('thread', { ...prior, schemaVersion: 1, spaceId: space.id,
         id: prior?.id || crypto.randomUUID(), title: group ? title.value.trim() : prior.title,
         type: group ? 'group' : 'private', ownerIdentityId: owner, memberIds,
-        roleConnectionId: line.field.value || null, pinnedAt: pinned.checked ? prior?.pinnedAt || Date.now() : null });
+        roleConnectionId: line.field.value || null, pinnedAt: pinned.checked ? prior?.pinnedAt || Date.now() : null }, { expectedIdentity: owner });
       if (prior) history.back();
       else history.replace({ name: 'chat', id: row.id });
     });

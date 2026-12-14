@@ -108,7 +108,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal }) {
   }
 
   const unsubscribe = storage.subscribeNewImageSlots(ref => {
-    if (ref.spaceId === spaceId && (ref.kind === 'message' || ref.platform === 'moments'))
+    if (ref.spaceId === spaceId)
       void start(ref, { automatic: true }).catch(() => {});
   });
   signal.addEventListener('abort', unsubscribe, { once: true });
