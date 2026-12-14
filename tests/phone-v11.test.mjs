@@ -78,9 +78,9 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
   result.hot.push(...['停靠变更', '海边集市', '今日放映'].map(topic => ({ title: topic, topic })));
   result.hot.forEach((row, i) => { row.title = '潮'.repeat(31) + i; });
   for (const row of result.posts) {
-    row.text = '灯'.repeat(155) + ' } ]"';
-    row.images = Array.from({ length: 2 }, () => ({ description: '景'.repeat(80), ratio: '3:4' }));
-    row.comments = Array.from({ length: 4 }, (_, i) => ({ text: '评'.repeat(60),
+    row.text = '灯'.repeat(115) + ' } ]"';
+    row.images = Array.from({ length: 2 }, () => ({ description: '景'.repeat(40), ratio: '3:4' }));
+    row.comments = Array.from({ length: 4 }, (_, i) => ({ text: '评'.repeat(30),
       actor: { nickname: '客'.repeat(23) + i, title: '本'.repeat(24), avatar: '像'.repeat(40) } }));
   }
   const complete = JSON.stringify(result);
@@ -88,7 +88,7 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
   assert.ok(complete.length > 5000);
   assert.equal(partial.length, 4647);
   let reply, calls = 0;
-  const limit = 8000;
+  const limit = 9728;
   const reportedTokens = 7900;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     calls++;
@@ -96,7 +96,7 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
     const request = JSON.parse(options.body);
     assert.equal(request.max_tokens, limit);
     assert.match(request.messages[0].content, /恰好有 5 条/);
-    assert.match(request.messages[0].content, /评论建议 10–60 字/);
+    assert.match(request.messages[0].content, /每条初始评论 10–30 字/);
     const { text, finish, sse, broken } = reply;
     const usage = { prompt_tokens: 150, completion_tokens: reportedTokens };
     if (!sse) return Response.json({ choices: [{ message: { content: text }, finish_reason: finish }], usage });
@@ -124,8 +124,8 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
   const board = (await storage.readSpace(space.id)).weiboHot;
   for (const [response, code, message, reason] of [
     [{ text: partial, finish: 'stop' }, 'phone_format', /JSON 内容未完整返回/, 'stop'],
-    [{ text: partial, finish: 'length' }, 'phone_output_limit', /内容生成过长，返回被截断/, 'length'],
-    [{ text: partial, finish: 'max_tokens', sse: true }, 'phone_output_limit', /内容生成过长，返回被截断/, 'max_tokens'],
+    [{ text: partial, finish: 'length' }, 'phone_output_limit', /生成内容过长被截断，请调小单次刷新条数或重试/, 'length'],
+    [{ text: partial, finish: 'max_tokens', sse: true }, 'phone_output_limit', /生成内容过长被截断，请调小单次刷新条数或重试/, 'max_tokens'],
     [{ text: partial, sse: true }, 'phone_stream_interrupted', /返回中途断开/, null],
     [{ text: partial, sse: true, broken: true }, 'phone_stream_interrupted', /返回中途断开/, null],
     [{ text: complete, finish: 'content_filter' }, 'phone_provider_finish', /异常状态结束/, 'content_filter'],
@@ -145,11 +145,48 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
     assert.deepEqual((await storage.list('post', { spaceId: space.id })).items, retained);
     assert.deepEqual((await storage.readSpace(space.id)).weiboHot, board);
   }
-  result.posts[0].text = '长'.repeat(161);
+  result.posts[0].text = '长'.repeat(121);
   reply = { text: JSON.stringify(result), finish: 'stop' };
-  await assert.rejects(run(), /正文超过 160 字/);
+  await assert.rejects(run(), /正文超过 120 字/);
   assert.equal(calls, 11);
   console.log('社区压力样本：完整 ' + complete.length + ' 字符，截断 ' + partial.length + ' 字符');
+});
+
+test('三端按实际条数提高线上输出参数，并发送短篇幅要求', async t => {
+  const { storage, space, context } = await fixture(t, 'community-output-scale');
+  const cases = [
+    { platform: 'weibo', tokens: [8192, 9344, 10880], body: 120 },
+    { platform: 'rednote', tokens: [8704, 9856, 11392], body: 160 },
+    { platform: 'moments', tokens: [5632, 6400, 7424], body: 120 },
+  ];
+  const connectionId = 'community-output-scale-model';
+  await db.put('connections', { id: connectionId, format: 'openai', stream: false, model: 'fixture',
+    baseUrl: 'https://scale.fixture/v1', apiKey: 'test-only' });
+  await db.updateStory(space.hostStoryId, story => ({ ...story, connectionId }));
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    sent.push(JSON.parse(options.body));
+    return Response.json({ choices: [{ message: { content: '{"posts":[' }, finish_reason: 'length' }] });
+  });
+  const adapters = { storage, context, api: createPhoneApiAdapter() };
+  for (const { platform, tokens, body } of cases) {
+    for (const [i, count] of [1, 4, 8].entries()) {
+      await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { [platform]: count } } });
+      const before = sent.length;
+      await assert.rejects(refreshCommunity({ adapters, space, platform, signal: noAbort() }), {
+        code: 'phone_output_limit', message: '生成内容过长被截断，请调小单次刷新条数或重试',
+      });
+      assert.equal(sent.length, before + 1);
+      const request = sent.at(-1);
+      assert.equal(request.max_tokens, tokens[i]);
+      const prompt = request.messages[0].content;
+      assert.ok(prompt.includes('恰好有 ' + count + ' 条') && prompt.includes('每条正文 40–' + body + ' 字'));
+      assert.match(prompt, /每条初始评论 10–30 字/);
+      assert.match(prompt, /配图描述 description 20–40 字/);
+      assert.match(prompt, /禁止 Markdown 代码围栏/);
+    }
+  }
+  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 0);
 });
 
 test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜并覆盖前三', () => {
@@ -235,7 +272,7 @@ test('三端分别只发一次请求，作者快照、热搜、图槽、互评�
       calls++;
       assert.ok(id);
       assert.equal(options.singleRequest, true);
-      assert.equal(request.maxTokens, { weibo: 8000, rednote: 8500, moments: 5500 }[platform]);
+      assert.equal(request.maxTokens, { weibo: 9344, rednote: 10240, moments: 6400 }[platform]);
       const prompt = JSON.parse(request.messages[0].content);
       assert.equal(prompt.world, world);
       assert.equal(prompt.platform, platform);

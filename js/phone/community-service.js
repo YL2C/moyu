@@ -7,11 +7,11 @@ const keyOf = (space, platform, topic) => JSON.stringify([space.id, platform, sp
 const topicScope = (platform, topic) => platform === 'weibo' ? normalizeSocialTopic(topic) : '';
 const string = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const batchLimits = {
-  weibo: { body: 160, title: 32, images: 2, tokens: [8000, 10000] },
-  rednote: { body: 240, title: 48, images: 3, tokens: [8500, 10000] },
-  moments: { body: 160, title: 32, images: 2, tokens: [5500, 6500] },
+  weibo: { body: 120, title: 32, images: 2, baseTokens: 8192, tokensPerExtraPost: 384 },
+  rednote: { body: 160, title: 48, images: 3, baseTokens: 8704, tokensPerExtraPost: 384 },
+  moments: { body: 120, title: 32, images: 2, baseTokens: 5632, tokensPerExtraPost: 256 },
 };
-const shortFields = { comment: 60, nickname: 24, actorTitle: 24, avatar: 40, image: 80, topic: 32 };
+const shortFields = { comment: 30, nickname: 24, actorTitle: 24, avatar: 40, image: 40, topic: 32 };
 const lengthFinishes = new Set(['length', 'max_tokens', 'max_output_tokens', 'max_completion_tokens']);
 const normalFinishes = new Set(['stop', 'end_turn', 'stop_sequence', 'completed']);
 const interruptedKinds = new Set(['network', 'relay_network', 'timeout']);
@@ -27,7 +27,7 @@ function responseFailure(completion, error) {
   const { reason, sse, endMarker, textChars, truncated, flagged } = completion;
   const failure = (code, message) => Object.assign(new Error(message), { code, completion });
   if (truncated || lengthFinishes.has(reason))
-    return failure('phone_output_limit', '本次社区内容生成过长，返回被截断，请重试。');
+    return failure('phone_output_limit', '生成内容过长被截断，请调小单次刷新条数或重试');
   if (flagged || reason && !normalFinishes.has(reason))
     return failure('phone_provider_finish', '模型以异常状态结束，请重试。');
   if (error ? interruptedKinds.has(error.kind) && (sse || textChars > 0) : sse && !endMarker && !reason)
@@ -134,7 +134,7 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
   if (!current) throw new Error('手机空间已不可用');
   const count = communityRefreshCount(current.prefs, platform);
   const limit = batchLimits[platform];
-  const maxTokens = limit.tokens[count > 5 ? 1 : 0];
+  const maxTokens = limit.baseTokens + (count - 1) * limit.tokensPerExtraPost;
   const cards = page.items.filter(row => row.id !== space.phoneIdentityId && !isHiddenHostContact(row, current) &&
     (!space.hostStoryId || row.sourceStoryId)).slice(0, 30);
   if (platform === 'moments' && !cards.length) throw new Error('请先添加可参与朋友圈的角色');
@@ -165,8 +165,8 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
     : platform === 'rednote' ? '每条要有 title（最多 ' + limit.title + ' 字）、topics、1–' + limit.images + ' 张 images 图集占位卡与 1–4 条初始评论。' : '';
   const fields = platform === 'moments' ? 'author,text,comments,likes 与可选 images' :
     'author 或 actor,text,topics,comments 与可选 likeCount、images' + (platform === 'rednote' ? '、title' : '、reposts');
-  const brevity = '正文建议 30–' + limit.body + ' 字且不得超出上限，评论建议 10–' + shortFields.comment + ' 字且不得超出上限。' +
-    '每帖最多 ' + limit.images + ' 张图，description 最多 ' + shortFields.image + ' 字，只写画面与可选 ratio（如 3:4），不返回 URL 或 Base64。' +
+  const brevity = '每条正文 40–' + limit.body + ' 字，每条初始评论 10–' + shortFields.comment + ' 字，只写与帖子有关的内容。' +
+    '每帖最多 ' + limit.images + ' 张图，每条配图描述 description 20–' + shortFields.image + ' 字，只写画面与可选 ratio（如 3:4），不返回 URL 或 Base64。' +
     (platform === 'moments' ? '' : '每帖最多 3 个话题，新词条最多 ' + shortFields.topic + ' 字，只填在 topics 中。路人给出 nickname（最多 ' + shortFields.nickname +
       ' 字），title 和 avatar 为可选短字段，分别最多 ' + shortFields.actorTitle + ' 和 ' + shortFields.avatar + ' 字。评论者优先只填昵称。');
   signal.throwIfAborted();
@@ -174,7 +174,7 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
     spaceId: space.id, requestId: batchId, maxTokens,
     system: '一次生成虚构社区的完整批次。只输出 JSON 对象。posts 必须恰好有 ' + count +
       ' 条帖子，每帖含 ' + fields + '。comments 每项含作者和 text。' + brevity + rules + layout +
-      '故事背景只作参考。排除分析过程、Markdown、字段解释和剧情复述，省略未使用的可选字段。',
+      '故事背景只作参考。直接输出紧凑 JSON，禁止 Markdown 代码围栏、长文、分析过程、字段解释和剧情复述，省略未使用的可选字段。',
     messages: [{ role: 'user', content: JSON.stringify({ platform, ...(topic && { topic, existingPosts }), world: host?.world || host?.title,
       recent: host?.recent, protagonist: host?.protagonist, identity: knownAuthors.get(space.phoneIdentityId),
       checkpoint: host?.checkpoint?.early?.slice(0, 1600), profiles }) }],

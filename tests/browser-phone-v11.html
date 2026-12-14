@@ -289,9 +289,10 @@ try {
   check(refill().textContent === '围绕该热搜再刷一波' && !find('.weibo-topic-page .weibo-post'), '补刷失败可重试且没有部分写入');
   breakTopic = 'length';
   await click('围绕该热搜再刷一波');
-  await until(() => status()?.textContent.includes('本次社区内容生成过长，返回被截断') && refill() && !refill().disabled, '输出预算截断提示');
+  await until(() => status()?.textContent.includes('生成内容过长被截断，请调小单次刷新条数或重试') &&
+    refill() && !refill().disabled, '输出预算截断提示');
   check(calls.weibo === 6 && !find('.weibo-topic-page .weibo-post') && status().textContent.includes('结束 length') &&
-    status().textContent.includes('上限 10000 token') && !status().textContent.includes('模型返回格式异常'), 'length 明确报限长，解锁按钮且无重试或部分写入');
+    status().textContent.includes('上限 10112 token') && !status().textContent.includes('模型返回格式异常'), 'length 明确报限长，解锁按钮且无重试或部分写入');
   breakTopic = '';
   await click('围绕该热搜再刷一波');
   await until(() => find('.weibo-topic-page .weibo-post[data-new-content]'), '空话题生成新帖');
