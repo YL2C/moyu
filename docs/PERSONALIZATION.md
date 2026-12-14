@@ -30,7 +30,7 @@ git fetch upstream main
 git merge upstream/main
 ```
 
-如果尚未设置上游，先添加 `upstream`，地址为 `https://github.com/lishbuwe/moyu.git`。遇到冲突保留新功能与个人行为，尤其注意 `js/personal.js` 的调用、`js/prompt.js`、`js/views/play.js`、数据库名及 `sw.js`。发布前更新应用版本和缓存版本，执行 `npm ci` 与 `npm test`，并验证浏览器验收页。`tests/preview.html` 使用内存数据，不访问或改写真实故事。最后推送 `codex/personal`，等待 Pages 部署成功。
+如果尚未设置上游，先添加 `upstream`，地址为 `https://github.com/lishbuwe/moyu.git`。遇到冲突保留新功能与个人行为，尤其注意 `js/personal.js` 的调用、`js/prompt.js`、`js/views/play.js`、数据库名及 `sw.js`。发布前更新 `js/util.js` 的 `APP_VERSION`，运行 `npm run release:pwa` 同步缓存和资源版本，执行 `npm ci` 与 `npm test`，并验证浏览器验收页。`tests/preview.html` 使用内存数据，不访问或改写真实故事。最后推送 `codex/personal`，等待 Pages 部署成功。
 
 共同需要的修复可以另开分支贡献给原版；个人文风和世界书留在个人分支或本机配置中。两人的故事、密钥和使用偏好不会随代码合并同步。
 

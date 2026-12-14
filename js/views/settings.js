@@ -3,6 +3,7 @@
 import { db, exportAll, importData, storageInfo } from '../db.js';
 import { isMigrationFile } from '../migration.js';
 import { el, uid, toast, sheet, saveFile, pickFile, pickRawFile, APP_VERSION, promptText } from '../util.js';
+import { readPwaStatus } from '../pwa-update.js';
 import { getConnections, getDefaultConnId, setDefaultConnId, getMemoryConnId, setMemoryConnId, canUseMemoryConnection, getDefaultRules, getPrefs, setPrefs, connLabel, go, getModules, saveModules, modulesFromMarkdown, modulesToMarkdown, isReadingColor, DEFAULT_PREFS, READING_THEMES, READING_DIMENSIONS, readingTheme, readingDimension } from '../state.js';
 import { listReadingFonts, importReadingFont, deleteReadingFont } from '../reading-fonts.js';
 import { FORMAT_LABEL, normalizeUrl, guessFormat, testConnection, listModels } from '../api.js';
@@ -479,9 +480,27 @@ export async function render(root, { section }) {
     ));
 
     // ── 关于 ──
+    const pwaStatus = el('div', { class: 'hint', role: 'status' }, 'Service Worker：正在检测…');
+    let pwaCheck = 0;
+    async function refreshPwaStatus() {
+      const check = ++pwaCheck;
+      try {
+        const { version, controller, active, waiting, installing, lastStage } = await readPwaStatus();
+        if (check !== pwaCheck || backup.signal.aborted) return;
+        const phases = [active && '活动 ' + active, waiting && '等待 ' + waiting, installing && '安装 ' + installing].filter(Boolean);
+        pwaStatus.replaceChildren(
+          'Service Worker：' + (version ?? (controller ? '未报告版本' : '尚未接管页面')),
+          version && version !== APP_VERSION ? el('div', {}, '当前页面仍在使用旧缓存版本') : '',
+          phases.length ? el('div', {}, phases.join(' · ')) : '',
+          lastStage?.endsWith('-failed') ? el('div', {}, '上次离线更新失败') : ''
+        );
+      } catch {
+        if (check === pwaCheck && !backup.signal.aborted) pwaStatus.textContent = 'Service Worker：无法读取状态';
+      }
+    }
     wrap.append(el('div', { class: 'section-title', text: '关于' }));
     wrap.append(el('div', { class: 'card hint', style: { marginTop: 0 } },
-      `墨游 ${APP_VERSION}`, el('br'),
+      `页面版本：${APP_VERSION}`, pwaStatus,
       '存档默认在本机浏览器保存。开启云端同步后，跑团存档和日常聊天记录会备份到你设置的服务器。',
       el('br'),
       'iPhone 上，Safari 里打开和主屏图标打开是两份不同的数据。加到主屏后，请一直从图标进入。',
@@ -489,6 +508,10 @@ export async function render(root, { section }) {
         el('button', { class: 'btn small', onclick: () => window.dispatchEvent(new Event('moyu:refresh')) }, '检查更新并刷新'))
     ));
     collapseSettings(wrap, section);
+    const about = pwaStatus.closest('details');
+    about?.addEventListener('toggle', () => { if (about.open) void refreshPwaStatus(); });
+    navigator.serviceWorker?.addEventListener('controllerchange', refreshPwaStatus, { signal: backup.signal });
+    void refreshPwaStatus();
   }
 
   // ───── 连接编辑 ─────

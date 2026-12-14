@@ -5,6 +5,7 @@ import { startCloudBackup } from './cloud-backup.js';
 import { startStoryIndexMaintenance } from './deeptalk.js';
 import { toast } from './util.js';
 import { MIGRATION_NOTICE_KEY } from './migration.js';
+import { checkPwaUpdate, PWA_UPDATE_FAILED, registerPwa } from './pwa-update.js';
 import * as library from './views/library.js';
 import * as play from './views/play.js';
 import * as deepTalk from './views/deeptalk.js';
@@ -234,10 +235,7 @@ async function start() {
     }
   } catch {}
   ensurePersist();
-  const local = ['localhost', '127.0.0.1'].includes(location.hostname);
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || local)) {
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
-  }
+  void registerPwa();
 }
 
 // 主屏幕版没有浏览器刷新按钮，提供明确入口。只在没有生成和未发送输入时刷新。
@@ -253,27 +251,7 @@ window.addEventListener('moyu:refresh', async () => {
   refreshing = true;
   toast('正在检查更新…');
   try {
-    if ('serviceWorker' in navigator) {
-      const registration = await navigator.serviceWorker.getRegistration();
-      if (registration) {
-        await registration.update();
-        const worker = registration.installing || registration.waiting;
-        if (worker && worker.state !== 'activated') {
-          await new Promise((resolve, reject) => {
-            const finish = (error) => {
-              clearTimeout(timer); worker.removeEventListener('statechange', check);
-              error ? reject(error) : resolve();
-            };
-            const check = () => {
-              if (worker.state === 'activated') finish();
-              else if (worker.state === 'redundant') finish(new Error('新版下载失败，请稍后重试'));
-            };
-            const timer = setTimeout(() => finish(new Error('更新超时，请稍后重试')), 15000);
-            worker.addEventListener('statechange', check); check();
-          });
-        }
-      }
-    }
+    await checkPwaUpdate();
     if (isGenerating() ||
       current?.el.querySelector('.composer textarea')?.value.trim()) {
       refreshing = false;
@@ -282,9 +260,9 @@ window.addEventListener('moyu:refresh', async () => {
     const url = new URL(location.href);
     url.searchParams.set('refresh', Date.now().toString(36));
     location.replace(url.href);
-  } catch (e) {
+  } catch {
     refreshing = false;
-    toast(e?.message || '检查更新失败，请检查网络后重试', 4000);
+    toast(PWA_UPDATE_FAILED, 4500);
   }
 });
 

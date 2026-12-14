@@ -2,12 +2,18 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const CACHE = CACHE_PREFIX + '0.6.16-personal.75-phone-v1.1.6';
-const ASSETS = [
+const APP_VERSION = '0.6.16-personal.75-phone-v1.1.7';
+const CACHE = CACHE_PREFIX + APP_VERSION;
+const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/app.css',
+  './js/main.js',
+  './js/util.js',
+  './js/pwa-update.js',
+];
+const OPTIONAL_ASSETS = [
   './assets/phone/settings.png',
   './assets/phone/wallpaper.jpg',
   './assets/phone/wechat.png',
@@ -49,8 +55,6 @@ const ASSETS = [
   './css/deeptalk.css',
   './assets/kinghwa-old-song.css',
   './assets/paper-grain.jpg',
-  './js/main.js',
-  './js/util.js',
   './js/state.js',
   './js/reading-fonts.js',
   './js/db.js',
@@ -91,7 +95,7 @@ const ASSETS = [
   './js/tavern.js',
   './js/vertex.js',
   './js/vertex-routes.js',
-  './server/vertex-policy.mjs',
+  './server/vertex-policy.mjs', // Shared browser/relay module imported by js/api.js.
   './js/discuss.js',
   './js/deeptalk.js',
   './js/long-term-memory-data.js',
@@ -135,18 +139,49 @@ const ASSETS = [
   './icons/icon-maskable-512.png',
 ];
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE)
-    .then((c) => c.addAll(ASSETS.map((path) => new Request(new URL(path, self.location.href), { cache: 'reload' }))))
-    .then(() => self.skipWaiting()));
+function assetRequest(path, signal) {
+  return new Request(new URL(path, self.location.href), { cache: 'reload', signal });
+}
+
+async function cacheOptional(cache) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const results = await Promise.allSettled(OPTIONAL_ASSETS.map(async path => cache.add(assetRequest(path, controller.signal))));
+    const failed = OPTIONAL_ASSETS.filter((_, index) => results[index].status === 'rejected');
+    if (failed.length) console.warn('[墨游 PWA] 可选资源预缓存失败', failed);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+self.addEventListener('install', event => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      await cache.addAll(CORE_ASSETS.map(path => assetRequest(path, controller.signal)));
+    } finally {
+      clearTimeout(timer);
+    }
+    await cacheOptional(cache);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
+  e.waitUntil((async () => {
+    await self.clients.claim();
+    try {
+      const keys = await caches.keys();
+      await Promise.allSettled(keys.filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE).map(key => caches.delete(key)));
+    } catch (error) { console.warn('[墨游 PWA] 旧缓存清理失败', error); }
+  })());
+});
+
+self.addEventListener('message', event => {
+  if (event.data?.type === 'moyu:pwa-version') event.ports[0]?.postMessage({ version: APP_VERSION });
 });
 
 function timeout(ms) {
@@ -157,7 +192,7 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // 不碰 API 和其他网站
+  if (url.origin !== self.location.origin || url.pathname === new URL(self.location.href).pathname) return;
   // 启用纸书主题后按字形范围加载字体，不受普通在线资源的 4 秒回退限制。
   if (req.destination === 'font' && /\/assets\/kinghwa-old-song-v\d+-\d+\.woff2$/.test(url.pathname)) {
     e.respondWith(caches.open(CACHE).then(async (cache) => {
@@ -174,12 +209,16 @@ self.addEventListener('fetch', (e) => {
       .then((res) => {
         if (res && res.ok) {
           const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
+          caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() =>
-        caches.open(CACHE).then(async (c) => (await c.match(req, { ignoreSearch: true })) || c.match('./index.html'))
-      )
+      .catch(async () => {
+        const cache = await caches.open(CACHE);
+        const cached = await cache.match(req, { ignoreSearch: true });
+        if (cached) return cached;
+        if (req.mode === 'navigate') return (await cache.match('./index.html')) ?? Response.error();
+        return Response.error();
+      })
   );
 });

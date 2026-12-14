@@ -53,7 +53,7 @@
 4. 等一两分钟，打开 `https://你的用户名.github.io/moyu/`。
 5. 在 iPhone 的 Safari 里点"分享"→"添加到主屏幕"。**以后都从主屏图标进入**：Safari 里打开和主屏图标打开，是两份互不相通的数据。
 
-更新时把改过的文件重新上传，然后在 App 里刷新一次即可。
+发布时修改 `js/util.js` 的 `APP_VERSION`，运行 `npm run release:pwa` 同步 Service Worker、首页和 manifest 资源的版本，再运行 `npm test` 并推送发布分支。Pages 部署完成后，在 App 的「设置 → 关于」点「检查更新并刷新」。
 
 ## 第一次使用
 

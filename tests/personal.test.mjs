@@ -81,24 +81,25 @@ test('个人版升级只清理自己的旧缓存，离线查找不读取其他�
   const handlers = {}, deleted = [], opened = [];
   const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
   vm.runInNewContext(source, {
-    self: { addEventListener: (type, fn) => handlers[type] = fn, clients: { claim: async () => {} }, location: { origin: 'https://yl2c.github.io' } },
+    self: { addEventListener: (type, fn) => handlers[type] = fn, clients: { claim: async () => {} },
+      location: { origin: 'https://yl2c.github.io', href: 'https://yl2c.github.io/moyu/sw.js' } },
     caches: {
       keys: async () => ['moyu-v0.6.14', 'yl2c-cache', 'moyu-yl2c-personal-old', 'moyu-yl2c-personal-0.6.14-personal.3', 'moyu-yl2c-personal-' + APP_VERSION],
       delete: async key => deleted.push(key),
       open: async key => { opened.push(key); return { match: async req => req === './index.html' ? 'personal-index' : undefined }; },
     },
-    URL, fetch: async () => { throw new Error('offline'); }, setTimeout: () => {},
+    URL, Response, fetch: async () => { throw new Error('offline'); }, setTimeout: () => {},
   });
   let finished;
   handlers.activate({ waitUntil: p => finished = p }); await finished;
   assert.deepEqual(deleted, ['moyu-yl2c-personal-old', 'moyu-yl2c-personal-0.6.14-personal.3']);
-  handlers.fetch({ request: { method: 'GET', url: 'https://yl2c.github.io/moyu/' }, respondWith: p => finished = p });
+  handlers.fetch({ request: { method: 'GET', mode: 'navigate', url: 'https://yl2c.github.io/moyu/' }, respondWith: p => finished = p });
   assert.equal(await finished, 'personal-index');
   assert.deepEqual(opened, ['moyu-yl2c-personal-' + APP_VERSION]);
 });
 
-test('安装新版逐个绕过 HTTP 缓存，资源全部就绪后才启用', async () => {
-  const handlers = {}, requests = [];
+async function installWorker(missing) {
+  const handlers = {}, core = [], optional = [], warnings = [];
   let activate = false;
   const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
   vm.runInNewContext(source, {
@@ -107,25 +108,48 @@ test('安装新版逐个绕过 HTTP 缓存，资源全部就绪后才启用', as
       location: { origin: 'https://yl2c.github.io', href: 'https://yl2c.github.io/moyu/sw.js' },
       skipWaiting: async () => { activate = true; },
     },
-    caches: { open: async () => ({ addAll: async (assets) => {
-      assert.equal(activate, false);
-      requests.push(...assets);
-    } }) },
-    URL, Request,
+    caches: { open: async () => ({
+      addAll: async requests => {
+        assert.equal(activate, false);
+        core.push(...requests);
+        if (core.some(request => new URL(request.url).pathname.endsWith(missing))) throw new Error('HTTP 404');
+      },
+      add: async request => {
+        assert.equal(activate, false);
+        optional.push(request);
+        if (new URL(request.url).pathname.endsWith(missing)) throw new Error('HTTP 404');
+      },
+    }) },
+    URL, Request, AbortController, console: { warn: (...args) => warnings.push(args) }, setTimeout, clearTimeout,
   });
   let finished;
-  handlers.install({ waitUntil: p => finished = p }); await finished;
-  assert.ok(activate);
-  assert.ok(requests.some(r => r.url === 'https://yl2c.github.io/moyu/css/app.css'));
-  assert.ok(requests.some(r => r.url === 'https://yl2c.github.io/moyu/js/views/play.js'));
-  assert.ok(requests.every(r => r.cache === 'reload'));
+  handlers.install({ waitUntil: p => finished = p });
+  return { finished, core, optional, warnings, passed: () => activate };
+}
+
+test('可选 Phone 资源 404 只警告，核心与可选请求都绕过旧 HTTP 缓存', async () => {
+  const worker = await installWorker('/css/phone.css');
+  await worker.finished;
+  assert.ok(worker.passed());
+  assert.ok(worker.core.some(r => r.url.endsWith('/css/app.css')));
+  assert.ok(worker.optional.some(r => r.url.endsWith('/server/vertex-policy.mjs')));
+  assert.deepEqual(Array.from(worker.warnings[0][1]), ['./css/phone.css']);
+  assert.ok([...worker.core, ...worker.optional].every(r => r.cache === 'reload'));
+});
+
+test('核心资源 404 拒绝安装，未请求启用新 worker', async () => {
+  const worker = await installWorker('/css/app.css');
+  await assert.rejects(worker.finished, /404/);
+  assert.equal(worker.passed(), false);
+  assert.equal(worker.optional.length, 0);
 });
 
 test('在线取文件必须重新核验服务器，离线可回退，第三方 API 不拦截', async () => {
   const handlers = {}, fetched = [], saved = [];
   const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
   vm.runInNewContext(source, {
-    self: { addEventListener: (type, fn) => handlers[type] = fn, location: { origin: 'https://yl2c.github.io' } },
+    self: { addEventListener: (type, fn) => handlers[type] = fn,
+      location: { origin: 'https://yl2c.github.io', href: 'https://yl2c.github.io/moyu/sw.js' } },
     caches: { open: async () => ({ put: async (req, res) => saved.push(await res.text()) }) },
     fetch: async (req, init) => { fetched.push({ url: req.url, cache: init.cache }); return new Response('新版右侧按钮'); },
     URL, setTimeout: () => {},
