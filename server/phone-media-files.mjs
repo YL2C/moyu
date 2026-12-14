@@ -155,6 +155,18 @@ export async function openMediaStore(directory, maxBytes) {
     if (!MEDIA_ID.test(id)) throw mediaError(400, 'invalid_id', '媒体编号格式无效');
     return join(directory, id);
   };
+  // Existing assets and fallback originals have extensionless names.
+  async function storedPath(id) {
+    const legacy = location(id);
+    const webp = legacy + '.webp';
+    try {
+      if (!(await lstat(webp)).isFile()) throw mediaError(404, 'missing', '媒体不存在');
+      return webp;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return legacy;
+    }
+  }
   return {
     async put(buffer, signal) {
       if (buffer.length > maxBytes) throw tooLarge();
@@ -172,7 +184,7 @@ export async function openMediaStore(directory, maxBytes) {
         await handle.close();
         handle = null;
         signal.throwIfAborted();
-        await rename(temp, location(assetId));
+        await rename(temp, location(assetId) + (metadata.mime === 'image/webp' ? '.webp' : ''));
         created = false;
         return { assetId, ...metadata };
       } finally {
@@ -183,7 +195,7 @@ export async function openMediaStore(directory, maxBytes) {
     async get(id) {
       let file;
       try {
-        file = await open(location(id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        file = await open(await storedPath(id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const st = await file.stat();
         if (!st.isFile()) throw mediaError(404, 'missing', '媒体不存在');
         if (st.size > maxBytes) throw tooLarge();
@@ -195,7 +207,7 @@ export async function openMediaStore(directory, maxBytes) {
       } finally { await file?.close(); }
     },
     async delete(id) {
-      const file = location(id);
+      const file = await storedPath(id);
       try {
         if (!(await lstat(file)).isFile()) throw mediaError(404, 'missing', '媒体不存在');
         await unlink(file);

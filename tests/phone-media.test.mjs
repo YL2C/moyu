@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
 import { mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -44,7 +46,7 @@ async function media(t, settings = {}) {
   return { call, restart, dir };
 }
 
-test('媒体上传、读取、重启持久化、删除幂等与安全响应头', async t => {
+test('PNG 数据块损坏时转码回退原图、读取、重启持久化、删除幂等与安全响应头', async t => {
   const { call, dir, restart } = await media(t);
   assert.equal((await (await call('/health', {}, false)).json()).ok, true);
   const response = await call('/media/assets', { method: 'POST', body: form(png, 'text/plain') });
@@ -201,5 +203,44 @@ test('媒体服务默认允许二十四个请求，环境变量可调整共享�
       assert.equal((await call('/media/assets/' + 'a'.repeat(48))).status, 503);
     } finally { gate.resolve(); }
     for (const result of await Promise.all(pending)) assert.notEqual(result.status, 503);
+  }
+});
+
+test('远程 768×1024 PNG 实际转成 WebP，重启可读可删，上传大图等比缩放', async t => {
+  const sharp = createRequire(new URL('../server/package.json', import.meta.url))('sharp');
+  const raw = { width: 768, height: 1024, channels: 3 };
+  const original = await sharp(randomBytes(raw.width * raw.height * 3), { raw }).png().toBuffer();
+  const { call, dir, restart } = await media(t, {
+    resolve: async () => [{ address: '8.8.8.8', family: 4 }],
+    request(url, options, respond) {
+      const upstream = Readable.from([original]);
+      upstream.statusCode = 200;
+      upstream.headers = { 'content-type': 'image/png' };
+      queueMicrotask(() => respond(upstream));
+      return new EventEmitter();
+    },
+  });
+  const imported = await call('/media/import', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://cdn.test/photo.png' }) });
+  assert.equal(imported.status, 201);
+  const record = await imported.json();
+  const path = '/media/assets/' + record.assetId;
+  const stored = await readFile(dir + '/' + record.assetId + '.webp');
+  assert.deepEqual(record, { assetId: record.assetId, mime: 'image/webp', width: 768, height: 1024, bytes: stored.length });
+  assert.ok(stored.length < original.length / 2);
+  t.diagnostic('PNG ' + original.length + ' bytes → WebP ' + stored.length + ' bytes');
+  assert.equal((await sharp(stored).metadata()).format, 'webp');
+  await restart();
+  const response = await call(path);
+  assert.equal(response.headers.get('content-type'), 'image/webp');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), stored);
+  assert.equal((await call(path, { method: 'DELETE' })).status, 200);
+  assert.deepEqual(await readdir(dir), []);
+  for (const width of [1600, 320]) {
+    const photo = await sharp(original).resize(width, width / 2, { fit: 'fill' }).png().toBuffer();
+    const result = await (await call('/media/assets', { method: 'POST', body: form(photo) })).json();
+    assert.equal(result.mime, 'image/webp');
+    assert.equal(result.width, Math.min(width, 1024));
+    assert.equal(result.height, result.width / 2);
   }
 });

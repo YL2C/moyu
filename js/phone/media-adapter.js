@@ -35,6 +35,29 @@ async function readImage(response) {
   return response.blob();
 }
 
+function safeDetail(message, token) {
+  return typeof message === 'string' ? message.replaceAll(token, '[已隐藏]')
+    .replace(/https?:\/\/\S+|Bearer\s+\S+/gi, '[已隐藏]').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+}
+
+async function httpFailure(response, token) {
+  const { status } = response;
+  const fallback = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
+    413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片',
+    503: '媒体服务繁忙，稍后重试', 504: '媒体服务响应超时' }[status];
+  let reason;
+  try {
+    const type = response.headers.get('Content-Type') || '';
+    if (type.includes('json')) {
+      const data = await response.json();
+      reason = data?.message || data?.error?.message || data?.error || data?.code;
+    } else if (type.startsWith('text/plain')) reason = await response.text();
+    else await response.body?.cancel();
+  } catch { /* Even an unreadable error body has a useful HTTP status. */ }
+  const detail = safeDetail(reason, token) || fallback;
+  return Object.assign(new Error('媒体服务返回 HTTP ' + status + (detail ? '：' + detail : '')), { status });
+}
+
 function backoff(ms, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -79,16 +102,17 @@ export function createPhoneMediaAdapter() {
         const response = await fetch(settings.url + path, { method, body, headers,
           signal: deadline, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
         if (response.ok) return await read(response);
-        await response.body?.cancel().catch(() => {});
-        const reason = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
-          413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片',
-          503: '媒体服务繁忙，稍后重试', 504: '媒体服务响应超时' }[response.status];
-        throw Object.assign(new Error('媒体服务返回 HTTP ' + response.status + (reason ? '：' + reason : '')), { status: response.status });
+        throw await httpFailure(response, settings.token);
       } catch (error) {
         combined.throwIfAborted();
         const transient = [502, 503, 504].includes(error.status) ||
           ['TypeError', 'NetworkError', 'TimeoutError', 'AbortError'].includes(error.name);
-        if (!transient || method === 'DELETE' || attempt >= retryDelays.length) throw error;
+        if (!transient || method === 'DELETE' || attempt >= retryDelays.length) {
+          if (error.status || !transient) throw error;
+          const detail = safeDetail(error.message, settings.token);
+          const kind = error.name === 'TimeoutError' ? '媒体服务响应超时' : error.name;
+          throw new Error(kind + (detail ? '：' + detail : ''), { cause: error });
+        }
         await backoff(retryDelays[attempt], combined);
       }
     }
@@ -107,7 +131,9 @@ export function createPhoneMediaAdapter() {
       if (released) return;
       released = true;
       // Loaded URLs belong to the Phone session, including gaps between views.
-      if (!--entry.refs && !entry.url && entries.get(assetId) === entry) evict(assetId, entry);
+      if (--entry.refs || entries.get(assetId) !== entry) return;
+      if (!entry.url) evict(assetId, entry);
+      else trimCache();
     };
   }
 
@@ -115,14 +141,20 @@ export function createPhoneMediaAdapter() {
   function touch(assetId, entry) {
     entries.delete(assetId);
     entries.set(assetId, entry);
+    trimCache();
+  }
+
+  // Live handles pin a URL until the last view releases it. If all are pinned
+  // the cache may briefly exceed the limit, then shrinks on release.
+  function trimCache() {
     if (entries.size <= maxCachedImages) return;
-    let loaded = 0, oldest;
-    for (const pair of entries) {
-      if (!pair[1].url) continue;
-      oldest ??= pair;
-      if (++loaded > maxCachedImages) {
-        evict(...oldest);
-        break;
+    let loaded = 0;
+    for (const entry of entries.values()) if (entry.url) loaded++;
+    for (const [id, entry] of entries) {
+      if (loaded <= maxCachedImages) break;
+      if (entry.url && !entry.refs) {
+        evict(id, entry);
+        loaded--;
       }
     }
   }
@@ -130,8 +162,9 @@ export function createPhoneMediaAdapter() {
   function acquireCachedImage(assetId) {
     const entry = entries.get(assetId);
     if (!entry?.url) return null;
+    const release = retain(assetId, entry);
     touch(assetId, entry);
-    return { url: entry.url, release: retain(assetId, entry) };
+    return { url: entry.url, release };
   }
 
   return {

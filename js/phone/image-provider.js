@@ -184,8 +184,7 @@ export function createPhoneImageProvider({ getConfig, getStyles, media }) {
       return await media.upload(file, { signal });
     } catch (error) {
       signal?.throwIfAborted();
-      const reason = Number.isInteger(error?.status) ? error.message : error?.name === 'TimeoutError' ? '媒体服务响应超时' :
-        '请检查媒体服务地址、网络和跨域权限';
+      const reason = error?.message?.replace(/https?:\/\/\S+/gi, '[已隐藏]') || error?.name || '媒体转存失败';
       throw imageFailure('media_transfer_failed', '图片已生成，转存到 Phone 媒体服务失败：' + reason);
     }
   };

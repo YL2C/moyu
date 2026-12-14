@@ -1,12 +1,38 @@
+import sharp from 'sharp';
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { isAbsolute } from 'node:path';
 import { stat } from 'node:fs/promises';
-import { openMediaStore, readBounded, readMultipart, mediaError, DEFAULT_MAX_BYTES, MEDIA_ID } from './phone-media-files.mjs';
+import { MAX_PIXELS, inspectImage, openMediaStore, readBounded, readMultipart, mediaError, DEFAULT_MAX_BYTES, MEDIA_ID } from './phone-media-files.mjs';
 import { importMediaBytes } from './phone-media-fetch.mjs';
 
-export const MEDIA_VERSION = '1.0.0';
+export const MEDIA_VERSION = '1.0.1';
+
+// Limit decoding separately from HTTP concurrency on the 384 MiB media host.
+sharp.cache(false);
+sharp.concurrency(1);
+let encoding = Promise.resolve();
+function prepareImage(buffer, maxBytes, signal) {
+  const input = inspectImage(buffer); // Reject invalid types and dimensions before decoding.
+  if (input.mime === 'image/webp' && Math.max(input.width, input.height) <= 1024) return buffer;
+  const job = encoding.then(async () => {
+    signal.throwIfAborted();
+    try {
+      const webp = await sharp(buffer, { limitInputPixels: MAX_PIXELS })
+        .autoOrient()
+        .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 82 }).toBuffer();
+      if (webp.length <= maxBytes && inspectImage(webp).mime === 'image/webp') return webp;
+    } catch {
+      console.warn('Phone media WebP conversion failed, preserving validated original');
+    }
+    return buffer;
+  });
+  encoding = job.then(() => {}, () => {});
+  return job;
+}
+
 const digest = value => createHash('sha256').update(value).digest();
 const json = (res, code, payload) => res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(payload));
 const timeoutError = () => mediaError(504, 'timeout', '媒体操作已超时');
@@ -71,7 +97,8 @@ export async function createMediaServer({ token, origins = [], directory, maxByt
           try { input = JSON.parse(body.toString('utf8')); } catch { throw mediaError(400, 'invalid_json', '导入参数无效'); }
           buffer = await importMediaBytes(input?.url, { maxBytes, signal, resolve, request });
         }
-        const metadata = await store.put(buffer, signal);
+        const prepared = await prepareImage(buffer, maxBytes, signal);
+        const metadata = await store.put(prepared, signal);
         if (!res.destroyed) json(res, 201, metadata);
       } else if (asset !== undefined && (req.method === 'GET' || req.method === 'DELETE')) {
         if (!MEDIA_ID.test(asset)) throw mediaError(400, 'invalid_id', '媒体编号格式无效');

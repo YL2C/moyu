@@ -6,6 +6,8 @@
 <style>iframe{width:min(100%,420px);height:680px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
 <pre id="report">正在验证微信与朋友圈生图…</pre>
 <script type="module">
+import { createPhoneMediaAdapter } from '../js/phone/media-adapter.js';
+import { showImage } from '../js/phone/wechat-dom.js';
 import { createPhoneImageProvider } from '../js/phone/image-provider.js';
 import { db, phoneMediaLocal } from '../js/db.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
@@ -47,7 +49,7 @@ const revoked = [];
 let releaseOldGroup;
 let oldGroupSignal;
 let groupCalls = 0;
-let failMoments = true;
+let failMoments = true, transferAttempts = 0;
 
 try {
   const large = document.createElement('canvas');
@@ -86,6 +88,31 @@ try {
   } finally {
     HTMLCanvasElement.prototype.toBlob = encode;
     window.fetch = nativeFetch;
+  }
+  const media = createPhoneMediaAdapter();
+  const view = new AbortController();
+  const host = document.body.appendChild(document.createElement('div'));
+  try {
+    await media.saveSettings({ url: 'https://media.fixture.test', token: mediaToken });
+    window.fetch = async () => new Response(image, { headers: { 'Content-Type': 'image/png' } });
+    showImage(host, privateAsset, { media, signal: view.signal });
+    const mounted = await until(() => host.querySelector('img'), '在屏图片');
+    await mounted.decode();
+    const pinned = mounted.src;
+    for (let i = 0; i < 85; i++) (await media.acquireImage(String(i).padStart(48, '0'))).release();
+    const probe = new Image();
+    probe.src = pinned;
+    await probe.decode();
+    check(mounted.isConnected && mounted.naturalWidth === 1 && media.acquireCachedImage('0'.repeat(48)) === null,
+      '超过 80 张后在屏 Blob URL 仍能重新解码，闲置缓存已被淘汰');
+    view.abort();
+    (await media.acquireImage(groupAsset)).release();
+    check(!media.acquireCachedImage(privateAsset), '卸载后的旧图可以正常淘汰');
+  } finally {
+    window.fetch = nativeFetch;
+    view.abort();
+    host.remove();
+    media.dispose();
   }
   await db.delStory(browserFixture);
   await phoneMediaLocal.put(null);
@@ -154,7 +181,10 @@ try {
         if (url.endsWith('/import')) {
           const { url: source } = JSON.parse(init.body);
           imports.push(source);
-          if (source.endsWith(momentsAsset) && failMoments) return Response.json({}, { status: 502 });
+          if (source.endsWith(momentsAsset) && failMoments) {
+            if (++transferAttempts < 4) return Response.json({ message: '临时繁忙' }, { status: 503 });
+            return Response.json({ message: '远端图片读取超时' }, { status: 504 });
+          }
           return result(source.replace(cdn, ''));
         }
         if (init.method === 'POST' && url.endsWith('/assets')) {
@@ -299,6 +329,8 @@ try {
   await app.click('生成', await app.card('朋友圈风景', 'idle'));
   check((await app.card('朋友圈风景', 'error')).textContent.includes('转存到 Phone 媒体服务失败') &&
     !app.find('.moments-feed img[src^="https:"]'), '媒体转存失败保持可重试状态，不渲染临时外链');
+  check(transferAttempts === 4 && app.find('.wechat-feedback[data-error=true]:not([hidden])')?.textContent
+    .includes('HTTP 504：远端图片读取超时'), '三次重试后顶部提示最后一次 HTTP 状态及服务端原因');
   failMoments = false;
   await app.click('重试', await app.card('朋友圈风景', 'error'));
   const momentsImage = await app.showImage('朋友圈风景');

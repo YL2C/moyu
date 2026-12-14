@@ -126,3 +126,35 @@ test('媒体导入超时与 502 可恢复，主动取消后停止重试', async 
   assert.equal(attempts, 4);
   media.dispose();
 });
+
+test('全部缓存均有引用时延迟淘汰，直到最后一个引用释放', async t => {
+  const media = createPhoneMediaAdapter();
+  await media.saveSettings({ url: 'https://media.test', token: 'm'.repeat(40) });
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  t.mock.method(globalThis, 'fetch', async () => new Response('image', { headers: { 'Content-Type': 'image/png' } }));
+  const handles = await Promise.all(Array.from({ length: 81 }, (_, i) => media.acquireImage(String(i).padStart(48, '0'))));
+  const extra = media.acquireCachedImage('0'.repeat(48));
+  handles[0].release();
+  assert.equal(revoke.mock.callCount(), 0);
+  extra.release();
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments[0]), [handles[0].url]);
+  media.dispose();
+});
+
+test('三次重试耗尽后保留最后一次网络错误并隐藏临时链接及口令', async t => {
+  const media = createPhoneMediaAdapter();
+  const token = 'm'.repeat(40);
+  await media.saveSettings({ url: 'https://media.test', token });
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++attempts < 4) return new Response('', { status: 503 });
+    throw new TypeError('Network connection lost https://cdn.test/?secret=1 ' + token);
+  });
+  await assert.rejects(media.importUrl('https://cdn.test/photo'), error => {
+    assert.match(error.message, /TypeError.*Network connection lost/);
+    assert.ok(!error.message.includes(token) && !error.message.includes('secret'));
+    return true;
+  });
+  assert.equal(attempts, 4);
+  media.dispose();
+});

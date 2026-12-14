@@ -1,0 +1,6 @@
+*
+!package.json
+!package-lock.json
+!phone-media.mjs
+!phone-media-files.mjs
+!phone-media-fetch.mjs
