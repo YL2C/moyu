@@ -69,6 +69,7 @@ try {
           ? { nickname: '临街散步的人', verified: false } : actor }),
         ...(platform === 'weibo' && i === 2 && { authorId: 'npc_99', authorName: '临街散步的人', likeCount: '7' }),
         ...(platform === 'moments' && i === 0 && { author: 'unknown', authorName: '港湾路人', likeCount: '12' }),
+        ...(platform === 'rednote' && { hearts: '1.2k', favorites: '284' }),
         title: '第 ' + number + ' 轮笔记 ' + i,
         text: target ? '讨论 ' + target + ' · 第 ' + number + ' 轮' : '第 ' + number + ' 轮内容 ' + i,
         topics: platform === 'weibo' && !target ? ['##' + rankedTopics[i % 3] + '##'] : ['港湾'],
@@ -165,6 +166,14 @@ try {
     '点刷新立即禁用并显示顶栏生成态');
   pull(find('.phone-social-content'));
   check(calls.weibo === 1, '刷新按钮和下拉共享同一请求');
+  w.location.hash = '#/play/' + storyId;
+  await until(() => !find('.moyu-phone-root') && find('.play-mode-switch'), '微博退回主故事');
+  w.location.hash = '#/phone/' + storyId;
+  await until(() => find('.moyu-phone-app'), '重进微博');
+  await click('微博');
+  await page('feed');
+  check(field('刷新').disabled && status()?.textContent.includes('生成中') && calls.weibo === 1,
+    '微博跨主界面重挂恢复同一请求及生成锁');
   release();
   await until(() => status()?.textContent.includes('已刷新 3 条内容'), '微博刷新横幅');
   await until(() => find('.weibo-post[data-new-content]'), '微博刷新结果');
@@ -322,11 +331,17 @@ try {
   check((await posts('rednote')).length === 6 && calls.rednote === 2 && find('.rn-feed-grid').children.length === 6,
     '小红书按设置生成六条双列笔记');
   await until(() => status()?.textContent.includes('已刷新 6 条内容'), '小红书刷新横幅');
+  check(find('.rn-card-count').textContent === '1200', '双列笔记显示带单位的点赞数');
   await click('查看笔记 第 2 轮笔记 0');
   await page('post');
+  check(field('点赞').textContent === '1200' && field('收藏笔记').textContent === '284', '笔记详情点赞与收藏保留解析计数');
   check(!status() && field('小红书返回').getBoundingClientRect().height >= 36 &&
     w.getComputedStyle(field('小红书返回')).color !== 'rgb(255, 255, 255)' &&
     find('.rn-app-title').textContent === '笔记详情', '笔记详情显示返回顶栏且无刷新横幅');
+  await click('点赞');
+  await until(() => field('取消点赞') && !find('.rednote-app[aria-busy]'), '赞计数提交');
+  await click('收藏笔记');
+  await until(() => field('取消收藏') && !find('.rednote-app[aria-busy]'), '收藏计数提交');
   pull(find('.rn-comments'));
   pull(find('.rn-track'), 90, 12);
   check(calls.rednote === 2 && find('.rn-track'), '评论滚动及画廊手势不刷新社区');
@@ -335,8 +350,10 @@ try {
   pending = pauseRefresh('rednote');
   await click('刷新');
   const detached = await pending;
+  check(find('.rn-card-count').textContent === '1201', '返回列表保留本机新增点赞');
   await click('查看笔记 第 2 轮笔记 0');
   await page('post');
+  check(field('取消点赞').textContent === '1201' && field('取消收藏').textContent === '285', '重进详情点赞与收藏各增加一次');
   check(!status() && !detached.signal.aborted, '生成中打开笔记不取消请求也不显示列表提示');
   await home();
   await click('微博');

@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const APP_VERSION = '0.6.16-personal.75-phone-v1.1.13';
+const APP_VERSION = '0.6.16-personal.75-phone-v1.1.14';
 const CACHE = CACHE_PREFIX + APP_VERSION;
 const CORE_ASSETS = [
   './',
@@ -44,6 +44,7 @@ const OPTIONAL_ASSETS = [
   './js/phone/community-service.js',
   './js/phone/generated-json.js',
   './js/phone/phone-actions.js',
+  './js/phone/session-tasks.js',
   './js/phone/phone-controls.js',
   './js/phone/rednote-adapter.js',
   './js/phone/weibo-view.js',

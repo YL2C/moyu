@@ -62,6 +62,7 @@ with TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Si
                     const { phoneIdentityId: author } = await storage.readSpace(spaceId);
                     for (const [id, title, descriptions] of [
                         ['gallery', '两张图的笔记', ['第一张未生成', '生成第二张作为封面']],
+                        ['detached', '离页完成', ['后台图片']],
                         ['transfer', '转存失败测试', ['转存错误']],
                         ['quota', '本机写入失败测试', ['存档错误']],
                     ]) {
@@ -88,7 +89,30 @@ with TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Si
                 tap("查看笔记 两张图的笔记")
                 tap("第 2 张图")
                 second = page.locator(".rn-slide").nth(1)
+                page.evaluate("""() => {
+                    const send = window.fetch.bind(window);
+                    const gate = Promise.withResolvers();
+                    window.releaseGeneration = gate.resolve;
+                    window.fetch = async (url, init) => {
+                        if (String(url).endsWith('/images/generations')) {
+                            window.running = init.signal;
+                            await gate.promise;
+                        }
+                        return send(url, init);
+                    };
+                }""")
                 tap("生成", second)
+                page.wait_for_function("!!window.running")
+                page.evaluate("location.hash = '#/'")
+                page.locator(".moyu-phone-root").wait_for(state="detached")
+                page.evaluate("location.hash = '#/phone/local-proof'")
+                tap("小红书")
+                tap("查看笔记 两张图的笔记")
+                tap("第 2 张图")
+                expect(second).to_contain_text("正在生成")
+                expect(second.get_by_role("button", name="取消")).to_be_visible()
+                assert page.evaluate("!window.running.aborted")
+                page.evaluate("window.releaseGeneration()")
                 image = second.locator("img")
                 expect(image).to_have_attribute("src", re.compile("^blob:"))
                 image.evaluate("(img) => img.decode()")
@@ -158,6 +182,38 @@ with TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Si
                 assert slot["assetId"] is None and slot["generationError"] == "image_save_failed"
                 assert all(path.name.startswith(asset_id) for path in media_dir.iterdir())
                 print("通过：媒体 401 和 IndexedDB 写入失败均显示顶部原因，回滚槽位并清理已转存文件", flush=True)
+                page.evaluate("""async ({ endpoint, token }) => {
+                    const send = window.fetch.bind(window);
+                    const gate = Promise.withResolvers();
+                    window.completeDetached = gate.resolve;
+                    window.fetch = async (url, init) => {
+                        if (String(url).endsWith('/images/generations')) {
+                            window.detachedSignal = init.signal;
+                            await gate.promise;
+                        }
+                        return send(url, init);
+                    };
+                }""", {"endpoint": endpoint, "token": TOKEN})
+                tap("小红书返回")
+                tap("查看笔记 离页完成")
+                tap("生成", page.locator(".rn-slide"))
+                page.wait_for_function("!!window.detachedSignal")
+                page.evaluate("location.hash = '#/'")
+                page.locator(".moyu-phone-root").wait_for(state="detached")
+                assert page.evaluate("!window.detachedSignal.aborted")
+                page.evaluate("window.completeDetached()")
+                page.wait_for_function("""async spaceId => {
+                    const { createPhoneStorageAdapter } = await import('/js/phone/storage-adapter.js');
+                    const storage = createPhoneStorageAdapter({});
+                    try { return !!(await storage.read('post', spaceId, 'detached')).gallery[0].assetId; }
+                    finally { storage.dispose(); }
+                }""", arg=space_id)
+                page.evaluate("location.hash = '#/phone/local-proof'")
+                tap("小红书")
+                expect(page.locator('[data-post-id="detached"] .rn-card-photo img')).to_be_visible()
+                tap("查看笔记 离页完成")
+                expect(page.locator(".rn-slide img")).to_be_visible()
+                print("通过：生图离页完成后重进列表与详情显示已落盘图片")
                 browser.close()
         finally:
             server.terminate()

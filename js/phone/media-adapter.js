@@ -24,6 +24,19 @@ function waitFor(promise, signal) {
   });
 }
 
+const busyDelays = [500, 1200, 2500];
+function backoff(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    function stop() { clearTimeout(timer); reject(signal.reason); }
+    signal.addEventListener('abort', stop, { once: true });
+  });
+}
+
 export function createPhoneMediaAdapter() {
   const entries = new Map();
   let controller = new AbortController();
@@ -48,12 +61,18 @@ export function createPhoneMediaAdapter() {
     if (!settings) throw new Error('请先配置 Phone 媒体服务');
     const headers = { Authorization: 'Bearer ' + settings.token };
     if (json) headers['Content-Type'] = 'application/json';
-    const response = await fetch(settings.url + path, { method, body, headers,
-      signal: combined, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+    let response;
+    for (let attempt = 0; ; attempt++) {
+      response = await fetch(settings.url + path, { method, body, headers,
+        signal: combined, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+      if (response.status !== 503 || method === 'DELETE' || attempt >= busyDelays.length) break;
+      await response.body?.cancel();
+      await backoff(busyDelays[attempt], combined);
+    }
     if (!response.ok) {
       await response.body?.cancel();
       const reason = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
-        413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片' }[response.status];
+        413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片', 503: '媒体服务繁忙，稍后重试' }[response.status];
       throw Object.assign(new Error('媒体服务返回 HTTP ' + response.status + (reason ? '：' + reason : '')), { status: response.status });
     }
     return response;

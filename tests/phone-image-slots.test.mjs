@@ -194,3 +194,57 @@ test('自动生图只订阅新插入有效槽位，失败不重跑，恢复和�
   assert.equal(globalThis.fetch.mock.callCount(), 1);
   assert.equal((await db.kvGet(recordKey('message', old))).media[0].generationStatus, 'idle');
 });
+
+test('503 重试仅重放媒体请求，URL 与二进制转存后正常落盘，读图也可恢复', async t => {
+  const media = createPhoneMediaAdapter();
+  const { storage, images, write } = await fixture(t, 'busy-media', media);
+  await media.saveSettings({ url: 'https://media.fixture.test', token: 'm'.repeat(40) });
+  let generations = 0;
+  const hits = new Map();
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.startsWith(upstream)) return Response.json({ data: [++generations === 1 ? { url: temporary } : { b64_json: base64 }] });
+    const count = (hits.get(url) ?? 0) + 1;
+    hits.set(url, count);
+    if (count <= (url.endsWith('import') ? 2 : 1)) return new Response('', { status: 503 });
+    if (init.method === 'GET') return new Response(Buffer.from(base64, 'base64'), { headers: { 'Content-Type': 'image/png' } });
+    return Response.json({ assetId }, { status: 201 });
+  });
+  for (const id of ['busy-url', 'busy-upload']) {
+    const ref = await write(id);
+    await images.start(ref);
+    assert.equal((await storage.readImageSlot(ref)).assetId, assetId);
+  }
+  (await media.acquireImage(assetId)).release();
+  assert.equal(generations, 2);
+  assert.deepEqual([...hits.values()], [3, 2, 2]);
+});
+
+test('自动生图与转存共用两个并发名额，队列中取消不请求供应商', async t => {
+  const gate = wait();
+  let started = 0, active = 0, peak = 0;
+  const media = { getSettings: async () => ({}), async importUrl() {
+    await gate.promise;
+    active--;
+    return { assetId };
+  } };
+  const { storage, images, write, spaceId } = await fixture(t, 'auto-queue', media);
+  t.mock.method(globalThis, 'fetch', async () => {
+    started++;
+    peak = Math.max(peak, ++active);
+    return Response.json({ data: [{ url: temporary }] });
+  });
+  await storage.updateSpace(spaceId, { prefs: { imageAuto: true } });
+  const refs = [];
+  for (let i = 0; i < 6; i++) refs.push(await write('queued-' + i));
+  try {
+    const slot = await until(async () => {
+      const item = await storage.readImageSlot(refs[5]);
+      return started >= 2 && item.generationStatus === 'generating' && item;
+    });
+    assert.equal(started, 2);
+    await images.cancel(refs[5], slot.generationAttemptId);
+  } finally { gate.resolve(); }
+  for (const ref of refs.slice(0, 5)) await until(async () => (await storage.readImageSlot(ref)).assetId);
+  assert.equal(started, 5);
+  assert.equal(peak, 2);
+});

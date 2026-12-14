@@ -1,3 +1,4 @@
+import { watchFailure, imageFailureKey } from './session-tasks.js';
 import { skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
@@ -226,6 +227,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       content.replaceChildren(page);
       root.scrollTop = scrollTop;
       actions.sync();
+      watchFailure(imageFailureKey(spaceId, platform), message => feedback(message, true), signal);
       refresh.sync();
     } catch (error) {
       if (signal.aborted) return;

@@ -1,5 +1,6 @@
 import { el } from '../util.js';
-import { communityRefreshJob, observeCommunityRefresh, startCommunityRefresh } from './community-service.js';
+import { phoneTasks, rememberFailure, takeFailure } from './session-tasks.js';
+import { takeCommunityFailure, communityRefreshJob, observeCommunityRefresh, startCommunityRefresh } from './community-service.js';
 
 function errorMessage(error, aborted) {
   const message = error?.message || '操作失败';
@@ -23,14 +24,37 @@ function communityErrorMessage(error) {
     (outputTokens === null ? '上游未报输出用量 · 上限 ' + maxTokens : '输出 ' + outputTokens + ' / ' + maxTokens) + ' token）';
 }
 
-export function createPhoneActions(root, life, className) {
+export function createPhoneActions(root, life, className, retainServices) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示', hidden: true,
     onclick: () => { banner.hidden = true; } }, '×');
   const cancel = el('button', { type: 'button', class: 'phone-feedback-close', hidden: true,
     onclick: () => current?.controller?.abort() }, '取消');
   const banner = el('div', { class: className + ' phone-feedback', hidden: true }, text, close, cancel);
-  let current;
+  let current, sessionKey;
+  function reconnect(key, refresh) {
+    sessionKey = key;
+    const failure = takeFailure(key);
+    if (failure) feedback(failure, true);
+    const job = phoneTasks.wechat.get(key);
+    if (!job || current === job) return;
+    current = job;
+    root.setAttribute('aria-busy', 'true');
+    if (job.generating) {
+      cancel.hidden = false;
+      feedback('生成中…');
+    }
+    job.onTyping = () => { if (!life.aborted && current === job) void refresh(); };
+    job.done.then(() => {
+      if (life.aborted || current !== job) return;
+      current = undefined;
+      cancel.hidden = true;
+      root.removeAttribute('aria-busy');
+      feedback('');
+      sync();
+      void refresh();
+    });
+  }
   root.addEventListener('phone:action-error', event => { feedback(event.detail, true); }, { signal: life });
 
   function feedback(message, error = false) {
@@ -59,8 +83,14 @@ export function createPhoneActions(root, life, className) {
   async function run(operation, { action, quiet = false, cancellable = false } = {}) {
     if (current || life.aborted) return;
     const controller = cancellable ? new AbortController() : null;
-    const signal = controller ? AbortSignal.any([life, controller.signal]) : life;
-    current = { action, generating: !!action && !quiet, controller };
+    const key = cancellable && sessionKey;
+    if (key && phoneTasks.wechat.has(key)) return;
+    const release = key && retainServices?.();
+    const signal = controller?.signal ?? life;
+    let finish;
+    const job = current = { action, generating: !!action && !quiet, controller,
+      done: new Promise(resolve => { finish = resolve; }) };
+    if (key) phoneTasks.wechat.set(key, job);
     root.setAttribute('aria-busy', 'true');
     if (current.generating) feedback('生成中…');
     else feedback('');
@@ -71,15 +101,19 @@ export function createPhoneActions(root, life, className) {
       if (signal.aborted) feedback('操作已取消', true);
       else if (text.textContent === '生成中…') { banner.hidden = true; text.textContent = ''; }
     } catch (error) {
-      if (!life.aborted) feedback(errorMessage(error), true);
+      if (key && (life.aborted || sessionKey !== key)) rememberFailure(key, errorMessage(error));
+      else if (!life.aborted) feedback(errorMessage(error), true);
     } finally {
+      if (key) phoneTasks.wechat.delete(key);
+      finish();
+      if (release) release();
       current = undefined;
       cancel.hidden = true;
       root.removeAttribute('aria-busy');
       sync();
     }
   }
-  return { banner, feedback, run, sync, isBusy: () => !!current, cancel: () => current?.controller?.abort() };
+  return { banner, feedback, run, sync, reconnect, get task() { return current; }, isBusy: () => !!current, cancel: () => current?.controller?.abort() };
 }
 
 export const aiLabel = text => el('span', { 'data-ai-label': text }, text);
@@ -107,6 +141,11 @@ export function createCommunityRefreshControls(root, life, className, {
     const pending = !!job();
     const buttons = [...root.querySelectorAll('[data-community-refresh]')];
     if (!buttons.length) return;
+    const failure = takeCommunityFailure(readSpace(), platform, readTopic());
+    if (failure) {
+      clearTimeout(timer);
+      notice = { text: communityErrorMessage(failure), error: true };
+    }
     for (const button of buttons) {
       button.disabled = pending;
       const label = button.querySelector('[data-ai-label]');

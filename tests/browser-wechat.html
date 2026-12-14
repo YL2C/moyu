@@ -63,7 +63,7 @@ try {
   const d = w.document;
   const realFetch = w.fetch.bind(w);
   let proactiveMode = 'ok';
-  let proactiveSender;
+  let proactiveSender, proactiveGate;
   let replyGate;
   let failReply = false;
   const responseFor = (system, payload) => {
@@ -120,6 +120,7 @@ try {
       calls.push(body.model);
       const proactive = body.messages.find(row => row.role === 'system').content.includes('用户已点击主动来信');
       if (proactive) proactiveSender = JSON.parse(body.messages.at(-1).content).role.id;
+      if (proactive && proactiveGate) await proactiveGate.promise;
       if (proactive && proactiveMode === 'malformed') return json({ choices: [{ message: { content: '{坏' }, finish_reason: 'stop' }] });
       if (proactive && proactiveMode === 'null') return json(answer(null));
       if (proactive && proactiveMode === 'network') throw new TypeError('Failed to fetch');
@@ -178,10 +179,27 @@ try {
   await finish();
   check(!find('.wechat-proactive').disabled && !find('.wechat-feedback').textContent.includes('暂时没有人主动联系'), '主动来信网络失败后可重试');
   proactiveMode = 'malformed';
+  const originalWechat = wechat();
+  proactiveGate = Promise.withResolvers();
   await click('主动来信');
+  await status('生成中');
+  await click('返回手机桌面', find('.moyu-phone-root'));
+  await click('微信');
+  await page('chats');
+  check(find('.wechat-proactive').disabled && find('.wechat-proactive').textContent.includes('生成中'), '主动来信重挂恢复生成锁');
+  await click('返回手机桌面', find('.moyu-phone-root'));
+  proactiveGate.resolve();
+  proactiveGate = null;
+  await until(() => !originalWechat.hasAttribute('aria-busy'), '后台主动来信已失败');
+  await click('微信');
+  await page('chats');
   await status('模型返回格式异常');
   await finish();
   check(!find('.chat-item') && !find('.wechat-proactive').disabled, '主动来信坏 JSON 解锁且未创建会话');
+  await click('返回手机桌面', find('.moyu-phone-root'));
+  await click('微信');
+  await page('chats');
+  check(find('.wechat-feedback').hidden, '离页失败仅补显一次');
   proactiveMode = 'null';
   const beforeNull = calls.length;
   await click('主动来信');
@@ -246,6 +264,14 @@ try {
   find('.chat-input-area').requestSubmit();
   value('输入消息', '');
   check(label('重试回复').disabled && find('.message-right')?.textContent.includes('在海边吗'), '发送后己方气泡已上屏，生成时禁用手动回复');
+  const sentId = find('.chat-message').dataset.messageId;
+  await click('返回手机桌面', find('.moyu-phone-root'));
+  await click('微信');
+  await page('chats');
+  find('.chat-item').click();
+  await page('chat');
+  check(find('.chat-message').dataset.messageId === sentId && label('停止回复') &&
+    find('.wechat-header-title-text').textContent === '对方正在输入…', '重进微信恢复同一条消息的输入状态');
   replyGate.resolve();
   replyGate = null;
   await text('收到：在海边吗');
@@ -356,8 +382,8 @@ try {
   check(true, '微信侧边横滑使用本地路由栈');
 
   await click('微信内返回');
-  await page('contact');
-  await click('微信内返回');
+  await page('chats');
+  await click('通讯录');
   await page('contacts');
   await click('发起群聊', find('.wechat-contacts'));
   await page('thread');

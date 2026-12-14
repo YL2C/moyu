@@ -15,6 +15,7 @@ Phone 文字、结构数据与 assetId 进入 Vault，使用墨游既有端到�
 | MEDIA_TOKEN | 至少 32 个可打印 ASCII 字符。独立随机口令，可用 openssl rand -hex 32 生成。 |
 | MEDIA_ORIGINS | 逗号分隔的完整 Origin，例如 https://yl2c.github.io。不要添加路径或通配符。 |
 | MEDIA_DIR | 绝对数据目录。默认 /var/lib/moyu-phone-media，目录权限 0700，资产 0600。 |
+| MEDIA_MAX_CONCURRENT | 读取、上传、导入和删除共享的并发上限，默认 12，须为正整数。 |
 | MEDIA_MAX_BYTES | 单文件字节上限。默认 8388608，允许配置到 33554432。 |
 
 支持静态 JPEG、PNG 和 WebP。最大单边 8192 像素，最大总像素数 33554432。文件头校验用于确认类型、基本结构与尺寸，不做完整图像解码。拒绝动画 PNG 和 WebP。上传与 URL 响应受大小、超时及并发限制。远程导入只接受 HTTPS 公网地址，拒绝重定向。
@@ -29,7 +30,7 @@ docker compose --env-file .env.phone-media -f compose.phone-media.yaml -p moyu-p
 curl --fail --silent http://127.0.0.1:8790/health
 ~~~
 
-首次启动前在 server 目录创建权限为 0600 的 .env.phone-media，填入 MEDIA_TOKEN、MEDIA_ORIGINS 和可选的 MEDIA_MAX_BYTES。容器使用 node:24-alpine，进程 UID/GID 为 1000:1000，只读挂载三个媒体模块，数据目录独立读写，宿主机端口仅绑定回环地址。更新三个媒体模块后重建该项目的 phone-media 容器，沿用原数据目录。
+首次启动前在 server 目录创建权限为 0600 的 .env.phone-media，填入 MEDIA_TOKEN、MEDIA_ORIGINS 和可选的 MEDIA_MAX_BYTES、MEDIA_MAX_CONCURRENT。容器使用 node:24-alpine，进程 UID/GID 为 1000:1000，只读挂载三个媒体模块，数据目录独立读写，宿主机端口仅绑定回环地址。更新三个媒体模块后重建该项目的 phone-media 容器，沿用原数据目录。
 
 ## systemd
 

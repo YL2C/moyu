@@ -1,3 +1,4 @@
+import { watchFailure, imageFailureKey } from './session-tasks.js';
 import { skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
@@ -21,18 +22,18 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const heading = el('h1', { class: 'wechat-header-title' }, headingText);
   const headerRight = el('div', { class: 'wechat-header-right' });
   const header = el('header', { class: 'wechat-header' }, headerLeft, heading, headerRight);
-  const actions = createPhoneActions(root, life, 'wechat-feedback');
+  const actions = createPhoneActions(root, life, 'wechat-feedback', adapters.retainServices);
   const { banner, feedback: status, run, isBusy } = actions;
   const content = el('main', { class: 'wechat-content', tabindex: '-1', 'aria-label': '微信内容' });
   const nav = el('nav', { class: 'wechat-tabbar', 'aria-label': '微信栏目' });
-  const typingThreads = new Map();
+  const typingFor = id => actions.task?.typing?.id === id ? actions.task.typing : null;
   let view;
   let activeSpace;
   header.append(banner);
   root.replaceChildren(header, content, nav);
   const current = () => routes.at(-1);
   function syncTitle() {
-    const typing = current().name === 'chat' && typingThreads.get(current().id);
+    const typing = current().name === 'chat' && typingFor(current().id);
     headingText.textContent = typing ? typing.type === 'group' ? '群聊成员正在输入…' : '对方正在输入…' : heading.dataset.title;
   }
   const refresh = createCommunityRefreshControls(root, life, 'wechat-feedback', {
@@ -116,6 +117,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       if (!space) throw new Error('此手机空间已不可用，请返回桌面后重试');
       signal.throwIfAborted();
       activeSpace = space;
+      actions.reconnect(JSON.stringify(['wechat', spaceId, space.phoneIdentityId]), history.refresh);
       if (syncContacts && route.name === 'contacts') await adapters.storage.syncHostContacts(space, signal);
       const [contacts, allThreads] = await Promise.all([
         allDirectoryRows(adapters.storage, 'contact', spaceId, signal),
@@ -140,9 +142,13 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         },
         cancelAction: actions.cancel,
         highlight: route.highlight, highlightThread: id => { route.highlight = id; },
-        startReply(key, thread) { typingThreads.set(thread.id, { key, type: thread.type }); syncTitle(); },
-        endReply(thread) { typingThreads.delete(thread.id); syncTitle(); },
-        activeReplyKey: id => typingThreads.get(id)?.key };
+        startReply(key, thread) {
+          actions.task.typing = { id: thread.id, key, type: thread.type };
+          actions.task.onTyping?.();
+          syncTitle();
+        },
+        endReply() { actions.task.typing = null; syncTitle(); },
+        activeReplyKey: id => typingFor(id)?.key };
       let page;
       switch (route.name) {
         case 'chats': page = await renderChatList(env); break;
@@ -169,6 +175,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       }
       content.replaceChildren(page);
       actions.sync();
+      watchFailure(imageFailureKey(spaceId, route.name === 'moments' ? 'moments' : 'wechat'), message => status(message, true), signal);
       refresh.sync();
     } catch (error) {
       if (signal.aborted) return;

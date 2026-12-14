@@ -1,22 +1,48 @@
 import { phoneImageLocal } from '../db.js';
 import { createPhoneImageProvider, normalizeImageConfig } from './image-provider.js';
 import { phoneImageAspect, phoneImageErrors } from './model.js';
+import { phoneTasks, rememberFailure, imageFailureKey } from './session-tasks.js';
 
-const liveAttempts = new Map();
+const liveAttempts = phoneTasks.images;
+// Claim slots before queuing so queued attempts can be observed and cancelled.
+const waiting = [];
+let running = 0;
+function releasePermit() {
+  const next = waiting.shift();
+  if (next) next();
+  else running--;
+}
+function acquirePermit(signal) {
+  signal.throwIfAborted();
+  if (running < 2) {
+    running++;
+    return Promise.resolve(releasePermit);
+  }
+  return new Promise((resolve, reject) => {
+    function ready() {
+      signal.removeEventListener('abort', stop);
+      resolve(releasePermit);
+    }
+    function stop() {
+      waiting.splice(waiting.indexOf(ready), 1);
+      reject(signal.reason);
+    }
+    waiting.push(ready);
+    signal.addEventListener('abort', stop, { once: true });
+  });
+}
 const leaseMs = 180_000; // Used only by browsers without cross-tab Web Locks.
 const lockName = id => 'moyu.phone.image.' + id;
 const aborted = () => new DOMException('Image generation stopped', 'AbortError');
 
-export function createPhoneImageAdapter({ storage, media, spaceId, signal, manualSignal = signal, retainAutomatic }) {
+export function createPhoneImageAdapter({ storage, media, spaceId, signal, retainServices }) {
   const generatePhoneImage = createPhoneImageProvider({
     getConfig: phoneImageLocal.get,
     getStyles: async () => (await storage.readSpace(spaceId))?.prefs.imageStyles,
     media,
   });
   const locks = globalThis.navigator?.locks;
-  const failures = new EventTarget();
-  const report = (ref, message) =>
-    failures.dispatchEvent(new CustomEvent('failure', { detail: { app: slotApp(ref), message } }));
+  const report = (ref, message) => rememberFailure(imageFailureKey(spaceId, slotApp(ref)), message);
 
   function finish(ref, id, result) {
     return storage.finishImageGeneration(ref, id, result);
@@ -27,7 +53,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
     const requestSignal = AbortSignal.any([controller.signal, signal]);
     requestSignal.throwIfAborted();
     liveAttempts.set(attemptId, controller);
-    let transferred;
+    let transferred, releaseSlot;
     let unsubscribe;
     let claimed = false;
     let saving = true;
@@ -45,6 +71,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
             controller.abort(aborted());
         } catch { controller.abort(aborted()); }
       };
+      if (automatic) releaseSlot = await acquirePermit(requestSignal);
       unsubscribe = storage.subscribe(spaceId, () => { void verify(); });
       await verify();
       requestSignal.throwIfAborted();
@@ -75,6 +102,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
         catch { if (!signal.aborted) report(ref, phoneImageErrors.image_save_failed); }
       }
     } finally {
+      releaseSlot?.();
       unsubscribe?.();
       signal.removeEventListener('abort', interrupt);
       liveAttempts.delete(attemptId);
@@ -83,11 +111,10 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
   }
 
   async function start(ref, { aspectRatio = '1:1', automatic = false } = {}) {
-    const lifetime = automatic ? signal : manualSignal;
-    if (ref.spaceId !== spaceId || lifetime.aborted) return;
+    if (ref.spaceId !== spaceId || signal.aborted) return;
     const attemptId = crypto.randomUUID();
-    const work = () => run(ref, attemptId, aspectRatio, automatic, lifetime);
-    const release = automatic && retainAutomatic?.();
+    const work = () => run(ref, attemptId, aspectRatio, automatic, signal);
+    const release = retainServices?.();
     try {
       return await (locks ? locks.request(lockName(attemptId), work) : work());
     } finally {
@@ -134,15 +161,14 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
 
   const unsubscribe = storage.subscribeNewImageSlots(ref => {
     if (ref.spaceId === spaceId)
-      void start(ref, { automatic: true, aspectRatio: phoneImageAspect(ref.ratio) }).catch(() => {});
+      void start(ref, { automatic: true, aspectRatio: phoneImageAspect(ref.ratio) }).catch(() => {
+        if (!signal.aborted) report(ref, phoneImageErrors.generation_failed);
+      });
   });
   signal.addEventListener('abort', unsubscribe, { once: true });
 
   return {
     generatePhoneImage, start, watch,
-    subscribeFailures(listener, signal) {
-      failures.addEventListener('failure', ({ detail }) => listener(detail), { signal });
-    },
     async cancel(ref, attemptId) {
       if (ref.spaceId !== spaceId || !attemptId) return;
       if (await finish(ref, attemptId, { error: 'cancelled' })) liveAttempts.get(attemptId)?.abort(aborted());

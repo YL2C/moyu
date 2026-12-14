@@ -608,3 +608,36 @@ test('角色同步幂等，保留个人字段与隐藏标记，可主动恢复',
   assert.match(restored.sourceBinding.profileAtFreeze, /更新后的设定/);
   assert.deepEqual((await storage.readSpace(space.id)).hiddenHostCards, []);
 });
+
+test('小红书热度别名、单位与零值原子落盘，两平台提示词区分视角并只取近期片段', async t => {
+  const { storage, space, context } = await fixture(t, 'rednote-counts');
+  const variants = [
+    [{ likeCount: 329, collectCount: '284' }, [329, 284]],
+    [{ likes: '1.2k', collects: '300+' }, [1200, 300]],
+    [{ likedCount: '1.5w', favorites: '2.1万' }, [15000, 21000]],
+    [{ hearts: '3,210', stars: '1K+' }, [3210, 1000]],
+    [{ likeCount: '', likes: '284', collectCount: '无', favorites: 28 }, [284, 28]],
+    [{ likeCount: 0, hearts: 42, stars: -1 }, [0, 0]],
+    [{ likes: [], collects: {} }, [0, 0]],
+  ];
+  await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { rednote: 7 } } });
+  const calls = [];
+  const api = { generateText: async (_, request) => {
+    const input = JSON.parse(request.messages[0].content);
+    calls.push({ ...input, system: request.system });
+    return { text: JSON.stringify({ posts: input.platform === 'rednote'
+      ? variants.map(([fields], index) => ({ title: '我的路线' + index, text: '我绕了一段路', ...fields }))
+      : [{ text: '校园通告：临时封路' }] }) };
+  } };
+  const refresh = platform => refreshCommunity({ adapters: { storage, context, api }, space, platform, signal: noAbort() });
+  await refresh('weibo');
+  const { posts } = await refresh('rednote');
+  const saved = await Promise.all(posts.map(row => storage.read('post', space.id, row.id)));
+  assert.deepEqual(saved.map(row => [row.likeCount, row.collectCount]), variants.map(([, expected]) => expected));
+  await refresh('weibo');
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].system, /公共舆论场.*实时吃瓜/);
+  assert.match(calls[1].system, /第一人称个人生活笔记.*禁止新闻播报.*likeCount.*collectCount/);
+  assert.deepEqual(calls[1].otherAngles, ['校园通告：临时封路']);
+  assert.deepEqual(calls[2].otherAngles, ['我的路线0', '我的路线1', '我的路线2', '我的路线3']);
+});

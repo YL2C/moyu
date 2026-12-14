@@ -174,3 +174,32 @@ test('过期暂存清理、失败写入无残留、DNS 卡住时响应取消', a
   dns.abort();
   await assert.rejects(operation, { name: 'AbortError' });
 });
+
+test('媒体服务默认允许十二个请求，环境变量可调整共享上限', async t => {
+  const prior = process.env.MEDIA_MAX_CONCURRENT;
+  t.after(() => {
+    if (prior === undefined) delete process.env.MEDIA_MAX_CONCURRENT;
+    else process.env.MEDIA_MAX_CONCURRENT = prior;
+  });
+  for (const limit of [12, 2]) {
+    if (limit === 12) delete process.env.MEDIA_MAX_CONCURRENT;
+    else process.env.MEDIA_MAX_CONCURRENT = String(limit);
+    const gate = Promise.withResolvers();
+    const pending = [];
+    let active = 0;
+    const { call } = await media(t, { resolve: async () => {
+      active++;
+      await gate.promise;
+      return [{ address: '127.0.0.1', family: 4 }];
+    } });
+    try {
+      for (let i = 0; i < limit; i++) pending.push(call('/media/import', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"url":"https://cdn.test/a"}',
+      }));
+      for (let i = 0; active < limit && i < 200; i++) await delay(10);
+      assert.equal(active, limit);
+      assert.equal((await call('/media/assets/' + 'a'.repeat(48))).status, 503);
+    } finally { gate.resolve(); }
+    for (const result of await Promise.all(pending)) assert.notEqual(result.status, 503);
+  }
+});
