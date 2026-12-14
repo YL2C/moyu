@@ -3,7 +3,11 @@ import { phoneIcon } from './icons.js';
 import { formatTime, textButton } from './wechat-dom.js';
 import { phoneImageField } from './model.js';
 
-const galleryOf = post => post[phoneImageField(post)] || [];
+const galleryOf = post => post?.[phoneImageField(post)] || [];
+export function rednoteCover(post) {
+  const images = galleryOf(post);
+  return images.find(item => item.assetId) ?? images[0];
+}
 
 function gallery(post, ui) {
   const media = galleryOf(post);
@@ -122,7 +126,7 @@ export const RednoteAdapter = {
 
 function feedCards(posts, ui) {
   return el('div', { class: 'rn-feed-results' }, el('div', { class: 'rn-feed-grid' }, ...posts.map(post => {
-    const image = galleryOf(post)[0];
+    const image = rednoteCover(post);
     return el('button', { type: 'button', class: 'rn-feed-card', onclick: () => ui.openPost(post.id), 'aria-label': '查看笔记 ' + post.title, 'data-post-id': post.id, 'data-new-content': ui.highlight === post.id ? '' : null },
       image && ui.thumbnail(post, image), el('strong', {}, post.title),
       el('span', { class: 'rn-card-meta' }, ui.authorAvatar(post, 'soc-avatar'), ui.authorName(post),

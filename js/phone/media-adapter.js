@@ -52,7 +52,9 @@ export function createPhoneMediaAdapter() {
       signal: combined, redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(response.status === 404 ? '图片不存在' : '媒体服务返回 HTTP ' + response.status);
+      const reason = { 401: '媒体口令不正确', 403: '媒体服务拒绝访问', 404: '图片不存在',
+        413: '媒体大小或尺寸超过限制', 422: '媒体来源或格式不受支持', 502: '媒体服务无法读取上游图片' }[response.status];
+      throw Object.assign(new Error('媒体服务返回 HTTP ' + response.status + (reason ? '：' + reason : '')), { status: response.status });
     }
     return response;
   }
@@ -61,6 +63,22 @@ export function createPhoneMediaAdapter() {
     const value = await (await request(path, input)).json();
     return { assetId: validAsset(value.assetId), mime: value.mime,
       width: value.width, height: value.height, bytes: value.bytes };
+  }
+
+  function retain(assetId, entry) {
+    entry.refs++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      // Loaded URLs belong to the Phone session, including gaps between views.
+      if (!--entry.refs && !entry.url && entries.get(assetId) === entry) evict(assetId, entry);
+    };
+  }
+
+  function acquireCachedImage(assetId) {
+    const entry = entries.get(assetId);
+    return entry?.url ? { url: entry.url, release: retain(assetId, entry) } : null;
   }
 
   return {
@@ -79,10 +97,17 @@ export function createPhoneMediaAdapter() {
     importUrl(url, { signal } = {}) {
       return assetResult('/media/import', { method: 'POST', body: JSON.stringify({ url }), json: true, signal });
     },
+    acquireCachedImage,
+    invalidateImage(assetId, url) {
+      const entry = entries.get(assetId);
+      if (entry && entry.url === url) evict(assetId, entry);
+    },
     async acquireImage(assetId, { signal } = {}) {
       validAsset(assetId);
       signal?.throwIfAborted();
       if (disposed) throw new Error('Phone 页面已关闭');
+      const cached = acquireCachedImage(assetId);
+      if (cached) return cached;
       let entry = entries.get(assetId);
       if (!entry) {
         entry = { controller: new AbortController(), refs: 0, url: null };
@@ -100,13 +125,7 @@ export function createPhoneMediaAdapter() {
           return loading.url;
         })();
       }
-      entry.refs++;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        if (!--entry.refs) evict(assetId, entry);
-      };
+      const release = retain(assetId, entry);
       try {
         const url = await waitFor(entry.promise, signal);
         entry.controller.signal.throwIfAborted();

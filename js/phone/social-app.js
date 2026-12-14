@@ -5,7 +5,7 @@ import { allDirectoryRows, avatar, bindSwipeBack, byId, editInput, fileInput, ic
   messageMedia, persistWithImages, showImage, textButton } from './wechat-dom.js';
 import { listSocialPosts, normalizeSocialTopic, publishSocialPost, readWeiboHotPosts, socialTopics, triggerSocialRole } from './social-service.js';
 import { renderWeiboFeed, renderWeiboPost } from './weibo-view.js';
-import { RednoteAdapter } from './rednote-adapter.js';
+import { RednoteAdapter, rednoteCover } from './rednote-adapter.js';
 import { aiLabel, bindPullRefresh, createCommunityRefreshControls, createPhoneActions } from './phone-actions.js';
 import { isHiddenHostContact } from './model.js';
 
@@ -48,8 +48,12 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     const previous = routes.pop();
     const route = current();
     if (previous.name === 'post') {
-      const fresh = await storage.read('post', spaceId, previous.id).catch(() => null);
-      if (fresh) updateFeedPost(fresh);
+      try {
+        const fresh = await storage.read('post', spaceId, previous.id);
+        if (fresh) updateFeedPost(fresh);
+      } catch (error) {
+        feedback('无法读取最新帖子：' + error.message, true);
+      }
     }
     if (current() === route) return paint(route.scrollTop ?? 0);
   };
@@ -244,10 +248,12 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     if (!readyPostId || !feed.items.some(post => post.id === readyPostId)) return;
     void storage.read('post', spaceId, readyPostId).then(post => {
       if (life.aborted || post?.platform !== platform) return;
-      const oldCover = feed.items.find(item => item.id === post.id)?.gallery?.[0]?.assetId;
+      const previous = feed.items.find(item => item.id === post.id);
       updateFeedPost(post);
-      const cover = post.gallery?.[0];
-      if (cover?.assetId && cover.assetId !== oldCover) coverUpdates?.get(post.id)?.(cover);
+      if (!weibo) {
+        const cover = rednoteCover(post);
+        if (cover?.assetId && cover.assetId !== rednoteCover(previous)?.assetId) coverUpdates?.get(post.id)?.(cover);
+      }
     }).catch(error => feedback(error.message, true));
   });
   life.addEventListener('abort', unsubscribe, { once: true });

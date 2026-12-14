@@ -27,6 +27,7 @@ export const phoneImageErrors = Object.freeze({
   image_provider_timeout: '等待生图服务响应超时',
   image_provider_http: '生图服务请求失败，请检查配置或稍后重试',
   media_transfer_failed: '图片已生成，转存到 Phone 媒体服务失败',
+  image_save_failed: '无法将图片保存到本机存档，请重试',
   generation_failed: '生图未完成，请重试',
 });
 export const phoneImageField = record => record?.platform === 'rednote' && record.gallery?.length ? 'gallery' : 'media';

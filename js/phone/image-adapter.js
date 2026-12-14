@@ -14,6 +14,9 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
     media,
   });
   const locks = globalThis.navigator?.locks;
+  const failures = new EventTarget();
+  const report = (ref, message) =>
+    failures.dispatchEvent(new CustomEvent('failure', { detail: { app: slotApp(ref), message } }));
 
   function finish(ref, id, result) {
     return storage.finishImageGeneration(ref, id, result);
@@ -27,12 +30,14 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
     let transferred;
     let unsubscribe;
     let claimed = false;
+    let saving = true;
     const interrupt = () => { if (claimed) void finish(ref, attemptId, { error: 'interrupted' }).catch(() => {}); };
     signal.addEventListener('abort', interrupt, { once: true });
     try {
       const slot = await storage.beginImageGeneration(ref, { attemptId, startedAt: Date.now(), aspectRatio, automatic });
       if (!slot) return;
       claimed = true;
+      saving = false;
       const verify = async () => {
         try {
           const current = await storage.readImageSlot(ref);
@@ -47,14 +52,28 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
         app: slotApp(ref), prompt: slot.description, aspectRatio, signal: requestSignal,
       });
       requestSignal.throwIfAborted();
+      saving = true;
       const ready = await finish(ref, attemptId, { ...transferred, signal: requestSignal });
-      if (ready) transferred = null;
-      else requestSignal.throwIfAborted();
+      if (ready) {
+        transferred = null;
+        if (ref.platform === 'rednote') {
+          void media.acquireImage(ready.assetId, { signal }).then(handle => handle.release()).catch(error => {
+            if (!signal.aborted) report(ref, '图片已保存，但读取失败：' + error.message);
+          });
+        }
+      } else requestSignal.throwIfAborted();
     } catch (error) {
-      if (!claimed) throw error;
-      const code = requestSignal.aborted ? 'interrupted' :
+      const code = requestSignal.aborted ? 'interrupted' : saving ? 'image_save_failed' :
         Object.hasOwn(phoneImageErrors, error?.code) ? error.code : 'generation_failed';
-      await finish(ref, attemptId, { error: code });
+      if (!requestSignal.aborted) {
+        const reason = code === 'media_transfer_failed' ? error.message : phoneImageErrors[code];
+        const detail = code === 'image_save_failed' && error.name === 'QuotaExceededError' ? '（本机存储空间不足）' : '';
+        report(ref, reason + detail);
+      }
+      if (claimed) {
+        try { await finish(ref, attemptId, { error: code }); }
+        catch { if (!signal.aborted) report(ref, phoneImageErrors.image_save_failed); }
+      }
     } finally {
       unsubscribe?.();
       signal.removeEventListener('abort', interrupt);
@@ -121,6 +140,9 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal, manua
 
   return {
     generatePhoneImage, start, watch,
+    subscribeFailures(listener, signal) {
+      failures.addEventListener('failure', ({ detail }) => listener(detail), { signal });
+    },
     async cancel(ref, attemptId) {
       if (ref.spaceId !== spaceId || !attemptId) return;
       if (await finish(ref, attemptId, { error: 'cancelled' })) liveAttempts.get(attemptId)?.abort(aborted());

@@ -120,6 +120,10 @@ export function renderPhoneShell(container, { adapters, spaceId, hostStoryId, ti
   }
 
   renderHome();
+  adapters.api.images?.subscribeFailures?.(({ app, message }) => {
+    if (shell.dataset.phoneApp === (app === 'moments' ? 'wechat' : app))
+      screen.firstElementChild?.dispatchEvent(new CustomEvent('phone:action-error', { detail: message }));
+  }, signal);
   adapters.context.watchHostContacts?.(hostStoryId, { signal, refresh: async () => {
     await storage.syncHostContacts(await storage.readSpace(spaceId), signal);
   }, onError: error => screen.querySelector('.wechat-app')?.dispatchEvent(new CustomEvent('phone:action-error', { detail: error.message })) });

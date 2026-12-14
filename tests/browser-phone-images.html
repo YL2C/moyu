@@ -203,7 +203,11 @@ try {
   const firstObjectUrl = first.src;
   await app.click('微信内返回');
   await app.pane('chats');
-  check(revoked.includes(firstObjectUrl), '离开聊天回收对象 URL');
+  check(!revoked.includes(firstObjectUrl), '离开聊天后对象 URL 保留在 Phone 会话缓存');
+  await app.enterChat('阿林');
+  check((await app.showImage('私聊风景')).src === firstObjectUrl, '重进聊天复用同一个对象 URL');
+  await app.click('微信内返回');
+  await app.pane('chats');
 
   await app.enterChat('看图群');
   check((await app.card('上次等待的图', 'error')).textContent.includes('上次生成被中断'),

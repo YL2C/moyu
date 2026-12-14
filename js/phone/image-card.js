@@ -50,7 +50,7 @@ export function renderPhoneImageCard(container, initial, { images, ref, signal, 
     } }, label);
     feedback.textContent = state === 'error' ? phoneImageErrors[slot.generationError] ?? phoneImageErrors.generation_failed :
       state === 'generating' ? '正在生成… 取消将停止等待，供应商仍可能计费。' : '';
-    if (state === 'error' && wasGenerating)
+    if (wasGenerating && state === 'error' && ['cancelled', 'interrupted'].includes(slot.generationError))
       container.dispatchEvent(new CustomEvent('phone:action-error', { bubbles: true, detail: feedback.textContent }));
     if (state === 'generating') {
       container.replaceChildren(description, feedback, invoke('取消', () => images.cancel(ref, slot.generationAttemptId)));

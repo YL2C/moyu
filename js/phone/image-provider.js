@@ -117,9 +117,11 @@ export function createPhoneImageProvider({ getConfig, getStyles, media }) {
     try {
       // Return the permanent asset even when a late transfer completes. The slot owner uses it for cleanup.
       return url ? await media.importUrl(url, { signal }) : await media.upload(blob, { signal });
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
-      throw imageFailure('media_transfer_failed', '图片已生成，转存到 Phone 媒体服务失败');
+      const reason = Number.isInteger(error?.status) ? error.message : error?.name === 'TimeoutError' ? '媒体服务响应超时' :
+        '请检查媒体服务地址、网络和跨域权限';
+      throw imageFailure('media_transfer_failed', '图片已生成，转存到 Phone 媒体服务失败：' + reason);
     }
   };
 }

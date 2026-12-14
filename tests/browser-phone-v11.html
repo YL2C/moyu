@@ -422,6 +422,7 @@ try {
   await click('设置');
   await until(() => find('.settings-app .setting-section'), '原版设置卡片');
   await until(() => field('手机身份'), '手机身份设置');
+  await until(() => find('.settings-app .phone-picker-current'), '设置自定义下拉挂载');
   check(find('.settings-app .toggle-slider') && find('.settings-app .phone-picker-current'), '设置迁移分组、圆角与开关');
   for (const theme of ['default', 'paper', 'patent']) {
     d.documentElement.dataset.theme = theme;

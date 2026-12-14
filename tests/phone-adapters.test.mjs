@@ -65,12 +65,16 @@ test('Media 仅带头认证，页面对象 URL 共享，并在释放/退出/晚�
   const [a, b] = await Promise.all([one, two]);
   assert.equal(requests, 1);
   a.release();
+  b.release();
   assert.deepEqual(revoked, []);
   assert.equal(a.url, b.url);
+  const remounted = media.acquireCachedImage(id);
+  assert.equal(remounted?.url, a.url);
+  remounted.release();
+  assert.equal(requests, 1);
   media.dispose();
   assert.deepEqual(revoked, [a.url]);
-  b.release();
-  assert.deepEqual(revoked, [a.url]);
+  assert.equal(media.acquireCachedImage(id), null);
 
   finish = null;
   const newView = createPhoneMediaAdapter();

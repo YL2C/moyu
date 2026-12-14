@@ -35,20 +35,31 @@ export async function allDirectoryRows(storage, kind, spaceId, signal) {
 }
 
 export function showImage(container, assetId, { media, signal, description = '', replace = false }) {
-  if (!assetId) return;
-  void media.acquireImage(assetId, { signal }).then(handle => {
+  if (!assetId || signal.aborted) return;
+  const report = reason => {
+    if (replace && !signal.aborted)
+      container.dispatchEvent(new CustomEvent('phone:action-error', { bubbles: true, detail: '图片读取失败：' + reason }));
+  };
+  const mount = (handle, cached) => {
     if (signal.aborted) { handle.release(); return; }
     signal.addEventListener('abort', handle.release, { once: true });
-    const image = el('img', { src: handle.url, alt: description, loading: 'lazy' });
+    const image = el('img', { src: handle.url, alt: description, loading: cached ? 'eager' : 'lazy' });
     const fallback = replace ? [...container.childNodes] : [];
     image.addEventListener('error', () => {
       if (!signal.aborted && replace && image.parentNode === container) container.replaceChildren(...fallback);
       else image.remove();
+      if (!signal.aborted) {
+        media.invalidateImage?.(assetId, handle.url);
+        report('媒体图片无法解码');
+      }
       handle.release();
     }, { once: true });
     if (replace) container.replaceChildren(image);
     else container.append(image);
-  }).catch(() => {});
+  };
+  const cached = media.acquireCachedImage?.(assetId);
+  if (cached) mount(cached, true);
+  else void media.acquireImage(assetId, { signal }).then(handle => mount(handle, false)).catch(error => report(error.message));
 }
 export function avatar(contact, style, env) {
   const label = contact?.displayName || '未知';
