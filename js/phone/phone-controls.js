@@ -26,54 +26,79 @@ export function skinPhoneControls(root) {
 
 function skinSelect(select) {
   const name = select.getAttribute('aria-label') || select.closest('label')?.firstChild?.textContent?.trim() || '选择';
-  const wrap = el('span', { class: 'phone-picker' });
+  const wrap = el('span', { class: 'phone-picker', 'data-no-swipe': '' });
   select.before(wrap);
   wrap.append(select);
   select.classList.add('phone-native-select');
   select.tabIndex = -1;
   select.setAttribute('aria-hidden', 'true');
   const value = el('span', { class: 'setting-value' });
-  const options = el('div', { class: 'phone-picker-options', role: 'listbox', 'aria-label': name, hidden: true });
+  const options = el('span', { class: 'phone-picker-options', role: 'listbox', 'aria-label': name, hidden: true });
   const opener = el('button', { type: 'button', class: 'phone-picker-current', 'aria-label': '选择' + name,
     'aria-haspopup': 'listbox', 'aria-expanded': 'false' }, value, phoneIcon('chevron'));
+  let outside;
   function close() {
+    outside?.abort();
+    outside = undefined;
     options.hidden = true;
     opener.setAttribute('aria-expanded', 'false');
+    options.replaceChildren();
   }
   function update() {
     value.textContent = select.selectedOptions[0]?.textContent || name;
     opener.disabled = select.disabled;
-    if (!options.hidden) populate();
   }
   function populate() {
     options.replaceChildren(...[...select.options].map(option => el('button', {
-      type: 'button', role: 'option', class: 'setting-item', disabled: option.disabled,
-      'aria-selected': String(option.selected), onclick: () => {
+      type: 'button', role: 'option', class: 'setting-item', disabled: option.matches(':disabled'),
+      'aria-selected': String(option.selected), onclick: event => {
+        event.preventDefault();
+        if (select.disabled || option.matches(':disabled') || option.closest('select') !== select) return close();
         select.value = option.value;
+        update();
+        close();
         select.dispatchEvent(new Event('input', { bubbles: true }));
         select.dispatchEvent(new Event('change', { bubbles: true }));
-        close();
-        opener.focus();
+        if (!event.detail) opener.focus({ preventScroll: true });
       },
     }, option.label)));
   }
-  opener.addEventListener('click', () => {
+  opener.addEventListener('click', event => {
+    event.preventDefault();
     if (!options.hidden) return close();
     populate();
     options.hidden = false;
     opener.setAttribute('aria-expanded', 'true');
-    options.querySelector('[aria-selected=true]:not([disabled]), button:not([disabled])')?.focus();
+    outside = new AbortController();
+    const { signal } = outside;
+    const doc = wrap.ownerDocument;
+    doc.addEventListener('click', event => {
+      if (!event.composedPath().includes(wrap)) close();
+    }, { capture: true, signal });
+    const removal = new MutationObserver(() => { if (!wrap.isConnected) close(); });
+    removal.observe(doc.body, { childList: true, subtree: true });
+    signal.addEventListener('abort', () => removal.disconnect(), { once: true });
+    // Touch activation may blur the focused element before the option receives click.
+    if (!event.detail) (options.querySelector('[aria-selected=true]:not([disabled])') ??
+      options.querySelector('button:not([disabled])'))?.focus({ preventScroll: true });
   });
   wrap.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { close(); opener.focus(); }
-    if (!options.hidden && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+    if (options.hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      opener.focus({ preventScroll: true });
+    }
+    if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
       const rows = [...options.querySelectorAll('button:not([disabled])')];
-      const index = rows.indexOf(document.activeElement);
-      rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]?.focus();
+      const index = rows.indexOf(wrap.ownerDocument.activeElement);
+      const next = index < 0 ? (event.key === 'ArrowDown' ? 0 : rows.length - 1)
+        : (index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+      rows[next]?.focus();
       event.preventDefault();
     }
   });
-  wrap.addEventListener('focusout', event => { if (!wrap.contains(event.relatedTarget)) close(); });
   select.addEventListener('change', update);
   new MutationObserver(update).observe(select, { childList: true, subtree: true, attributes: true });
   wrap.append(opener, options);

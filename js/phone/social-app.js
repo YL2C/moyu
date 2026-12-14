@@ -28,6 +28,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   const refresh = createCommunityRefreshControls(root, life, 'phone-social-feedback', {
     adapters, spaceId, platform, readSpace: () => activeSpace, isList: canRefresh, unit: '内容',
     readTopic: () => weibo && current().name === 'topic' ? current().topic : '',
+    readTopicPosts: () => current().topicPosts,
     onBatch(batch, matches) {
       resetFeed();
       if (matches) current().highlight = batch.posts[0].id;
@@ -157,12 +158,15 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         let list = feed.items.filter(post => socialTopics(weibo ? post.topics : post.tags).includes(route.topic));
         if (weibo && !list.length)
           list = await readWeiboHotPosts(storage, { spaceId, board: ui.hot, topic: route.topic }, signal);
+        if (weibo) route.topicPosts = list;
         page = weibo ? el('div', { class: 'weibo-topic-page' },
           el('div', { class: 'weibo-topic-header' }, el('strong', { class: 'weibo-topic-tag' }, '#' + route.topic + '#')),
           ...list.map(post => renderWeiboPost(post, ui)),
-          !list.length && el('div', { class: 'weibo-empty' }, el('p', {}, '当前页没有匹配微博。'),
-            el('button', { type: 'button', class: 'weibo-action-btn', 'data-community-refresh': '', onclick: refresh.start }, '围绕该热搜刷一波')),
-          ui.more)
+          !list.length && el('p', { class: 'weibo-empty' }, '当前页没有匹配微博。'),
+          ui.more,
+          list.length <= 2 && el('div', { class: 'weibo-topic-refresh' },
+            el('button', { type: 'button', class: 'phone-social-primary', 'data-community-refresh': '', 'data-refresh-busy-label': '正在刷一波…',
+              onclick: refresh.start }, aiLabel('围绕该热搜再刷一波'))))
           : RednoteAdapter.renderTopic(list, ui);
       } else if (route.name === 'post') {
         Object.assign(ui, comments(ui.authorName, input => run(async () => saved(await storage.interactWithPost(post, {

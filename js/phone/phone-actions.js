@@ -69,7 +69,7 @@ export function createPhoneActions(root, life, className) {
 export const aiLabel = text => el('span', { 'data-ai-label': text }, text);
 
 export function createCommunityRefreshControls(root, life, className, {
-  adapters, spaceId, platform, readSpace, isList, onBatch, unit, readTopic = () => '',
+  adapters, spaceId, platform, readSpace, isList, onBatch, unit, readTopic = () => '', readTopicPosts,
 }) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示',
@@ -94,7 +94,7 @@ export function createCommunityRefreshControls(root, life, className, {
     for (const button of buttons) {
       button.disabled = pending;
       const label = button.querySelector('[data-ai-label]');
-      if (label) label.textContent = pending ? '生成中…' : label.dataset.aiLabel;
+      if (label) label.textContent = pending ? (button.dataset.refreshBusyLabel || '生成中…') : label.dataset.aiLabel;
     }
     if (!pending && !notice) return banner.remove();
     const header = buttons[0].closest('header');
@@ -120,7 +120,7 @@ export function createCommunityRefreshControls(root, life, className, {
   life.addEventListener('abort', clear, { once: true });
   return { clear, sync, isBusy: () => !!job(), start() {
     const space = readSpace();
-    if (!life.aborted && space && isList()) startCommunityRefresh({ adapters, space, platform, topic: readTopic() });
+    if (!life.aborted && space && isList()) startCommunityRefresh({ adapters, space, platform, topic: readTopic(), topicPosts: readTopicPosts?.() });
   } };
 }
 

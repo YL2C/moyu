@@ -94,7 +94,7 @@ test('话题刷新独立于广场，合并同话题的并发触发并原子保�
   const requested = [];
   await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { weibo: 8 } } });
   const adapters = { storage, context, api: { async generateText(_id, request, options) {
-    const { topic } = JSON.parse(request.messages[0].content);
+    const { topic, existingPosts, identity, world: storyWorld } = JSON.parse(request.messages[0].content);
     assert.equal(options.singleRequest, true);
     requested.push(topic);
     if (!topic) {
@@ -104,16 +104,23 @@ test('话题刷新独立于广场，合并同话题的并发触发并原子保�
       return { text: JSON.stringify(batch(platform, roles, '', 8)) };
     }
     assert.equal(topic, '港口新话题');
-    assert.match(request.system, /恰好有 5 条/);
+    assert.match(request.system, /恰好有 8 条/);
+    assert.match(request.system, /支持和反对意见/);
+    assert.equal(identity, '你');
+    assert.equal(storyWorld, world);
+    assert.deepEqual(existingPosts, [{ author: '街坊', verified: false, summary: '刚刚看到通知' }]);
     started.resolve();
     await gate.promise;
-    const result = batch(platform, roles, '话题回复', 5);
+    const result = batch(platform, roles, '话题回复', 8);
     for (const post of result.posts) post.topics = ['#别的标签#'];
     return { text: JSON.stringify({ posts: result.posts }) };
   } } };
   const input = { adapters, space, platform };
   const main = refreshCommunity({ ...input, signal: noAbort() });
-  const topic = refreshCommunity({ ...input, topic: ' ##港口新话题## ', signal: noAbort() });
+  const topic = refreshCommunity({ ...input, topic: ' ##港口新话题## ', signal: noAbort(), topicPosts: [
+    { platform, spaceId: space.id, topics: ['##港口新话题##'], actor: { nickname: '街坊' }, text: '刚刚看到通知' },
+    { platform, spaceId: space.id, topics: ['其他话题'], actor: { nickname: '无关用户' }, text: '无关帖子' },
+  ] });
   await started.promise;
   assert.equal(await refreshCommunity({ ...input, topic: '#港口新话题#', signal: noAbort() }), null);
   boardGate.resolve();
@@ -125,10 +132,10 @@ test('话题刷新独立于广场，合并同话题的并发触发并原子保�
   const result = await topic;
   assert.equal(requested.length, 2);
   assert.equal(result.hot, null);
-  assert.equal(result.posts.length, 5);
+  assert.equal(result.posts.length, 8);
   assert.ok(result.posts.every(post => post.topics[0] === '港口新话题' && post.comments.length >= 2));
   const rows = (await storage.list('post', { spaceId: space.id })).items;
-  assert.equal(rows.filter(post => post.batchId === result.batchId && post.topics.includes('港口新话题')).length, 5);
+  assert.equal(rows.filter(post => post.batchId === result.batchId && post.topics.includes('港口新话题')).length, 8);
   assert.deepEqual((await storage.readSpace(space.id)).weiboHot, board);
 });
 

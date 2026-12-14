@@ -313,6 +313,9 @@
   border-bottom: 6px solid rgba(0, 0, 0, 0.03);
 }
 
+.moyu-phone-root .weibo-topic-refresh { display: grid; padding: 10px 14px 16px; }
+.moyu-phone-root .weibo-topic-refresh > button { min-height: 44px; }
+
 .moyu-phone-root .weibo-topic-tag {
   font-size: 14px;
   font-weight: 700;

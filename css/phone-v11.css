@@ -886,13 +886,19 @@ padding:22px;color:#999
   width: 100%;
   min-height: 38px;
   padding: 7px 10px;
+  touch-action: manipulation;
 }
 .moyu-phone-root .phone-picker-current .setting-value { color: #333; }
 .moyu-phone-root .phone-picker-current svg { width: 16px; height: 16px; }
 .moyu-phone-root .phone-picker-options {
+  position: relative;
+  z-index: 1;
   display: grid;
-  max-height: 34vh;
-  overflow: auto;
+  max-height: min(34vh, 18rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+  touch-action: pan-y;
   background: #fff;
   border: 1px solid #e5e5ea;
   border-radius: 10px;
@@ -902,10 +908,11 @@ padding:22px;color:#999
 .moyu-phone-root .phone-feedback[hidden],
 .moyu-phone-root .phone-feedback-close[hidden] { display: none !important; }
 .moyu-phone-root .phone-picker-options button {
-  min-height: 38px;
+  min-height: 44px;
   background: #fff;
   border-radius: 0;
   text-align: left;
+  touch-action: manipulation;
 }
 .moyu-phone-root .phone-picker-options [aria-selected="true"] { color: #005b92; background: #edf6ff; }
 .moyu-phone-root .setting-toggle[data-phone-toggle] { display: flex; justify-content: space-between; padding: 8px 12px; }

@@ -50,7 +50,7 @@ try {
   const find = selector => d.querySelector(selector);
   const status = () => find('.phone-feedback:not([hidden])');
   const calls = { weibo: 0, rednote: 0, moments: 0, role: 0, images: 0 };
-  let deferred = null, breakRednote = true, breakRole = true;
+  let deferred = null, breakRednote = true, breakRole = true, breakTopic = false;
   const pauseRefresh = platform => {
     const started = Promise.withResolvers();
     const reply = Promise.withResolvers();
@@ -100,10 +100,11 @@ try {
       if (deferred?.platform === platform) {
         const { started, reply } = deferred;
         deferred = null;
-        started.resolve({ finish: reply.resolve, signal: init.signal, topic: prompt.topic });
+        started.resolve({ finish: reply.resolve, signal: init.signal, topic: prompt.topic, size,
+          existingPosts: prompt.existingPosts, identity: prompt.identity, world: prompt.world });
         await reply.promise;
       }
-      reply = platform === 'rednote' && breakRednote ? '提供坏内容 {"posts":[{"text":"局部内容"}]'
+      reply = (platform === 'rednote' && breakRednote || prompt.topic && breakTopic) ? '提供坏内容 {"posts":[{"text":"局部内容"}]'
         : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size, prompt.topic)) + '\n' + fence + '请查收';
     }
     return Response.json({ choices: [{ message: { content: reply }, finish_reason: 'stop' }] });
@@ -225,28 +226,41 @@ try {
   check(find('.weibo-nickname').textContent === '小舟' && d.querySelectorAll('.weibo-post').length === 1 &&
     find('.weibo-post').textContent.includes('这是自己的微博'), '我的页展示当前身份资料和自己的微博');
 
+  await home();
+  await click('设置');
+  await click('选择微博刷新条数');
+  await click('6 条', find('[role="listbox"]:not([hidden])'));
+  await click('保存刷新条数');
+  await until(() => find('.settings-app').textContent.includes('已保存刷新条数'), '微博设置六条');
+  await click('返回手机桌面', find('.settings-app'));
   const boardSpace = await storage.readSpace(spaceId);
   const oldBoard = { ...boardSpace.weiboHot, entries: boardSpace.weiboHot.entries.map(row => ({
     ...row, title: '##' + row.title + '##', topic: '##' + row.topic + '##',
   })) };
   await db.kvSet(identityKey(spaceId), { ...boardSpace, weiboHot: oldBoard });
   const olderPost = (await posts('weibo')).find(row => row.batchId === oldBoard.batchId && row.topics.includes('北城大学教务处'));
+  const olderAuthor = await storage.read('contact', spaceId, olderPost.author);
   await db.kvSet(recordKey('post', olderPost), { ...olderPost, topics: ['##北城大学教务处##'] });
   for (let i = 0; i < 21; i++) await storage.put('post', { schemaVersion: 1, spaceId, platform: 'weibo',
     id: 'newer-' + i, author: roles[0], text: '更新的无关微博 ' + i, createdAt: Date.now() + i });
-  await home();
   await click('微博');
   await page('feed');
   await click('热搜');
   await click('灯会词条 0');
   await page('topic');
+  const refill = () => find('.weibo-topic-refresh button');
   check(find('.weibo-topic-page .weibo-post')?.dataset.postId === olderPost.id &&
     find('.weibo-topic-link')?.textContent === '#北城大学教务处#', '旧热搜和双井号标签超出首屏时仍能找回对应微博');
+  check(refill()?.textContent === '围绕该热搜再刷一波' && d.querySelectorAll('.weibo-topic-page .weibo-post').length === 1 &&
+    calls.weibo === 3, '仅有一条微博的话题页显示补刷，进入话题没有自动请求');
 
   pending = pauseRefresh('weibo');
   await click('刷新');
   const topicJob = await pending;
-  check(topicJob.topic === '北城大学教务处' && field('刷新').disabled, '话题页顶栏按规范化标签独立发起一次请求');
+  check(topicJob.topic === '北城大学教务处' && topicJob.size === 6 && topicJob.identity === '小舟' &&
+    topicJob.world === '灯节一年一次' && topicJob.existingPosts[0]?.summary === olderPost.text &&
+    topicJob.existingPosts[0]?.author === olderAuthor.displayName, '话题刷新沿用六条设置，并提供当前故事、身份及旧帖作者和摘要');
+  check(field('刷新').disabled && refill()?.disabled && refill().textContent === '正在刷一波…', '顶部刷新和底部补刷共享禁用与生成状态');
   pull(find('.phone-social-content'));
   check(calls.weibo === 4, '顶栏按钮与话题页下拉共用正在运行的任务');
   await click('微博返回');
@@ -256,23 +270,28 @@ try {
   await page('topic');
   await until(() => field('刷新').disabled, '话题页重入恢复加载态');
   topicJob.finish();
-  await until(() => find('.weibo-topic-page .weibo-post[data-new-content]') && status()?.textContent.includes('已刷新 3 条内容'), '话题页批量落盘');
+  await until(() => find('.weibo-topic-page .weibo-post[data-new-content]') && status()?.textContent.includes('已刷新 6 条内容'), '话题页批量落盘');
   const topicPosts = (await posts('weibo')).filter(post => post.text.includes('讨论 北城大学教务处'));
-  check(topicPosts.length === 3 && topicPosts.every(post => post.topics.includes('北城大学教务处') && post.comments.length >= 2) &&
-    (await storage.readSpace(spaceId)).weiboHot.batchId === oldBoard.batchId,
-    '只发一次模型请求，为三条新微博和热评落盘并自动打标签，热搜榜保持原批次');
+  check(topicPosts.length === 6 && topicPosts.every(post => post.topics.includes('北城大学教务处') && post.comments.length >= 2) &&
+    (await storage.readSpace(spaceId)).weiboHot.batchId === oldBoard.batchId && !refill(),
+    '一次模型请求落盘六条带热评和话题标签的帖子，热搜榜保持原批次，帖子充足后隐藏补刷');
   await click('微博返回');
   await page('feed');
   await click('灯会词条 4');
   await page('topic');
-  check(!find('.weibo-topic-page .weibo-post') && find('.weibo-topic-page [data-community-refresh]')?.textContent === '围绕该热搜刷一波',
+  check(!find('.weibo-topic-page .weibo-post') && refill()?.textContent === '围绕该热搜再刷一波' && calls.weibo === 4,
     '暂无帖子的话题提供就地刷新入口');
-  await click('围绕该热搜刷一波');
+  breakTopic = true;
+  await click('围绕该热搜再刷一波');
+  await until(() => status()?.textContent.includes('模型返回格式异常') && refill() && !refill().disabled, '补刷失败恢复按钮');
+  check(refill().textContent === '围绕该热搜再刷一波' && !find('.weibo-topic-page .weibo-post'), '补刷失败可重试且没有部分写入');
+  breakTopic = false;
+  await click('围绕该热搜再刷一波');
   await until(() => find('.weibo-topic-page .weibo-post[data-new-content]'), '空话题生成新帖');
   await until(() => !field('刷新').disabled, '空话题刷新完成');
   pull(find('.phone-social-content'));
-  await until(async () => (await posts('weibo')).filter(post => post.text.includes('讨论 本地天气')).length === 6, '话题页下拉落盘');
-  check(calls.weibo === 6, '空态入口及下拉刷新分别单次生成当前话题帖子');
+  await until(async () => (await posts('weibo')).filter(post => post.text.includes('讨论 本地天气')).length === 12, '话题页下拉落盘');
+  check(calls.weibo === 7, '空态入口及下拉刷新分别单次生成当前话题帖子');
 
   await home();
   await click('小红书');
