@@ -145,11 +145,61 @@ test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、�
     assert.deepEqual((await storage.list('post', { spaceId: space.id })).items, retained);
     assert.deepEqual((await storage.readSpace(space.id)).weiboHot, board);
   }
-  result.posts[0].text = '长'.repeat(121);
-  reply = { text: JSON.stringify(result), finish: 'stop' };
-  await assert.rejects(run(), /正文超过 120 字/);
-  assert.equal(calls, 11);
+  assert.equal(calls, 10);
   console.log('社区压力样本：完整 ' + complete.length + ' 字符，截断 ' + partial.length + ' 字符');
+});
+
+test('三端正常 stop 后完整落盘超出提示词建议的正文、评论、配图与资料', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'community-long-fields');
+  const connectionId = 'community-long-fields-model';
+  await db.put('connections', { id: connectionId, format: 'openai', stream: false, model: 'fixture',
+    baseUrl: 'https://long-fields.fixture/v1', apiKey: 'test-only' });
+  await db.updateStory(space.hostStoryId, story => ({ ...story, connectionId }));
+  const adapters = { storage, context, api: createPhoneApiAdapter() };
+  const text = '夜里码头人潮渐渐散去。'.repeat(20);
+  const comment = '我等下也去岸边看看灯亮了没有。'.repeat(3);
+  const description = '夜色下的港口，灯影倒映在水中，木船沿着岸边慢慢驶过。'.repeat(3);
+  const topic = '港口灯节和夜航消息'.repeat(8);
+  const title = '灯节夜航与街坊见闻'.repeat(30);
+  const profile = { nickname: '港口灯节夜航观察员'.repeat(8), title: '负责记录港口和夜航变化'.repeat(8),
+    avatar: '头戴旧帽子在夜航码头记录见闻的观察员'.repeat(8), verified: false };
+  let reply;
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ choices: [{ message: { content: JSON.stringify(reply) }, finish_reason: 'stop' }] }));
+
+  for (const platform of ['weibo', 'rednote', 'moments']) {
+    reply = batch(platform, roles);
+    const first = reply.posts[0];
+    Object.assign(first, { text, title, images: [{ description, ratio: '3:4' }] });
+    first.comments[0].text = comment;
+    if (platform !== 'moments') first.comments[1].actor = profile;
+    if (platform === 'rednote') first.topics = [topic];
+    if (platform === 'weibo') {
+      Object.assign(reply.hot[0], { title, topic });
+      for (const post of reply.posts) post.topics = post.topics.map(tag => tag === '灯市' ? topic : tag);
+    }
+
+    const result = await refreshCommunity({ adapters, space, platform, signal: noAbort() });
+    const saved = (await storage.list('post', { spaceId: space.id, reverse: true })).items.filter(row => row.batchId === result.batchId);
+    assert.deepEqual(saved, result.posts);
+    assert.equal(saved.length, communityRefreshDefaults[platform]);
+    const post = saved.find(row => row.id === result.batchId + '-0');
+    assert.equal(post.text, text);
+    assert.equal(post.comments[0].text, comment);
+    assert.equal((platform === 'rednote' ? post.gallery : post.media)[0].description, description);
+    if (platform !== 'moments') assert.deepEqual(post.comments[1].actor, profile);
+    if (platform === 'rednote') {
+      assert.equal(post.title, title);
+      assert.deepEqual(post.tags, [topic]);
+    }
+    if (platform === 'weibo') {
+      const { weiboHot } = await storage.readSpace(space.id);
+      assert.equal(weiboHot.batchId, result.batchId);
+      assert.equal(weiboHot.entries[0].title, title);
+      assert.equal(weiboHot.entries[0].topic, topic);
+      assert.deepEqual(post.topics, [topic]);
+    }
+  }
 });
 
 test('三端按实际条数提高线上输出参数，并发送短篇幅要求', async t => {
@@ -193,6 +243,8 @@ test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜�
   assert.equal(normalizeSocialTopic(' ＃ #北城大学教务处## ＃ '), '北城大学教务处');
   assert.deepEqual(socialTopics(['##灯市##', '#灯市#'], '逛完 ##灯市## 再去 ＃＃广场＃＃'), ['灯市', '广场']);
   assert.deepEqual(socialTopics([], '#灯市##广场#'), ['灯市', '广场']);
+  const longTopic = '港口灯节和夜航消息'.repeat(8);
+  assert.deepEqual(socialTopics([], '##' + longTopic + '##'), [longTopic]);
   const example = batch('weibo', ['a', 'b']);
   example.posts[0].topics = ['##灯市##', '#灯市#'];
   const parse = () => parseCommunityBatch(JSON.stringify(example), { platform: 'weibo', roleIds: ['a', 'b'], batchId: 'hot-coverage' });

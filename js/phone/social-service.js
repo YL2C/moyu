@@ -13,12 +13,12 @@ export async function listSocialPosts(storage, { spaceId, platform, cursor, limi
 }
 
 export function normalizeSocialTopic(value) {
-  return typeof value === 'string' ? value.replace(/^[\s#＃]+|[\s#＃]+$/gu, '').slice(0, 60).trim() : '';
+  return typeof value === 'string' ? value.replace(/^[\s#＃]+|[\s#＃]+$/gu, '') : '';
 }
 
 export function socialTopics(value, body = '') {
   const labels = Array.isArray(value) ? value : String(value ?? '').split(/[，,\n]/u);
-  const tags = [...body.replaceAll('＃', '#').matchAll(/(#+)([^#\n]{1,60})\1/gu)].map(match => match[2]);
+  const tags = [...body.replaceAll('＃', '#').matchAll(/(#+)([^#\n]+)\1/gu)].map(match => match[2]);
   return [...new Set([...labels, ...tags].map(normalizeSocialTopic).filter(Boolean))].slice(0, 12);
 }
 

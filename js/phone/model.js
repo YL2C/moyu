@@ -88,6 +88,8 @@ const text = (value, max = 24000) => {
   if (typeof value !== 'string' || value.length > max) throw new Error('Phone 文本字段无效');
   return value;
 };
+// Community text is saved verbatim. Length suggestions belong in the prompt.
+const socialText = value => text(value, Infinity);
 function object(value) {
   if (value && Object.getPrototypeOf(value) === Object.prototype) return value;
   throw new Error('Phone 对象格式无效');
@@ -106,9 +108,9 @@ function binding(value) {
     snapshotRef: nullable(snapshotRef, id), mappings: names(mappings),
     ...(profileAtFreeze && { profileAtFreeze: text(profileAtFreeze, 1200) }) };
 }
-function media({ type, description, ratio, assetId, generationStatus, generationAttemptId, generationStartedAt, generationError, generationAspectRatio }) {
+function media({ type, description, ratio, assetId, generationStatus, generationAttemptId, generationStartedAt, generationError, generationAspectRatio }, descriptionText) {
   if (ratio != null && (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio <= 0)) throw new Error('Phone 图片比例无效');
-  const item = { type: text(type, 64), description: text(description ?? ''), ratio: ratio ?? null,
+  const item = { type: text(type, 64), description: descriptionText(description ?? ''), ratio: ratio ?? null,
     assetId: nullable(assetId, asset), generationStatus: nullable(generationStatus, status => text(status, 64)) };
   if (item.type !== 'image') return item;
   if (item.assetId) item.generationStatus = 'ready';
@@ -127,23 +129,23 @@ function media({ type, description, ratio, assetId, generationStatus, generation
     ? generationError : 'generation_failed';
   return item;
 }
-const mediaList = value => array(value ?? [], media, 20);
+const mediaList = (value, descriptionText = text) => array(value ?? [], item => media(item, descriptionText), 20);
 function socialAuthor(author, actor) {
   if (actor == null) return { author: id(author) };
   if (author != null) throw new Error('社区作者不能同时绑定联系人和路人');
   object(actor);
-  const nickname = text(actor.nickname, 60).trim();
+  const nickname = socialText(actor.nickname).trim();
   if (!nickname) throw new Error('社区作者缺少昵称');
-  return { author: null, actor: { nickname, title: text(actor.title ?? '', 60),
-    avatar: text(actor.avatar ?? '', 100), verified: actor.verified === true } };
+  return { author: null, actor: { nickname, title: socialText(actor.title ?? ''),
+    avatar: socialText(actor.avatar ?? ''), verified: actor.verified === true } };
 }
 function comment({ id: commentId, author, actor, text: body, createdAt, replyToId }) {
-  return { id: id(commentId), ...socialAuthor(author, actor), text: text(body), createdAt: time(createdAt), replyToId: nullable(replyToId, id) };
+  return { id: id(commentId), ...socialAuthor(author, actor), text: socialText(body), createdAt: time(createdAt), replyToId: nullable(replyToId, id) };
 }
 function hotBoard(value) {
   const { batchId, entries } = object(value);
   return { batchId: id(batchId), entries: array(entries, row => ({
-    rank: time(row.rank), title: text(row.title, 80), topic: text(row.topic, 60),
+    rank: time(row.rank), title: socialText(row.title), topic: socialText(row.topic),
     score: time(row.score), badge: oneOf(row.badge, ['热', '爆', '新']),
   }), 8) };
 }
@@ -152,12 +154,12 @@ function postDetails(platform, value) {
   if (platform === 'moments') return { visibility: details.visibility === 'selected'
     ? 'selected' : oneOf(details.visibility ?? 'all', ['all', 'private']),
     location: nullable(details.location, text), visibleContactIds: array(details.visibleContactIds ?? [], id) };
-  if (platform === 'weibo') return { reposts: time(details.reposts ?? 0), topics: array(details.topics ?? [], t => text(t, 160)),
+  if (platform === 'weibo') return { reposts: time(details.reposts ?? 0), topics: array(details.topics ?? [], socialText),
     verified: details.verified === true, hotRank: nullable(details.hotRank, time),
     ...(details.repostOf != null && { repostOf: id(details.repostOf) }) };
   const collectedBy = [...new Set(array(details.collectedBy ?? [], id))];
-  return { title: text(details.title ?? '', 256), tags: array(details.tags ?? [], t => text(t, 160)),
-    gallery: mediaList(details[phoneImageField(details)]), collectCount: Math.max(time(details.collectCount ?? 0), collectedBy.length),
+  return { title: socialText(details.title ?? ''), tags: array(details.tags ?? [], socialText),
+    gallery: mediaList(details[phoneImageField(details)], socialText), collectCount: Math.max(time(details.collectCount ?? 0), collectedBy.length),
     collectedBy };
 }
 
@@ -241,8 +243,8 @@ export function normalizePhoneRecord(kind, value) {
     const platform = oneOf(value.platform, ['moments', 'weibo', 'rednote']);
     if (platform === 'moments' && (value.actor || value.comments?.some(comment => comment.actor)))
       throw new Error('朋友圈作者必须来自通讯录');
-    return { ...common, spaceId, platform, ...socialAuthor(value.author, value.actor), text: text(value.text ?? ''),
-      media: platform === 'rednote' ? [] : mediaList(value.media), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
+    return { ...common, spaceId, platform, ...socialAuthor(value.author, value.actor), text: socialText(value.text ?? ''),
+      media: platform === 'rednote' ? [] : mediaList(value.media, socialText), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
       comments: array(value.comments ?? [], comment), ...postDetails(platform, value),
       ...(value.batchId && { batchId: id(value.batchId) }),
       ...(value.likeCount != null && { likeCount: time(value.likeCount) }) };
