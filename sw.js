@@ -2,7 +2,7 @@
 // 只缓存本站的页面文件；API 请求一律不经过缓存。
 // 先向服务器核验最新文件，取不到再用离线缓存；安装时绕过 HTTP 旧缓存。
 const CACHE_PREFIX = 'moyu-yl2c-personal-';
-const CACHE = CACHE_PREFIX + '0.6.16-personal.75-phone-step3';
+const CACHE = CACHE_PREFIX + '0.6.16-personal.75-phone-v1.1';
 const ASSETS = [
   './',
   './index.html',
@@ -35,10 +35,15 @@ const ASSETS = [
   './js/phone/identity-settings.js',
   './js/phone/social-service.js',
   './js/phone/social-app.js',
+  './js/phone/community-service.js',
+  './js/phone/generated-json.js',
+  './js/phone/phone-actions.js',
+  './js/phone/phone-controls.js',
   './js/phone/rednote-adapter.js',
   './js/phone/weibo-view.js',
   './css/phone-wechat.css',
   './css/phone-social.css',
+  './css/phone-v11.css',
   './js/views/phone.js',
   './css/patent.css',
   './css/deeptalk.css',

@@ -58,12 +58,16 @@ test('私聊和群聊 AI 消息、引用、未读、重放去重与倒序分页'
       assert.match(prompt.cast[0].profile, /嗨，说重点/);
       assert.ok(prompt.recent.length);
       return { text: JSON.stringify([
-        { senderId: 'unknown', text: '应过滤' },
         { senderId: chat.type === 'group' ? 'two' : 'one', text: '晚上！', replyToId: outgoing.id, type: 'voice', durationSeconds: 7 },
         { senderId: 'one', type: 'image', description: '车站月台' },
       ]) };
     } };
     const args = { adapters: { ...env, api }, space, thread: chat, reference: outgoing };
+    if (chat.type === 'group') {
+      const malformed = { async generateText() { return { text: '[{"senderId":"one","text":"这条也不能写"},{"senderId":"unknown","text":"未知 ID"}]' }; } };
+      await assert.rejects(generateChatReply({ ...args, adapters: { ...env, api: malformed } }), /发信人不属于当前会话/);
+      assert.equal((await storage.list('message', { spaceId, threadId: chat.id, limit: 20 })).items.length, 1);
+    }
     const [quoted, image] = await generateChatReply(args);
     assert.equal(quoted.replyToId, outgoing.id);
     assert.equal(quoted.durationSeconds, 7);

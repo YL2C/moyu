@@ -17,6 +17,7 @@ export async function render(container, { storyId, returnTo }) {
     const host = storyId && await context.readHost(storyId);
     if (storyId && !host) throw new Error('找不到宿主故事');
     const spaceId = await storage.warmSpace({ hostStoryId: storyId, signal: controller.signal });
+    await storage.syncHostContacts(await storage.readSpace(spaceId), controller.signal);
     const images = createPhoneImageAdapter({ storage, media, spaceId, signal: controller.signal });
     const adapters = { api: createPhoneApiAdapter({ images }), context, media, storage };
     cleanup = renderPhoneShell(container, { adapters, spaceId, title: host?.title || '自由空间',

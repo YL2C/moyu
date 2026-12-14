@@ -78,11 +78,11 @@ export function createPhoneApiAdapter({ images } = {}) {
       const { connection, ...resolution } = result;
       return { ...resolution, connection: connection ? describe(connection) : null };
     },
-    async streamText(request, { signal, onText, onProgress } = {}) {
+    async streamText(request, { signal, onText, onProgress, singleRequest = false } = {}) {
       const { connection: conn, hostStoryId } = await requireConnection(request);
       const { system, messages, maxTokens, requestId } = request;
-      const result = await streamWithRetry(conn, { system, messages, maxTokens, signal, onText, onProgress, direct: true },
-        { requestKind: '手机', storyId: hostStoryId ?? '' });
+      const result = await streamWithRetry(conn, { system, messages, maxTokens, signal, onText, onProgress, direct: !singleRequest },
+        { requestKind: '手机', storyId: hostStoryId ?? '', ...(singleRequest && { retries: 0, allowCompatibilityRetry: false }) });
       const usage = normalizeUsage(result.usage, { outChars: result.text.length,
         inChars: (system?.length || 0) + messages.reduce((n, row) => n + row.content.length, 0) });
       const cost = computeCost(usage, result.route || conn);
@@ -95,7 +95,8 @@ export function createPhoneApiAdapter({ images } = {}) {
       const { system, messages, maxTokens } = request;
       return startTask(phoneTaskKey(key), { conn, system, messages, maxTokens, kind: '手机', storyId: hostStoryId ?? '' });
     },
-    async generateText(key, request, { signal, resume = false } = {}) {
+    async generateText(key, request, { signal, resume = false, singleRequest = false } = {}) {
+      if (singleRequest) return adapter.streamText(request, { signal, singleRequest });
       const existing = await getTask(phoneTaskKey(key));
       if (resume || ['done', 'pending', 'running'].includes(existing?.state)) {
         signal?.throwIfAborted();

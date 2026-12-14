@@ -1,3 +1,5 @@
+import { aiLabel, bindPullRefresh } from './phone-actions.js';
+import { isHiddenHostContact } from './model.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { avatar, editInput, fileInput, formatTime, iconButton, labelField, messageMedia, persistWithImages, textButton } from './wechat-dom.js';
@@ -55,7 +57,7 @@ function postView(post, env) {
         parent && el('span', { class: 'comment-reply' }, ' 回复 ', el('strong', {}, name(parent.author))),
         '：' + comment.text, textButton('回复', () => activate(comment), 'wechat-inline'));
     }))) : null;
-  return el('article', { class: 'moment-item', 'data-post-id': post.id },
+  return el('article', { class: 'moment-item', 'data-post-id': post.id, 'data-new-content': env.highlight === post.id ? '' : null },
     el('div', { class: 'moment-avatar-col' }, avatar(names.get(post.author), 'moment-avatar', { media: adapters.media, signal })),
     el('div', { class: 'moment-content-col' },
       el('strong', { class: 'moment-author' }, name(post.author)),
@@ -82,7 +84,7 @@ export async function renderMoments(env, route) {
   const rows = all.filter(post => post.platform === 'moments' && visibleTo(post, space.phoneIdentityId));
   const cursor = route.older ? route.cursor : page.nextCursor;
   const owner = names.get(space.phoneIdentityId);
-  const feed = el('div', { class: 'moments-feed' }, ...rows.map(row => postView(row, env)));
+  const feed = el('div', { class: 'moments-feed' }, ...rows.map(row => postView(row, { ...env, highlight: route.highlight })));
   const screen = el('section', { class: 'moments-page' },
     el('div', { class: 'moments-header' }, el('div', { class: 'moments-cover' }),
       el('div', { class: 'moments-profile' }, el('strong', { class: 'moments-name' }, owner?.displayName || '我'),
@@ -95,6 +97,7 @@ export async function renderMoments(env, route) {
       route.scrollTop = screen.scrollTop;
       await history.refresh();
     }), 'wechat-older'));
+  bindPullRefresh(screen, { enabled: () => !env.isBusy() && env.isCurrent(route), refresh: env.refreshMoments, signal });
   screen.addEventListener('scroll', () => { route.scrollTop = screen.scrollTop; }, { passive: true, signal });
   requestAnimationFrame(() => { if (!signal.aborted) screen.scrollTop = route.scrollTop || 0; });
   return screen;
@@ -138,7 +141,7 @@ export async function renderMomentRole(env, id) {
   const { adapters, space, names, history, status, run } = env;
   const post = id ? await adapters.storage.read('post', space.id, id) : null;
   if (id && !post) throw new Error('动态已不存在');
-  const eligible = [...names.values()].filter(row => row.id !== space.phoneIdentityId && (!post || visibleTo(post, row.id)));
+  const eligible = [...names.values()].filter(row => row.id !== space.phoneIdentityId && !isHiddenHostContact(row, space) && (!post || visibleTo(post, row.id)));
   if (!eligible.length) return el('p', { class: 'wechat-empty' }, '没有可参与互动的联系人。');
   const people = el('select', { 'aria-label': '互动角色' },
     ...eligible.map(row => el('option', { value: row.id }, row.displayName)));
@@ -146,9 +149,11 @@ export async function renderMomentRole(env, id) {
   const action = el('select', { 'aria-label': '互动方式' },
     ...actions.map(([value, label]) => el('option', { value }, label)));
   return el('div', { class: 'wechat-form' }, labelField('互动角色', people), labelField('互动方式', action),
-    textButton('触发角色互动', () => void run(async () => {
-      const sent = await triggerMomentsReaction({ adapters, space, post, action: action.value, contactId: people.value, signal: env.taskSignal });
-      history.back();
-      status(sent ? '角色已互动' : '角色没有互动');
-    }), 'wechat-primary'));
+    el('button', { type: 'button', class: 'wechat-primary', 'data-ai-action': 'moments-role',
+      onclick: () => run(async signal => {
+        const sent = await triggerMomentsReaction({ adapters, space, post, action: action.value, contactId: people.value, signal });
+        if (sent?.id) env.highlightMoment(sent.id);
+        await history.back();
+        status(sent ? '角色已互动' : '角色没有互动');
+      }, { action: 'moments-role' }) }, aiLabel('触发角色互动')));
 }

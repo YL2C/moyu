@@ -1,9 +1,13 @@
+import { skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { allDirectoryRows, bindSwipeBack, byId, iconButton, syncForm, textButton } from './wechat-dom.js';
 import { renderChatList, renderContact, renderContacts, renderThreadSettings, threadName } from './wechat-directory.js';
 import { renderChat } from './wechat-chat.js';
 import { renderDiscover, renderMomentComposer, renderMomentRole, renderMoments } from './wechat-moments.js';
+
+import { aiLabel, createPhoneActions } from './phone-actions.js';
+import { refreshCommunity } from './community-service.js';
 
 const tabs = [['chats', '微信', 'chat'], ['contacts', '通讯录', 'contacts'], ['discover', '发现', 'discover']];
 const pageTitles = {
@@ -17,43 +21,44 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
   const heading = el('h1', { class: 'wechat-header-title' });
   const headerRight = el('div', { class: 'wechat-header-right' });
   const header = el('header', { class: 'wechat-header' }, headerLeft, heading, headerRight);
-  const banner = el('div', { class: 'wechat-feedback', role: 'status', 'aria-live': 'polite', hidden: true });
+  const actions = createPhoneActions(root, life, 'wechat-feedback');
+  const { banner, feedback: status, run, isBusy } = actions;
   const content = el('main', { class: 'wechat-content', tabindex: '-1', 'aria-label': '微信内容' });
   const nav = el('nav', { class: 'wechat-tabbar', 'aria-label': '微信栏目' });
   const replyKeys = new Set();
   let view;
-  let busy = false;
+  let refreshScope = new AbortController();
+  const leaveMomentFeed = () => { refreshScope.abort(); refreshScope = new AbortController(); };
   let activeIdentity;
   root.replaceChildren(header, banner, content, nav);
   const current = () => routes.at(-1);
   const isCurrent = route => !life.aborted && current() === route;
   const isChatReading = id => !life.aborted && !document.hidden && current().name === 'chat' && current().id === id;
   const history = {
-    push(route) { routes.push(route); status(''); return paint(); },
-    replace(route) { routes.splice(-1, 1, route); status(''); return paint(); },
+    push(route) { leaveMomentFeed(); routes.push(route); status(''); return paint(); },
+    replace(route) { leaveMomentFeed(); routes.splice(-1, 1, route); status(''); return paint(); },
     back() {
       if (routes.length === 1) { onExit(); return; }
+      leaveMomentFeed();
       routes.pop();
       status('');
       return paint();
     },
     refresh: () => paint(),
   };
-  const status = (message, error = false) => {
-    if (life.aborted) return;
-    banner.textContent = message;
-    banner.hidden = !message;
-    banner.dataset.error = error ? 'true' : 'false';
-  };
-  const run = async operation => {
-    if (busy || life.aborted) return;
-    busy = true;
-    root.setAttribute('aria-busy', 'true');
-    status('');
-    try { return await operation(); }
-    catch (error) { if (error.name !== 'AbortError') status(error.message || String(error), true); }
-    finally { root.removeAttribute('aria-busy'); busy = false; }
-  };
+  function refreshMoments() {
+    const route = current();
+    return run(async signal => {
+      if (route.name !== 'moments') return;
+      const space = await adapters.storage.readSpace(spaceId);
+      const batch = await refreshCommunity({ adapters, space, platform: 'moments', signal });
+      if (!batch) { status('朋友圈正在刷新'); return; }
+      route.highlight = batch.posts[0].id;
+      route.scrollTop = 0;
+      await paint();
+      status('已刷新 ' + batch.posts.length + ' 条动态');
+    }, { action: 'community-refresh', signal: refreshScope.signal, cancellable: true });
+  }
 
   function chrome(route, env) {
     const { names, threads, space } = env;
@@ -82,7 +87,9 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       }));
     }
     if (route.name === 'moments') {
-      headerRight.append(iconButton('contacts', '角色发朋友圈', () => history.push({ name: 'moment-role' })),
+      headerRight.append(el('button', { type: 'button', class: 'wechat-header-btn phone-refresh-button',
+        'aria-label': '刷新', 'data-ai-action': 'community-refresh', onclick: refreshMoments }, phoneIcon('refresh'), aiLabel('刷新')),
+        iconButton('spark', '角色发朋友圈', () => history.push({ name: 'moment-role' })),
         iconButton('camera', '发朋友圈', () => history.push({ name: 'moment-compose' })));
     }
     const unread = threads.reduce((sum, row) => sum + row.unreadCount, 0);
@@ -103,6 +110,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     try {
       const space = await adapters.storage.readSpace(spaceId);
       if (!space) throw new Error('此手机空间已不可用，请返回桌面后重试');
+      if (route.name === 'contacts') await adapters.storage.syncHostContacts(space, signal);
       const [contacts, allThreads] = await Promise.all([
         allDirectoryRows(adapters.storage, 'contact', spaceId, signal),
         allDirectoryRows(adapters.storage, 'thread', spaceId, signal),
@@ -116,7 +124,10 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
         refresh: history.refresh,
       };
       const env = { adapters, space, names, threads, history: navigation, life, signal, taskSignal: life,
-        isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status, startReply: id => replyKeys.add(id),
+        refreshMoments, isBusy, highlightMoment: id => {
+          const feed = routes.at(-2);
+          if (feed?.name === 'moments') { feed.highlight = id; feed.scrollTop = 0; }
+        }, isChatReading, isCurrent, isChatList: () => !life.aborted && current().name === 'chats', run, status, startReply: id => replyKeys.add(id),
         endReply: id => replyKeys.delete(id), replyInProgress: id => replyKeys.has(id) };
       let page;
       switch (route.name) {
@@ -139,21 +150,28 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
       activeIdentity = space.phoneIdentityId;
       chrome(route, env);
       content.dataset.wechatPage = route.name;
+      if (page.matches('form, .wechat-form, .phone-social-form')) {
+        page.classList.add('phone-form-skin');
+        skinPhoneControls(page);
+      }
       content.replaceChildren(page);
+      actions.sync();
     } catch (error) {
       if (signal.aborted) return;
       heading.textContent = pageTitles[route.name];
       headerLeft.replaceChildren(iconButton('back', '微信内返回', history.back));
-      content.replaceChildren(el('p', { class: 'wechat-empty' }, error.message));
+      status(error.message, true);
+      content.replaceChildren();
     }
   }
 
   const unsubscribe = adapters.storage.subscribe(spaceId, () => {
     const next = adapters.storage.getSpace(spaceId)?.phoneIdentityId;
     if (next && activeIdentity && next !== activeIdentity) {
+      leaveMomentFeed();
       routes.splice(0, routes.length, { name: 'chats' });
       void paint();
-    } else if (!busy && current().name === 'chats') void paint();
+    } else if (!isBusy() && current().name === 'chats') void paint();
   });
   life.addEventListener('abort', unsubscribe, { once: true });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back: history.back, signal: life });
@@ -163,7 +181,7 @@ export function mountWechat(root, { adapters, spaceId, signal: life, onExit }) {
     if (route.name === 'chat') void adapters.storage.read('thread', spaceId, route.id).then(thread => {
       if (isCurrent(route) && thread?.unreadCount) return paint();
     }).catch(error => status(error.message, true));
-    else if (route.name === 'chats' && !busy) void paint();
+    else if (route.name === 'chats' && !isBusy()) void paint();
   }, { signal: life });
   void paint();
 }

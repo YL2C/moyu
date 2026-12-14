@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord, phoneImageField, isPhoneImageSlot } from './model.js';
+import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord, phoneImageField, isPhoneImageSlot, automaticImages, isHostContact } from './model.js';
 
 function readOnly(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -20,6 +20,9 @@ const requireValue = value => {
 const contactKey = (spaceId, id) => recordKey('contact', { spaceId, id });
 const threadKey = (spaceId, id) => recordKey('thread', { spaceId, id });
 const pageKey = (kind, query) => JSON.stringify([query.spaceId, kind, query.threadId ?? null, query.cursor ?? null, query.limit ?? 50, query.reverse === true]);
+
+const postAuthors = row => [row.author, ...row.likes, ...row.comments.map(comment => comment.author),
+  ...(row.visibleContactIds ?? []), ...(row.collectedBy ?? [])].filter(id => id != null);
 
 export function createPhoneStorageAdapter({ context }) {
   const spaces = new Map();
@@ -116,12 +119,12 @@ export function createPhoneStorageAdapter({ context }) {
     spaces.set(spaceId, readOnly(normalizePhoneRecord('space', space)));
     notify(spaceId);
     if (!disposed) bus?.postMessage(spaceId);
-    if (inserted && space.prefs?.imageAuto === true) {
-      const { kind, row } = inserted;
+    for (const { kind, row } of inserted ? (Array.isArray(inserted) ? inserted : [inserted]) : []) {
+      if (!automaticImages(space.prefs, row.platform ?? 'wechat')) continue;
       row[phoneImageField(row)].forEach((item, index) => {
         if (isPhoneImageSlot(item) && item.generationStatus === 'idle')
           for (const observer of imageInsertObservers) observer({ kind, spaceId, id: row.id,
-            threadId: row.threadId, platform: row.platform, createdAt: row.createdAt, index });
+            threadId: row.threadId, platform: row.platform, createdAt: row.createdAt, ratio: item.ratio, index });
       });
     }
     return result;
@@ -143,8 +146,125 @@ export function createPhoneStorageAdapter({ context }) {
     });
   }
 
+  async function syncHostContacts(space, signal) {
+    if (!space?.hostStoryId || !context.hostContacts) return;
+    const sources = await context.hostContacts(space.hostStoryId);
+    if (!sources.length) return;
+    const seen = new Set();
+    let cursor = null;
+    do {
+      const page = await db.kvPrefixPage(recordPrefix('contact', space.id), { cursor, limit: 200 });
+      for (const [, contact] of page.items) {
+        if (isHostContact(contact, space)) seen.add(contact.sourceEntityId);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    const candidates = await Promise.all(sources.filter(row => !seen.has(row.sourceEntityId)).map(async row => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(row.sourceEntityId));
+      const id = 'host-card-' + [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      return normalizePhoneRecord('contact', { ...row, schemaVersion: 1, id, spaceId: space.id,
+        sourceStoryId: space.hostStoryId, relationMode: 'story' });
+    }));
+    signal?.throwIfAborted();
+    if (!candidates.length) return;
+    return commit(space.id, candidates.map(row => contactKey(space.id, row.id)), values => {
+      signal?.throwIfAborted();
+      const latest = values[identityKey(space.id)];
+      const updated = {};
+      for (const row of candidates) {
+        const key = contactKey(space.id, row.id);
+        if (!values[key] && !(latest.hiddenHostCards ?? []).includes(row.sourceEntityId) && latest.hostStoryId === space.hostStoryId)
+          updated[key] = row;
+      }
+      return { values: updated };
+    });
+  }
+
+  async function appendMessages(messages, { incrementUnread = false, signal } = {}) {
+    if (!messages.length) return;
+    const rows = messages.map(message => normalizePhoneRecord('message', message));
+    const { spaceId, threadId } = rows[0];
+    const thread = threadKey(spaceId, threadId);
+    const keys = [thread];
+    const writes = rows.map(row => {
+      if (row.spaceId !== spaceId || row.threadId !== threadId) throw new Error('批次聊天会话不一致');
+      const key = recordKey('message', row);
+      const index = indexKey('message', row);
+      const sender = contactKey(spaceId, row.senderId);
+      const reply = row.replyToId ? indexKey('message', { spaceId, id: row.replyToId }) : null;
+      keys.push(key, index, sender, ...(reply ? [reply] : []));
+      return { row, key, index, sender, reply };
+    });
+    return commit(spaceId, keys, values => {
+      signal?.throwIfAborted();
+      const prior = requireValue(values[thread]);
+      const updated = { ...prior };
+      const result = {};
+      const inserted = [];
+      for (const { row, key, index, sender, reply } of writes) {
+        if (row.direction === 'outgoing') {
+          requireIdentity(values[identityKey(spaceId)], prior.ownerIdentityId);
+          if (row.senderId !== prior.ownerIdentityId) throw new Error('发言身份不属于该会话');
+        }
+        requireValue(values[sender]);
+        if (!prior.memberIds.includes(row.senderId)) throw new Error('发言人不属于该会话');
+        if (reply && !(result[reply] ?? values[reply])?.startsWith(recordPrefix('message', spaceId, threadId)))
+          throw new Error('引用的消息不属于该会话');
+        const existing = result[index] ?? values[index];
+        if (existing === key) continue;
+        if (existing) throw new Error('Phone 消息编号已用于其他记录');
+        if (updated.lastMessageAt === null || row.createdAt > updated.lastMessageAt ||
+          row.createdAt === updated.lastMessageAt && key > recordKey('message', { ...row, id: updated.lastMessageId })) {
+          updated.lastMessageAt = row.createdAt;
+          updated.lastMessageId = row.id;
+        }
+        updated.unreadCount += Number(incrementUnread === true);
+        result[key] = row;
+        result[index] = key;
+        inserted.push({ kind: 'message', row });
+      }
+      if (inserted.length) result[thread] = updated;
+      return { values: result, result: updated, inserted };
+    });
+  }
+
   return {
-    warmSpace, warmPage,
+    warmSpace, warmPage, syncHostContacts, appendMessages,
+    async setHostContactHidden(spaceId, contactId, hidden) {
+      const target = contactKey(spaceId, contactId);
+      const key = identityKey(spaceId);
+      return commit(spaceId, [target], values => {
+        const space = values[key];
+        const contact = requireValue(values[target]);
+        if (!isHostContact(contact, space)) throw new Error('只能隐藏宿主故事角色');
+        if (space.phoneIdentityId === contactId && hidden) throw new Error('请先切换手机身份');
+        const ids = new Set(space.hiddenHostCards ?? []);
+        if (hidden) ids.add(contact.sourceEntityId);
+        else ids.delete(contact.sourceEntityId);
+        return { values: { [key]: { ...space, hiddenHostCards: [...ids] } } };
+      });
+    },
+    async putCommunityBatch({ spaceId, identity, platform, batchId, posts, hot, signal }) {
+      if (!posts.length) throw new Error('社区帖子批次为空');
+      const rows = posts.map(post => normalizePhoneRecord('post', { ...post, spaceId, platform, batchId }));
+      const keys = rows.flatMap(row => [recordKey('post', row), indexKey('post', row)]);
+      if (new Set(keys).size !== keys.length) throw new Error('社区帖子编号重复');
+      const refs = [...new Set(rows.flatMap(postAuthors))].map(id => contactKey(spaceId, id));
+      const spaceKey = identityKey(spaceId);
+      return commit(spaceId, [...keys, ...refs], values => {
+        signal?.throwIfAborted();
+        requireIdentity(values[spaceKey], identity);
+        for (const key of refs) requireValue(values[key]);
+        if (keys.some(key => values[key])) throw new Error('这个社区批次已保存');
+        const output = {};
+        rows.forEach((row, i) => {
+          output[keys[i * 2]] = row;
+          output[keys[i * 2 + 1]] = keys[i * 2];
+        });
+        if (hot) output[spaceKey] = normalizePhoneRecord('space', { ...values[spaceKey], weiboHot: { batchId, entries: hot } });
+        return { values: output, result: rows, inserted: rows.map(row => ({ kind: 'post', row })) };
+      });
+    },
     subscribeNewImageSlots(listener) {
       imageInsertObservers.add(listener);
       return () => imageInsertObservers.delete(listener);
@@ -156,7 +276,7 @@ export function createPhoneStorageAdapter({ context }) {
     beginImageGeneration(ref, { attemptId, startedAt, aspectRatio, automatic }) {
       return imageUpdate(ref, (item, space) => {
         const idle = item.generationStatus === 'idle' || item.generationStatus === 'placeholder' || item.generationStatus === null;
-        if (item.assetId || (automatic ? !idle || space.prefs?.imageAuto !== true : !idle && item.generationStatus !== 'error')) return null;
+        if (item.assetId || (automatic ? !idle || !automaticImages(space.prefs, ref.platform ?? 'wechat') : !idle && item.generationStatus !== 'error')) return null;
         return { ...item, generationStatus: 'generating', generationAttemptId: attemptId, generationStartedAt: startedAt, generationAspectRatio: aspectRatio };
       });
     },
@@ -292,7 +412,7 @@ export function createPhoneStorageAdapter({ context }) {
       const row = normalizePhoneRecord(kind, record);
       const key = recordKey(kind, row);
       const contacts = kind === 'thread' ? row.memberIds : kind === 'post'
-        ? [row.author, ...row.likes, ...row.comments.map(comment => comment.author), ...(row.visibleContactIds ?? []), ...(row.collectedBy ?? [])] : [];
+        ? postAuthors(row) : [];
       const refs = contacts.map(id => contactKey(row.spaceId, id));
       const index = kind === 'post' ? indexKey(kind, row) : null;
       return commit(row.spaceId, [key, ...refs, ...(index ? [index] : [])], values => {
@@ -313,32 +433,7 @@ export function createPhoneStorageAdapter({ context }) {
           inserted: kind === 'post' && !values[key] ? { kind, row } : null };
       });
     },
-    async appendMessage(message, { incrementUnread = false } = {}) {
-      const row = normalizePhoneRecord('message', message);
-      const key = recordKey('message', row);
-      const index = indexKey('message', row);
-      const thread = threadKey(row.spaceId, row.threadId);
-      const sender = contactKey(row.spaceId, row.senderId);
-      const reply = row.replyToId ? indexKey('message', { ...row, id: row.replyToId }) : null;
-      return commit(row.spaceId, [key, index, thread, sender, ...(reply ? [reply] : [])], values => {
-        const prior = requireValue(values[thread]);
-        if (row.direction === 'outgoing') {
-          requireIdentity(values[identityKey(row.spaceId)], prior.ownerIdentityId);
-          if (row.senderId !== prior.ownerIdentityId) throw new Error('发言身份不属于该会话');
-        }
-        requireValue(values[sender]);
-        if (!prior.memberIds.includes(row.senderId)) throw new Error('发言人不属于该会话');
-        if (reply && !values[reply]?.startsWith(recordPrefix('message', row.spaceId, row.threadId)))
-          throw new Error('引用的消息不属于该会话');
-        if (values[index] === key) return { values: {}, result: prior };
-        if (values[index]) throw new Error('Phone 消息编号已用于其他记录');
-        const isLatest = prior.lastMessageAt === null || row.createdAt > prior.lastMessageAt ||
-          row.createdAt === prior.lastMessageAt && key > recordKey('message', { ...row, id: prior.lastMessageId });
-        const updated = { ...prior, unreadCount: prior.unreadCount + Number(incrementUnread === true),
-          ...(isLatest && { lastMessageAt: row.createdAt, lastMessageId: row.id }) };
-        return { values: { [key]: row, [index]: key, [thread]: updated }, result: updated, inserted: { kind: 'message', row } };
-      });
-    },
+    appendMessage: (message, options) => appendMessages([message], options),
     async markRead(spaceId, threadId, { expectedIdentity } = {}) {
       const key = threadKey(spaceId, threadId);
       await commit(spaceId, [key], values => {

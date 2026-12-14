@@ -1,3 +1,4 @@
+import { aiLabel } from './phone-actions.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { avatar, editInput, fileInput, formatTime, iconButton, labelField, messageMedia, persistWithImages, textButton } from './wechat-dom.js';
@@ -27,7 +28,7 @@ function messageBody(row, env) {
 }
 
 export async function renderChat(env, route) {
-  const { adapters, space, signal, names, history, run, status } = env;
+  const { adapters, space, signal, names, history, run } = env;
   const { storage } = adapters;
   const thread = await storage.read('thread', space.id, route.id);
   if (!thread || thread.ownerIdentityId !== space.phoneIdentityId) throw new Error('这条会话属于其他手机身份');
@@ -72,16 +73,17 @@ export async function renderChat(env, route) {
       messageBody(row, env),
       quote && el('blockquote', { class: 'wechat-quote' }, (names.get(quote.senderId)?.displayName || '消息') + '：' + previewMessage(quote)));
     content.append(iconButton('reply', '引用消息', () => { route.reply = row; updateReplyBar(); text.focus(); }, 'wechat-quote-button'));
-    messages.append(el('article', { class: 'chat-message ' + (mine ? 'message-right' : 'message-left'), 'data-message-id': row.id },
+    messages.append(el('article', { class: 'chat-message ' + (mine ? 'message-right' : 'message-left'), 'data-message-id': row.id, 'data-new-content': row.id === route.highlight ? '' : null },
       avatar(contact, 'message-avatar', { media: adapters.media, signal }), content));
   });
   const latestOutgoing = rows.findLast(row => row.origin === 'user');
   const awaiting = latestOutgoing && !rows.some(row => row.id.startsWith('reply-' + latestOutgoing.id + '-'));
   const readHere = () => env.isChatReading(thread.id);
-  async function playReply(reference) {
+  async function playReply(reference, taskSignal) {
     env.startReply(reference.id);
     try {
-      await generateChatReply({ adapters, space, thread, reference, signal: env.taskSignal, isReading: readHere });
+      const replies = await generateChatReply({ adapters, space, thread, reference, signal: taskSignal, isReading: readHere });
+      route.highlight = replies.at(-1)?.id;
     } finally {
       env.endReply(reference.id);
       if (readHere() || env.isChatList()) await history.refresh();
@@ -91,9 +93,9 @@ export async function renderChat(env, route) {
     const key = replyTaskKey(space.id, latestOutgoing.id);
     const task = await adapters.api.getTextTask(key);
     const canResume = ['running', 'pending', 'done'].includes(task?.state);
-    messages.append(textButton(canResume ? '接回回复' : '重试回复', () => void run(async () => {
-      await playReply(latestOutgoing);
-    }), 'wechat-older'));
+    messages.append(el('button', { class: 'wechat-older', type: 'button', 'data-ai-action': 'wechat-retry',
+      onclick: () => run(taskSignal => playReply(latestOutgoing, taskSignal), { action: 'wechat-retry' })
+    }, aiLabel(canResume ? '接回回复' : '重试回复')));
   }
   const inputFile = fileInput('上传聊天图片');
   inputFile.hidden = true;
@@ -131,11 +133,11 @@ export async function renderChat(env, route) {
     el('div', { class: 'chat-input-bar' },
       iconButton('image', '上传图片', () => { accessory.hidden = false; inputFile.click(); }, 'input-btn'),
       inputFile, text, iconButton('add', '更多消息样式', () => { accessory.hidden = !accessory.hidden; }, 'input-btn'),
-      el('button', { class: 'chat-send-btn', type: 'submit' }, '发送')),
+      el('button', { class: 'chat-send-btn', type: 'submit', 'data-ai-action': 'wechat-reply' }, aiLabel('发送'))),
     accessory);
   form.addEventListener('submit', event => {
     event.preventDefault();
-    void run(async () => {
+    void run(async taskSignal => {
       const body = text.value.trim();
       let kind = type.value;
       const file = kind === 'text' ? route.file : null;
@@ -152,10 +154,8 @@ export async function renderChat(env, route) {
       Object.assign(route, { draft: '', reply: null, file: null, type: 'text', amount: '', duration: '5' });
       env.startReply(reference.id);
       await history.refresh();
-      status('等候对方回复…');
-      await playReply(reference);
-      status('');
-    });
+      await playReply(reference, taskSignal);
+    }, { action: 'wechat-reply' });
   });
   const output = el('div', { class: 'chat-room' }, messages, form);
   requestAnimationFrame(() => {

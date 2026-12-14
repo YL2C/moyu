@@ -1,6 +1,6 @@
 import { phoneImageLocal } from '../db.js';
 import { createPhoneImageProvider, normalizeImageConfig } from './image-provider.js';
-import { phoneImageErrors } from './model.js';
+import { phoneImageAspect, phoneImageErrors } from './model.js';
 
 const liveAttempts = new Map();
 const leaseMs = 180_000; // Used only by browsers without cross-tab Web Locks.
@@ -109,7 +109,7 @@ export function createPhoneImageAdapter({ storage, media, spaceId, signal }) {
 
   const unsubscribe = storage.subscribeNewImageSlots(ref => {
     if (ref.spaceId === spaceId)
-      void start(ref, { automatic: true }).catch(() => {});
+      void start(ref, { automatic: true, aspectRatio: phoneImageAspect(ref.ratio) }).catch(() => {});
   });
   signal.addEventListener('abort', unsubscribe, { once: true });
 

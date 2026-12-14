@@ -26,7 +26,7 @@ export function createPhoneContextAdapter() {
       return { storyId, headId: story.headId ?? null,
         recent: current.filter(node => typeof node.text === 'string' && node.text.trim()).slice(-8)
           .map(node => ({ role: node.role, text: node.text.slice(-700) })),
-        title: story.title || '未命名故事', nodeId: current.at(-1)?.id ?? null,
+        title: story.title || '未命名故事', world: typeof story.world === 'string' ? story.world.slice(0, 2800) : '', nodeId: current.at(-1)?.id ?? null,
         protagonist: story.protagonist
           ? { name: story.protagonist.name?.trim() || '我', state: protagonistState(story.protagonist, current) } : null,
         checkpoint: checkpoint ? { nodeId: checkpoint.node.id, early: checkpoint.mem.early || '', upTo: checkpoint.mem.upTo } : null };
@@ -46,6 +46,21 @@ export function createPhoneContextAdapter() {
       return (await db.storyLookupCatalog()).map(({ story }) => story).filter(story => story.id !== hostStoryId)
         .map(story => ({ id: story.id, title: story.title || '未命名故事' }))
         .sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    },
+    async hostContacts(storyId) {
+      const { story, path, complete } = await db.storyPathSnapshot(storyId);
+      if (!story) return [];
+      const cutoff = complete ? path.findLastIndex(stable) : -1;
+      const node = path[cutoff];
+      const stableCards = new Set((story.cards ?? []).filter(card => card.id).map(card => 'card:' + card.id));
+      return guestEntities(story).filter(entity => stableCards.has(entity.id) || entity.id === 'protagonist').map(entity => ({
+        sourceType: entity.id === 'protagonist' ? 'protagonist' : 'card', sourceEntityId: entity.id, displayName: entity.name,
+        sourceBinding: { sourceStoryId: storyId, sourceEntityId: entity.id,
+          sourceCutoffNodeId: node?.id ?? null, sourceHeadIdAtFreeze: story.headId ?? null,
+          sourceCutoffCreatedAt: node?.createdAt ?? null,
+          sourceCutoffTurn: cutoff < 0 ? 0 : path.slice(0, cutoff + 1).filter(isGuestChapter).length,
+          mappings: {}, profileAtFreeze: entityProfile(story, entity.id) },
+      }));
     },
     async listEntities(storyId) {
       const story = await db.get('stories', storyId);
@@ -77,14 +92,15 @@ export function createPhoneContextAdapter() {
       if (!binding) return { ...result, status: 'local' };
       const source = await readGuestSource(binding.sourceStoryId);
       const frozen = guestPath(source, binding);
-      const available = frozen.status === 'ready';
+      const available = frozen.status === 'ready' || (!binding.sourceCutoffNodeId && source.status === 'ready' &&
+        binding.sourceStoryId === host?.storyId && guestEntities(source.story).some(row => row.id === binding.sourceEntityId));
       const story = binding.snapshotRef && contact.relationMode !== 'stranger' && host?.storyId
         ? await db.get('stories', host.storyId) : null;
       const snapshot = story && guestPackages(story).find(row => row.enabled !== false && row.id === binding.snapshotRef &&
         row.sourceStoryId === binding.sourceStoryId && row.sourceEntityId === binding.sourceEntityId &&
         row.sourceCutoffNodeId === binding.sourceCutoffNodeId)?.snapshot;
       const profile = binding.profileAtFreeze || (available && binding.sourceStoryId === host?.storyId && !snapshot
-        ? entityProfile(frozen.story, binding.sourceEntityId) : '');
+        ? entityProfile(source.story, binding.sourceEntityId) : '');
       return { ...result, status: available ? 'ready' : snapshot ? 'frozen' : 'unavailable',
         ...(profile && { profile }), ...(typeof snapshot?.text === 'string' && { frozenText: snapshot.text }) };
     },

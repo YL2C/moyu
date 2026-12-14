@@ -65,12 +65,12 @@ function commentSection(post, ui) {
   function render(row, nested = false) {
     const parent = byId.get(row.replyToId);
     return el('section', { class: nested ? 'rn-reply' : 'rn-comment' },
-      ui.avatar(row.author, 'soc-avatar'),
+      ui.authorAvatar(row, 'soc-avatar'),
       el('div', { class: 'rn-comment-main' },
-        el('div', { class: 'rn-comment-name' }, ui.name(row.author),
-          row.author === post.author && el('span', { class: 'rn-author' }, '作者')),
+        el('div', { class: 'rn-comment-name' }, ui.authorName(row),
+          (row.author !== null ? row.author === post.author : row.actor?.nickname === post.actor?.nickname) && el('span', { class: 'rn-author' }, '作者')),
         el('div', { class: 'rn-comment-body' },
-          nested && parent && el('span', { class: 'rn-reply-to' }, '回复 ' + ui.name(parent.author) + '：'), row.text),
+          nested && parent && el('span', { class: 'rn-reply-to' }, '回复 ' + ui.authorName(parent) + '：'), row.text),
         el('div', { class: 'rn-comment-meta' }, el('time', {}, formatTime(row.createdAt, { date: true })),
           textButton('回复', () => ui.focusComment(row), 'rn-reply-to')),
         !nested && el('div', { class: 'rn-reply-list' }, ...(replies.get(row.id) || []).map(row => render(row, true)))));
@@ -103,7 +103,7 @@ export const RednoteAdapter = {
     const collected = post.collectedBy?.includes(ui.identity) || false;
     return el('article', { class: 'social-rednote', 'data-platform': 'rednote', 'data-post-id': post.id },
       el('header', { class: 'rn-header' }, iconButton('back', '小红书返回', ui.back, 'rn-header-back'),
-        ui.avatar(post.author, 'soc-avatar'), el('b', { class: 'rn-owner' }, ui.name(post.author)),
+        ui.authorAvatar(post, 'soc-avatar'), el('b', { class: 'rn-owner' }, ui.authorName(post), post.actor?.title && el('small', {}, post.actor.title)),
         textButton('角色互动', () => ui.role(post.id), 'rn-follow')),
       gallery(post, ui),
       el('section', { class: 'rn-note' }, el('h2', { class: 'rn-title' }, post.title),
@@ -114,7 +114,7 @@ export const RednoteAdapter = {
       commentSection(post, ui),
       el('footer', { class: 'rn-toolbar' },
         tool('comment', '写评论', '说点什么…', () => ui.focusComment()),
-        tool('heart', liked ? '取消点赞' : '点赞', post.likes.length, () => ui.like(post, !liked), liked),
+        tool('heart', liked ? '取消点赞' : '点赞', (post.likeCount ?? 0) + post.likes.length, () => ui.like(post, !liked), liked),
         tool('collect', collected ? '取消收藏' : '收藏笔记', post.collectCount, () => ui.collect(post, !collected), collected),
         tool('comment', '查看评论', post.comments.length, () => ui.focusComment())));
   },
@@ -123,9 +123,9 @@ export const RednoteAdapter = {
 function feedCards(posts, ui) {
   return el('div', { class: 'rn-feed-results' }, el('div', { class: 'rn-feed-grid' }, ...posts.map(post => {
     const image = galleryOf(post)[0];
-    return el('button', { type: 'button', class: 'rn-feed-card', onclick: () => ui.openPost(post.id), 'aria-label': '查看笔记 ' + post.title },
+    return el('button', { type: 'button', class: 'rn-feed-card', onclick: () => ui.openPost(post.id), 'aria-label': '查看笔记 ' + post.title, 'data-post-id': post.id, 'data-new-content': ui.highlight === post.id ? '' : null },
       image && ui.thumbnail(image), el('strong', {}, post.title),
-      el('span', { class: 'rn-card-meta' }, ui.avatar(post.author, 'soc-avatar'), ui.name(post.author),
-        el('span', { class: 'rn-card-count' }, phoneIcon('heart'), post.likes.length)));
+      el('span', { class: 'rn-card-meta' }, ui.authorAvatar(post, 'soc-avatar'), ui.authorName(post),
+        el('span', { class: 'rn-card-count' }, phoneIcon('heart'), (post.likeCount ?? 0) + post.likes.length)));
   })), !posts.length && el('p', { class: 'rn-unavailable' }, '还没有笔记。'), ui.more);
 }

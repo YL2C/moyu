@@ -1,3 +1,4 @@
+import { skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { allDirectoryRows, avatar, bindSwipeBack, byId, editInput, fileInput, iconButton, labelField,
@@ -5,6 +6,9 @@ import { allDirectoryRows, avatar, bindSwipeBack, byId, editInput, fileInput, ic
 import { listSocialPosts, publishSocialPost, triggerSocialRole } from './social-service.js';
 import { renderWeiboFeed, renderWeiboPost } from './weibo-view.js';
 import { RednoteAdapter } from './rednote-adapter.js';
+import { refreshCommunity } from './community-service.js';
+import { aiLabel, bindPullRefresh, createPhoneActions } from './phone-actions.js';
+import { isHiddenHostContact } from './model.js';
 
 export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: life, onExit }) {
   const { storage } = adapters;
@@ -12,16 +16,19 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   const name = weibo ? '微博' : '小红书';
   const routes = [{ name: 'feed', tab: 'discover' }];
   const bar = el('header', { class: weibo ? 'weibo-nav-bar' : 'rn-app-bar' });
-  const status = el('p', { class: 'phone-social-feedback', role: 'status', hidden: true });
+  const actions = createPhoneActions(root, life, 'phone-social-feedback');
+  const { run, feedback } = actions;
   const content = el('main', { class: 'phone-social-content' });
   const feed = { items: [], cursor: null, ready: false };
   let view;
-  let busy = false;
+  let refreshScope = new AbortController();
   let identity;
-  root.append(bar, status, content);
+  root.append(bar, actions.banner, content);
 
   const current = () => routes.at(-1);
   const push = route => {
+    refreshScope.abort();
+    refreshScope = new AbortController();
     current().scrollTop = root.scrollTop;
     routes.push(route);
     return paint(0);
@@ -36,20 +43,17 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     }
     if (current() === route) return paint(route.scrollTop ?? 0);
   };
-  function feedback(message, error = false) {
-    if (life.aborted) return;
-    status.textContent = message;
-    status.hidden = !message;
-    status.dataset.error = String(error);
-  }
-  async function run(operation) {
-    if (busy || life.aborted) return;
-    busy = true;
-    root.setAttribute('aria-busy', 'true');
-    feedback('');
-    try { await operation(); }
-    catch (error) { if (error.name !== 'AbortError') feedback(error.message, true); }
-    finally { busy = false; root.removeAttribute('aria-busy'); }
+  function refreshFeed() {
+    return run(async signal => {
+      const space = await storage.readSpace(spaceId);
+      const batch = await refreshCommunity({ adapters, space, platform, signal });
+      if (!batch) { feedback('此社区正在刷新'); return; }
+      resetFeed();
+      routes[0].tab = 'discover';
+      routes[0].highlight = batch.posts[0].id;
+      await paint(0);
+      feedback('已刷新 ' + batch.posts.length + ' 条内容');
+    }, { action: 'community-refresh', signal: refreshScope.signal, cancellable: true });
   }
 
   async function loadPage(signal) {
@@ -87,7 +91,9 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         iconButton('back', atHome ? '退出' + name : name + '返回', back, 'phone-social-icon')),
       el('h1', { class: weibo ? 'weibo-nav-title' : 'rn-app-title' }, title),
       el('div', { class: weibo ? 'weibo-nav-right' : 'rn-app-right' },
-        atHome && iconButton('contacts', '角色发帖', openRole, 'phone-social-icon'),
+        atHome && el('button', { type: 'button', class: 'phone-social-icon phone-refresh-button',
+          'aria-label': '刷新', 'data-ai-action': 'community-refresh', onclick: refreshFeed }, phoneIcon('refresh'), aiLabel('刷新')),
+        atHome && iconButton('spark', '角色发帖', openRole, 'phone-social-icon'),
         atHome && iconButton('add', weibo ? '发微博' : '发布笔记', openCompose, 'phone-social-icon')));
     bar.dataset.identity = ui.name(ui.identity);
   }
@@ -98,7 +104,6 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     view = new AbortController();
     const signal = AbortSignal.any([view.signal, life]);
     const route = current();
-    feedback('');
     try {
       const [space, contacts] = await Promise.all([
         storage.readSpace(spaceId), allDirectoryRows(storage, 'contact', spaceId, signal),
@@ -108,7 +113,12 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       if ((route.name === 'feed' || route.name === 'topic') && !feed.ready) await loadPage(signal);
       const names = byId(contacts);
       const ui = {
-        identity: space.phoneIdentityId, signal, back, openPost, openTopic,
+        identity: space.phoneIdentityId, signal, back, openPost, openTopic, hot: space.weiboHot,
+        highlight: route.highlight,
+        authorName: row => row.actor?.nickname || names.get(row.author)?.displayName || '未知联系人',
+        authorAvatar: (row, className) => row.actor
+          ? el('span', { class: className, title: row.actor.avatar || row.actor.title }, row.actor.nickname.slice(0, 1))
+          : avatar(names.get(row.author), className, { media: adapters.media, signal }),
         galleryIndex: route.galleryIndex ?? 0, setGalleryIndex: index => { route.galleryIndex = index; },
         name: id => names.get(id)?.displayName || '未知联系人',
         avatar: (id, className) => avatar(names.get(id), className, { media: adapters.media, signal }),
@@ -121,7 +131,11 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         },
         source: id => feed.items.find(item => item.id === id),
         publish: openCompose, role: openRole,
-        tab: tab => { routes[0] = { name: 'feed', tab }; return paint(0); },
+        tab: tab => {
+          if (current().tab === tab) return;
+          routes[0] = { name: 'feed', tab, highlight: routes[0].highlight };
+          return paint(0);
+        },
         repost: id => push({ name: 'repost', id }),
         like: (post, like) => run(async () => saved(await storage.interactWithPost(post, {
           author: space.phoneIdentityId, expectedIdentity: space.phoneIdentityId, like,
@@ -145,7 +159,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
           ...list.map(post => renderWeiboPost(post, ui)), !list.length && el('p', { class: 'weibo-empty' }, '当前页没有匹配微博。'), ui.more)
           : RednoteAdapter.renderTopic(list, ui);
       } else if (route.name === 'post') {
-        Object.assign(ui, comments(ui.name, input => run(async () => saved(await storage.interactWithPost(post, {
+        Object.assign(ui, comments(ui.authorName, input => run(async () => saved(await storage.interactWithPost(post, {
           author: space.phoneIdentityId, expectedIdentity: space.phoneIdentityId, comment: input,
         })))));
         const source = post.repostOf ? await storage.read('post', spaceId, post.repostOf) : null;
@@ -155,21 +169,28 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
           requestAnimationFrame(() => { if (!signal.aborted) ui.focusComment(); });
         }
       } else if (route.name === 'role') {
-        page = roleForm({ contacts, space, post, run, act: async fields => {
-          const changed = await triggerSocialRole({ adapters, space, platform, post, signal: life, ...fields });
+        page = roleForm({ contacts: contacts.filter(row => !isHiddenHostContact(row, space)), space, post, run, act: async (fields, requestSignal) => {
+          const changed = await triggerSocialRole({ adapters, space, platform, post, signal: requestSignal, ...fields });
+          if (!post && changed?.id) {
+            routes[0].tab = 'discover';
+            routes[0].highlight = changed.id;
+          }
           resetFeed();
           if (current() === route) await back();
           feedback(changed ? '角色已互动' : '角色没有互动');
         } });
       } else {
         page = composer({ weibo, post, ui, run, submit: async ({ title, body, tags, files }) => {
+          let created;
           if (post) {
-            await storage.repostWeibo(post, { author: space.phoneIdentityId, id: crypto.randomUUID(), text: body, createdAt: Date.now() });
+            created = await storage.repostWeibo(post, { author: space.phoneIdentityId, id: crypto.randomUUID(), text: body, createdAt: Date.now() });
           } else {
-            await persistWithImages(files, { media: adapters.media, signal: life }, media =>
+            created = await persistWithImages(files, { media: adapters.media, signal: life }, media =>
               publishSocialPost(storage, { space, platform, title, text: body, topics: tags, media }));
           }
           resetFeed();
+          routes[0].tab = 'discover';
+          routes[0].highlight = created?.id;
           if (current() === route) await back();
           feedback(post ? '已转发' : '已发布');
         } });
@@ -178,8 +199,13 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
       identity = space.phoneIdentityId;
       header(route, ui);
       content.dataset.socialPage = route.name;
+      if (page.matches('form, .wechat-form, .phone-social-form')) {
+        page.classList.add('phone-form-skin');
+        skinPhoneControls(page);
+      }
       content.replaceChildren(page);
       root.scrollTop = scrollTop;
+      actions.sync();
     } catch (error) {
       if (signal.aborted) return;
       bar.hidden = false;
@@ -192,11 +218,14 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   const unsubscribe = storage.subscribe(spaceId, () => {
     const next = storage.getSpace(spaceId)?.phoneIdentityId;
     if (identity && next && next !== identity) {
+      refreshScope.abort();
+      refreshScope = new AbortController();
       routes.splice(0, routes.length, { name: 'feed', tab: 'discover' });
       void paint(0);
     }
   });
   life.addEventListener('abort', unsubscribe, { once: true });
+  bindPullRefresh(root, { enabled: () => current().name === 'feed' && !actions.isBusy(), refresh: refreshFeed, signal: life });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back, signal: life });
   void paint();
 }
@@ -213,7 +242,7 @@ function comments(displayName, submit) {
   });
   return { commentForm: form, focusComment(parent) {
     replyToId = parent?.id ?? null;
-    field.placeholder = parent ? '回复 ' + displayName(parent.author) : '写评论';
+    field.placeholder = parent ? '回复 ' + displayName(parent) : '写评论';
     form.hidden = false;
     field.focus();
   } };
@@ -229,7 +258,8 @@ function roleForm({ contacts, space, post, run, act }) {
     ...choices.map(([id, name]) => el('option', { value: id }, name)));
   return el('section', { class: 'phone-social-form' },
     labelField('角色', people), labelField('互动方式', actions),
-    textButton('触发角色互动', () => run(() => act({ action: actions.value, contactId: people.value })), 'phone-social-primary'));
+    el('button', { type: 'button', class: 'phone-social-primary', 'data-ai-action': 'social-role',
+      onclick: () => run(signal => act({ action: actions.value, contactId: people.value }, signal), { action: 'social-role' }) }, aiLabel('触发角色互动')));
 }
 
 function composer({ weibo, post, ui, run, submit }) {
@@ -237,11 +267,17 @@ function composer({ weibo, post, ui, run, submit }) {
   const title = editInput('', { maxlength: 120, required: true, 'aria-label': '笔记标题' });
   const tags = editInput('', { maxlength: 300, 'aria-label': weibo ? '话题' : '标签', placeholder: '用逗号分隔' });
   const files = fileInput('选择配图', { multiple: true });
-  const form = el('form', { class: 'phone-social-form' },
-    post && el('div', { class: 'weibo-card-preview' }, '@' + ui.name(post.author) + '：' + (post.text || '图片微博').slice(0, 100)),
-    !weibo && labelField('笔记标题', title), labelField('正文', body),
+  const primary = el('button', { type: 'submit', class: post ? 'weibo-forward-action-btn weibo-forward-send' : 'phone-social-primary' },
+    post ? '确认转发' : '发布');
+  if (post) body.classList.add('weibo-forward-note-input');
+  const form = el('form', { class: 'phone-social-form ' + (post ? 'weibo-forward-dialog-compose' : weibo ? 'weibo-compose' : 'social-rednote') },
+    post && el('div', { class: 'weibo-forward-preview' }, el('div', { class: 'weibo-card-preview' },
+      '@' + ui.authorName(post) + '：' + (post.text || '图片微博').slice(0, 100))),
+    !weibo && labelField('笔记标题', title),
+    post ? el('div', { class: 'weibo-forward-input-wrap' }, phoneIcon('comment'), labelField('正文', body)) : labelField('正文', body),
     !post && labelField(weibo ? '话题' : '标签', tags), !post && labelField('配图（最多 9 张）', files),
-    el('button', { type: 'submit', class: 'phone-social-primary' }, post ? '确认转发' : '发布'));
+    post ? el('div', { class: 'weibo-forward-actions' },
+      textButton('取消', ui.back, 'weibo-forward-action-btn weibo-forward-cancel'), primary) : primary);
   form.addEventListener('submit', event => {
     event.preventDefault();
     void run(async () => {

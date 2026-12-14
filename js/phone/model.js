@@ -10,6 +10,10 @@ export const isPhoneTaskKey = key => typeof key === 'string' && key.startsWith('
 export const assetPattern = /^[a-f0-9]{48}$/;
 export const phoneImageApps = Object.freeze(['wechat', 'moments', 'weibo', 'rednote']);
 export const phoneImageRatios = Object.freeze(['1:1', '3:4', '4:3', '9:16', '16:9']);
+export const phoneImageAspect = ratio => phoneImageRatios.find(value => {
+  const [width, height] = value.split(':').map(Number);
+  return ratio != null && Math.abs(width / height - ratio) < 0.001;
+});
 export const phoneImageErrors = Object.freeze({
   cancelled: '已停止等待，供应商仍可能计费',
   interrupted: '上次生成被中断',
@@ -26,6 +30,10 @@ export const phoneImageErrors = Object.freeze({
   generation_failed: '生图未完成，请重试',
 });
 export const phoneImageField = record => record?.platform === 'rednote' && record.gallery?.length ? 'gallery' : 'media';
+export const automaticImages = (prefs, app) => prefs?.imageAutoApps?.[app] ?? (prefs?.imageAuto === true);
+export const isHostContact = (contact, space) => !!space.hostStoryId && ['card', 'protagonist'].includes(contact?.sourceType) && contact.sourceStoryId === space.hostStoryId;
+export const isHiddenHostContact = (contact, space) => isHostContact(contact, space) &&
+  (space.hiddenHostCards ?? []).includes(contact.sourceEntityId);
 export const isPhoneImageSlot = item => item?.type === 'image' && !!item.description?.trim();
 
 const id = value => {
@@ -82,7 +90,7 @@ function binding(value) {
   const { sourceStoryId, sourceEntityId, sourceCutoffNodeId, sourceHeadIdAtFreeze, sourceCutoffTurn,
     sourceCutoffCreatedAt, snapshotRef, mappings, profileAtFreeze } = object(value);
   return { sourceStoryId: id(sourceStoryId), sourceEntityId: id(sourceEntityId),
-    sourceCutoffNodeId: id(sourceCutoffNodeId), sourceHeadIdAtFreeze: id(sourceHeadIdAtFreeze),
+    sourceCutoffNodeId: nullable(sourceCutoffNodeId, id), sourceHeadIdAtFreeze: nullable(sourceHeadIdAtFreeze, id),
     sourceCutoffTurn: time(sourceCutoffTurn), sourceCutoffCreatedAt: nullable(sourceCutoffCreatedAt, time),
     snapshotRef: nullable(snapshotRef, id), mappings: names(mappings),
     ...(profileAtFreeze && { profileAtFreeze: text(profileAtFreeze, 1200) }) };
@@ -109,8 +117,24 @@ function media({ type, description, ratio, assetId, generationStatus, generation
   return item;
 }
 const mediaList = value => array(value ?? [], media, 20);
-function comment({ id: commentId, author, text: body, createdAt, replyToId }) {
-  return { id: id(commentId), author: id(author), text: text(body), createdAt: time(createdAt), replyToId: nullable(replyToId, id) };
+function socialAuthor(author, actor) {
+  if (actor == null) return { author: id(author) };
+  if (author != null) throw new Error('社区作者不能同时绑定联系人和路人');
+  object(actor);
+  const nickname = text(actor.nickname, 60).trim();
+  if (!nickname) throw new Error('社区作者缺少昵称');
+  return { author: null, actor: { nickname, title: text(actor.title ?? '', 60),
+    avatar: text(actor.avatar ?? '', 100), verified: actor.verified === true } };
+}
+function comment({ id: commentId, author, actor, text: body, createdAt, replyToId }) {
+  return { id: id(commentId), ...socialAuthor(author, actor), text: text(body), createdAt: time(createdAt), replyToId: nullable(replyToId, id) };
+}
+function hotBoard(value) {
+  const { batchId, entries } = object(value);
+  return { batchId: id(batchId), entries: array(entries, row => ({
+    rank: time(row.rank), title: text(row.title, 80), topic: text(row.topic, 60),
+    score: time(row.score), badge: oneOf(row.badge, ['热', '爆', '新']),
+  }), 8) };
 }
 function postDetails(platform, value) {
   const details = object(value ?? {});
@@ -153,7 +177,11 @@ export function normalizePhoneRecord(kind, value) {
       timelineMode: oneOf(value.timelineMode ?? 'story', ['story', 'realtime']),
       prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }),
         ...(typeof prefs.imageAuto === 'boolean' && { imageAuto: prefs.imageAuto }),
-        ...(prefs.imageStyles !== undefined && { imageStyles: imageStyles(prefs.imageStyles) }) },
+        ...(prefs.imageStyles !== undefined && { imageStyles: imageStyles(prefs.imageStyles) }),
+        ...(prefs.imageAutoApps && { imageAutoApps: Object.fromEntries(phoneImageApps.flatMap(app =>
+          typeof prefs.imageAutoApps[app] === 'boolean' ? [[app, prefs.imageAutoApps[app]]] : [])) }) },
+      ...(value.hiddenHostCards && { hiddenHostCards: [...new Set(array(value.hiddenHostCards, id, 4000))] }),
+      ...(value.weiboHot && { weiboHot: hotBoard(value.weiboHot) }),
       createdAt: time(value.createdAt), updatedAt: time(value.updatedAt) };
   }
   const spaceId = id(value.spaceId);
@@ -195,9 +223,13 @@ export function normalizePhoneRecord(kind, value) {
   }
   if (kind === 'post') {
     const platform = oneOf(value.platform, ['moments', 'weibo', 'rednote']);
-    return { ...common, spaceId, platform, author: id(value.author), text: text(value.text ?? ''),
+    if (platform === 'moments' && (value.actor || value.comments?.some(comment => comment.actor)))
+      throw new Error('朋友圈作者必须来自通讯录');
+    return { ...common, spaceId, platform, ...socialAuthor(value.author, value.actor), text: text(value.text ?? ''),
       media: platform === 'rednote' ? [] : mediaList(value.media), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
-      comments: array(value.comments ?? [], comment), ...postDetails(platform, value) };
+      comments: array(value.comments ?? [], comment), ...postDetails(platform, value),
+      ...(value.batchId && { batchId: id(value.batchId) }),
+      ...(value.likeCount != null && { likeCount: time(value.likeCount) }) };
   }
   throw new Error('Phone 记录类型不正确');
 }
@@ -242,7 +274,7 @@ export function portablePhoneRows(entries) {
         throw new Error('Phone 消息引用无效');
     }
     if (kind === 'post' && [record.author, ...record.likes, ...record.comments.map(row => row.author),
-      ...(record.visibleContactIds ?? []), ...(record.collectedBy ?? [])].some(id => !contact(id))) throw new Error('Phone 帖子引用无效');
+      ...(record.visibleContactIds ?? []), ...(record.collectedBy ?? [])].some(id => id != null && !contact(id))) throw new Error('Phone 帖子引用无效');
   }
   return [...clean];
 }

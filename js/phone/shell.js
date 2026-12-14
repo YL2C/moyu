@@ -1,3 +1,4 @@
+import { settingSection, skinPhoneControls } from './phone-controls.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { renderPhoneConnectionSettings } from './connection-settings.js';
@@ -18,13 +19,11 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
   const { media, storage } = adapters;
   const screen = el('main', { class: 'moyu-phone-screen' });
   const clock = el('time', { class: 'moyu-phone-clock' });
-  const statusTime = el('time');
   const wallpaper = el('div', { class: 'moyu-phone-wallpaper', 'aria-hidden': 'true' });
   const back = el('button', { class: 'moyu-phone-back', type: 'button', onclick: returnToMoyu },
     phoneIcon('back'), '墨游');
   const home = el('button', { class: 'moyu-phone-home', type: 'button', 'aria-label': '返回手机桌面', onclick: renderHome });
-  const chrome = el('div', { class: 'moyu-phone-chrome' }, back, el('span', { class: 'moyu-phone-status' },
-    statusTime, phoneIcon('wifi'), phoneIcon('battery')));
+  const chrome = el('div', { class: 'moyu-phone-chrome' }, back);
   const shell = el('div', { class: 'moyu-phone-root' }, wallpaper, chrome, screen, home);
   container.append(shell);
   let panel;
@@ -35,7 +34,7 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
   const date = el('div', { class: 'moyu-phone-date' });
   const tick = () => {
     const now = new Date();
-    clock.textContent = statusTime.textContent = formatClock.format(now);
+    clock.textContent = formatClock.format(now);
     date.textContent = formatDay.format(now);
   };
   const interval = setInterval(tick, 15_000);
@@ -59,14 +58,14 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
   function renderHome() {
     panel?.abort();
     home.hidden = true;
-    const grid = el('div', { class: 'moyu-phone-grid' });
+    const grid = el('div', { class: 'moyu-phone-grid app-grid' });
     for (const [id, label] of apps) {
       const icon = images[id] ? el('img', { src: images[id], alt: '' }) : phoneIcon('rednote');
-      grid.append(el('button', { type: 'button', class: 'moyu-phone-app', onclick: () => openApp(id, label) },
-        el('span', { class: 'moyu-phone-app-icon', 'data-app': id }, icon), el('span', {}, label)));
+      grid.append(el('button', { type: 'button', class: 'moyu-phone-app app-icon', onclick: () => openApp(id, label) },
+        el('span', { class: 'moyu-phone-app-icon app-icon-bg custom-icon', 'data-app': id }, icon), el('span', { class: 'app-name' }, label)));
     }
-    screen.replaceChildren(el('div', { class: 'moyu-phone-desktop' },
-      el('div', { class: 'moyu-phone-clock-stack' }, clock, date, el('div', { class: 'moyu-phone-space' }, title)),
+    screen.replaceChildren(el('div', { class: 'moyu-phone-desktop home-screen home-layout-icons' },
+      el('div', { class: 'moyu-phone-clock-stack time-display' }, clock, date, el('div', { class: 'moyu-phone-space' }, title)),
       grid));
   }
   async function openApp(id, label) {
@@ -86,21 +85,30 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
       mountPhoneSocial(view, { platform: id, adapters, spaceId, signal: life, onExit: renderHome });
       return;
     }
-    const view = el('section', { class: 'moyu-phone-panel' }, el('header', {},
-      el('button', { type: 'button', 'aria-label': '返回手机桌面', onclick: renderHome }, phoneIcon('back')),
+    const view = el('section', { class: 'moyu-phone-panel settings-app' }, el('header', { class: 'app-header yzp-settings-header' },
+      el('button', { type: 'button', 'aria-label': '返回手机桌面', class: 'app-back-btn', onclick: renderHome }, phoneIcon('back')),
       el('h1', {}, label)));
-    const body = el('div', { class: 'moyu-phone-panel-body' });
+    const body = el('div', { class: 'moyu-phone-panel-body app-body yzp-settings-body' });
     view.append(body);
     screen.replaceChildren(view);
     try {
       if (id === 'contacts') {
-        await renderPhoneContacts(body, { adapters, spaceId, signal: life });
+        const contacts = settingSection('通讯录');
+        body.append(contacts);
+        await renderPhoneContacts(contacts, { adapters, spaceId, signal: life });
+        skinPhoneControls(contacts);
         return;
       }
-      await renderPhoneConnectionSettings(body, { api: adapters.api, storage, spaceId, signal: life });
-      await renderMediaSettings(body, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
-      if (adapters.api.images) await renderImageSettings(body, { images: adapters.api.images, storage, spaceId, signal: life });
-      await renderIdentitySettings(body, { storage, spaceId, signal: life, openContacts: () => openApp('contacts', '全局联系人管理') });
+      const connections = settingSection('模型线路');
+      const mediaPanel = settingSection('媒体服务与壁纸');
+      const image = settingSection();
+      const identity = settingSection();
+      body.append(connections, mediaPanel, image, identity);
+      await renderPhoneConnectionSettings(connections, { api: adapters.api, storage, spaceId, signal: life });
+      await renderMediaSettings(mediaPanel, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
+      if (adapters.api.images) await renderImageSettings(image, { images: adapters.api.images, storage, spaceId, signal: life });
+      await renderIdentitySettings(identity, { storage, spaceId, signal: life, openContacts: () => openApp('contacts', '全局联系人管理') });
+      skinPhoneControls(body);
     }
     catch (error) { if (!life.aborted) body.textContent = error.message; }
   }

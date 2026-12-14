@@ -1,9 +1,8 @@
 // UI-independent message, proactive and Moments operations.
+import { formatError, generatedJSON as json } from './generated-json.js';
+import { isHiddenHostContact } from './model.js';
+
 const stamp = () => crypto.randomUUID();
-const json = text => {
-  const source = String(text ?? '').trim().replace(/^(\x60){3}(?:json)?\s*/i, '').replace(/\s*(\x60){3}$/, '');
-  try { return JSON.parse(source); } catch { throw new Error('模型回复格式不正确，可以重试'); }
-};
 const clipped = (value, length = 1200) => typeof value === 'string' ? value.trim().slice(0, length) : '';
 const mediaHint = description => ({ type: 'image', description, assetId: null, generationStatus: 'idle' });
 export const previewMessage = message => message?.text || ({
@@ -30,7 +29,7 @@ export function makeOutgoing({ space, thread, body, replyToId, media = [], type 
     amount, durationSeconds };
 }
 
-const responseType = '按角色口吻回答。identity 是当前手机身份和本轮用户。relationMode 为 stranger 的角色把用户当作初遇的路人，不把宿主剧情或旧关系当作自己知道的事实。仅返回 JSON 数组，最多 4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
+const responseType = '按角色口吻回答。identity 是当前手机身份和本轮用户。relationMode 为 stranger 的角色把用户当作初遇的路人，不把宿主剧情或旧关系当作自己知道的事实。用自然口语连发短气泡，通常 2–4 条，一条只说一两句；群聊允许多人自然接话。仅返回 JSON 数组，1–4 条。每条含 senderId、text，可选 type（text/image/voice/packet/transfer）、description（图片占位）、durationSeconds、amount、replyToId。引用编号须来自对话。红包与转账为虚构展示，不涉及真实账款。';
 function incoming(space, thread, output, contacts, history, reference, kind, serial) {
   const type = ['image', 'voice', 'packet', 'transfer'].includes(output.type) ? output.type : 'text';
   const text = clipped(output.text);
@@ -67,18 +66,24 @@ export async function generateChatReply({ adapters, space, thread, reference, si
   const response = await api.generateText(key, request(space, { requestId: key,
     threadId: thread.id,
     maxTokens: 1600, system: responseType, messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal, resume });
+  signal?.throwIfAborted();
   const parsed = json(response.text);
-  if (!Array.isArray(parsed)) throw new Error('模型需要返回一组微信消息');
-  const rows = parsed.slice(0, 4).map((item, index) => item && incoming(space, thread, item, contacts, history, reference, 'reply', index)).filter(Boolean);
-  if (!rows.length) throw new Error('模型没有返回可用的角色消息');
-  for (const row of rows) await storage.appendMessage(row, { incrementUnread: !isReading() });
+  if (!Array.isArray(parsed) || !parsed.length || parsed.length > 4) throw formatError('需要 1–4 条微信消息');
+  const rows = parsed.map((item, index) => {
+    if (!contacts.some(contact => contact.id === item?.senderId)) throw formatError('微信发信人不属于当前会话');
+    if (typeof item.text === 'string' && item.text.trim().length > 300) throw formatError('单条微信消息太长，请改用短气泡');
+    const row = incoming(space, thread, item, contacts, history, reference, 'reply', index);
+    if (!row) throw formatError('微信消息缺少内容');
+    return row;
+  });
+  await storage.appendMessages(rows, { incrementUnread: !isReading(), signal });
   return rows;
 }
 
 export async function triggerProactiveCheck({ adapters, space, signal, triggerId = stamp(), now = Date.now() }) {
   const { storage, context, api } = adapters;
   const page = await storage.list('contact', { spaceId: space.id, limit: 200 }, signal);
-  const contacts = page.items.filter(row => row.id !== space.phoneIdentityId).slice(0, 50);
+  const contacts = page.items.filter(row => row.id !== space.phoneIdentityId && !isHiddenHostContact(row, space)).slice(0, 50);
   if (!contacts.length) throw new Error('请先添加联系人');
   const host = await context.readHost(space.hostStoryId);
   const cast = await castContext(context, host, contacts);
@@ -87,12 +92,13 @@ export async function triggerProactiveCheck({ adapters, space, signal, triggerId
   const output = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 600,
     system: '判断当前是否有人会主动给用户发微信。用户是 identity 指定的手机身份。relationMode 为 stranger 的角色只以路人身份联系用户。返回 JSON null 或一个对象，含 senderId、text、可选 type、description。senderId 只能来自候选联系人。',
     messages: [{ role: 'user', content: JSON.stringify({ ...roleContext(host, identity), cast }) }] }), { signal })).text);
+  signal?.throwIfAborted();
   if (output === null) return null;
   const sender = contacts.find(row => row.id === output?.senderId);
   if (!sender || !clipped(output.text) && !clipped(output.description)) throw new Error('主动来信没有有效的发信人或内容');
   const thread = await storage.ensurePrivateThread(space.id, sender.id, { ownerIdentityId: space.phoneIdentityId });
   const row = incoming(space, thread, output, contacts, [], { id: triggerId, createdAt: now, anchorNodeId: host?.nodeId }, 'proactive', 0);
-  if (row) await storage.appendMessage(row, { incrementUnread: true });
+  if (row) await storage.appendMessage(row, { incrementUnread: true, signal });
   return row;
 }
 
@@ -113,16 +119,19 @@ export async function triggerMomentsReaction({ adapters, space, post, contactId,
   const result = json((await api.generateText(key, request(space, { requestId: key, maxTokens: 700,
     system: '以指定角色互动。只返回 JSON null（无需互动）或 {like:true,text:"评论或新动态",description:"可选图片描述"}。按 action 执行。',
     messages: [{ role: 'user', content: JSON.stringify(payload) }] }), { signal })).text);
-  if (!result) return false;
+  signal?.throwIfAborted();
+  if (result === null) return false;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw formatError('朋友圈互动需要 JSON 对象');
   const text = clipped(result.text);
   const description = clipped(result.description, 300);
   if (action === 'post' && (text || description)) {
-    await storage.put('post', { schemaVersion: 1, id, spaceId: space.id, author: contact.id,
+    return storage.put('post', { schemaVersion: 1, id, spaceId: space.id, author: contact.id,
       platform: 'moments', text, media: description ? [mediaHint(description)] : [], createdAt: Date.now() });
   } else if (post && (action === 'like' && result.like === true || action === 'comment' && text)) {
     await storage.interactWithPost(post, { author: contact.id, like: action === 'like' ? true : undefined,
       comment: action === 'comment' ? { id, text, createdAt: Date.now() } : undefined });
-  } else return false;
+  } else if (action === 'like' && result.like === false) return false;
+  else throw formatError('缺少角色互动内容');
   return true;
 }
 

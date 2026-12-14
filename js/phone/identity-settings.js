@@ -1,3 +1,5 @@
+import { skinPhoneControls } from './phone-controls.js';
+import { isHiddenHostContact } from './model.js';
 import { el } from '../util.js';
 import { allDirectoryRows, byId, editInput, labelField, textButton } from './wechat-dom.js';
 import { renderContact } from './wechat-directory.js';
@@ -26,9 +28,10 @@ export async function renderIdentitySettings(root, { storage, spaceId, signal, o
   const run = actions(status, signal);
   const switched = id => {
     select.value = id;
+    select.dispatchEvent(new Event('change'));
     status.textContent = '当前手机身份已切换为「' + select.selectedOptions[0].textContent + '」';
   };
-  root.append(el('section', { class: 'phone-identity-settings' }, el('h2', {}, '手机身份'),
+  root.append(el('section', { class: 'phone-identity-settings' }, el('h2', { class: 'setting-section-title' }, '手机身份'),
     labelField('当前身份', select), textButton('切换身份', () => run(async () => {
       const space = await storage.switchIdentity(spaceId, select.value);
       switched(space.phoneIdentityId);
@@ -62,13 +65,16 @@ export async function renderPhoneContacts(root, { adapters, spaceId, signal }) {
       const form = await renderContact({
         adapters, space, names: byId(contacts), history: { back: () => show() }, run, signal: viewSignal, life: signal,
       }, route.id, { crossWorld: route.add === 'cross', canMessage: false });
-      if (!viewSignal.aborted) screen.replaceChildren(textButton('返回通讯录', () => run(show)), form);
+      if (!viewSignal.aborted) {
+        screen.replaceChildren(textButton('返回通讯录', () => run(show)), form);
+        skinPhoneControls(form);
+      }
       return;
     }
     screen.replaceChildren(
       textButton('添加跨世界联系人', () => run(() => show({ add: 'cross' }))),
       textButton('新建联系人', () => run(() => show({ add: 'custom' }))),
-      ...contacts.map(contact => textButton(contact.displayName, () => run(() => show({ id: contact.id })))),
+      ...contacts.map(contact => textButton(contact.displayName + (isHiddenHostContact(contact, space) ? '（已隐藏）' : ''), () => run(() => show({ id: contact.id })))),
     );
   }
   await show();

@@ -1,3 +1,4 @@
+import { formatError, generatedJSON } from './generated-json.js';
 import { phoneImageField } from './model.js';
 
 const clip = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -50,15 +51,6 @@ function imageDescriptions(result) {
     .map(description => ({ type: 'image', description, generationStatus: 'idle' }));
 }
 
-function responseObject(value) {
-  const clean = String(value ?? '').trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, '');
-  try {
-    const result = JSON.parse(clean);
-    if (result === null || (result && !Array.isArray(result) && typeof result === 'object')) return result;
-  } catch {}
-  throw new Error('角色回复格式不正确，请重试');
-}
-
 export async function triggerSocialRole({ adapters, space, platform, contactId, action, post, signal }) {
   requiredPlatform(platform);
   if (!['post', 'like', 'comment'].includes(action) || (action !== 'post' && post?.platform !== platform))
@@ -85,13 +77,14 @@ export async function triggerSocialRole({ adapters, space, platform, contactId, 
     messages: [{ role: 'user', content: JSON.stringify(payload) }],
   }, { signal });
   signal?.throwIfAborted();
-  const result = responseObject(text);
-  if (!result) return false;
+  const result = generatedJSON(text);
+  if (result === null) return false;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw formatError('角色互动需要 JSON 对象');
   const body = clip(result.text, 4000);
   const media = imageDescriptions(result);
   if (action === 'post' && (body || media.length || clip(result.title, 120))) {
     const title = clip(result.title, 120) || clip(body.split('\n')[0], 42) || '图片笔记';
-    await publishSocialPost(storage, { space, platform, author: contactId, text: body, title: platform === 'rednote' ? title : null,
+    return publishSocialPost(storage, { space, platform, author: contactId, text: body, title: platform === 'rednote' ? title : null,
       topics: result.topics, media, verified: result.verified === true,
       hotRank: Number.isSafeInteger(result.hotRank) && result.hotRank > 0 && result.hotRank <= 50 ? result.hotRank : null });
   } else if (action === 'like' && result.like === true) {
@@ -99,6 +92,7 @@ export async function triggerSocialRole({ adapters, space, platform, contactId, 
   } else if (action === 'comment' && body) {
     await storage.interactWithPost(post, { author: contactId, expectedIdentity: space.phoneIdentityId,
       comment: { id: crypto.randomUUID(), text: body, createdAt: Date.now() } });
-  } else return false;
+  } else if (action === 'like' && result.like === false) return false;
+  else throw formatError('缺少角色互动内容');
   return true;
 }

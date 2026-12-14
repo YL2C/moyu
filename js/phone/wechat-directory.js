@@ -1,3 +1,5 @@
+import { aiLabel } from './phone-actions.js';
+import { isHostContact, isHiddenHostContact } from './model.js';
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { triggerProactiveCheck, previewMessage } from './wechat-service.js';
@@ -28,11 +30,12 @@ export async function renderChatList(env) {
   });
   return el('section', { class: 'wechat-list-page' }, list,
     !ordered.length && el('p', { class: 'wechat-empty' }, '还没有会话。可以从通讯录开始聊天。'),
-    textButton('主动来信', () => run(async () => {
-      const row = await triggerProactiveCheck({ adapters, space, signal: env.life });
-      await history.refresh();
-      status(row ? '收到一条新消息' : '暂时没有人主动联系');
-    }), 'wechat-proactive'));
+    el('button', { type: 'button', class: 'wechat-proactive', 'data-ai-action': 'wechat-proactive',
+      onclick: () => run(async signal => {
+        const row = await triggerProactiveCheck({ adapters, space, signal });
+        await history.refresh();
+        status(row ? '收到一条新消息' : '暂时没有人主动联系');
+      }, { action: 'wechat-proactive' }) }, aiLabel('主动来信')));
 }
 
 const collation = new Intl.Collator('zh-Hans-u-co-pinyin');
@@ -51,7 +54,7 @@ export function renderContacts(env) {
   const functions = el('div', { class: 'contacts-functions' });
   const links = [
     ['add', '新建联系人', () => history.push({ name: 'contact' })],
-    ['contacts', '添加跨世界联系人', () => history.push({ name: 'cross-contact' })],
+    ['globe', '添加跨世界联系人', () => history.push({ name: 'cross-contact' })],
     ['group', '发起群聊', () => history.push({ name: 'thread' })],
   ];
   for (const [icon, title, open] of links) functions.append(el('button', { type: 'button', class: 'function-item', onclick: open },
@@ -64,7 +67,7 @@ export function renderContacts(env) {
     threadAvatar(thread, names, 'contact-avatar', { media: adapters.media, signal }),
     el('span', { class: 'contact-name' }, thread.title)))));
   const grouped = new Map();
-  const sorted = [...names.values()].filter(item => item.id !== space.phoneIdentityId)
+  const sorted = [...names.values()].filter(item => item.id !== space.phoneIdentityId && !isHiddenHostContact(item, space))
     .sort((a, b) => collation.compare(a.displayName, b.displayName));
   for (const row of sorted) {
     const section = sectionFor(row.displayName);
@@ -144,6 +147,11 @@ export async function renderContact(env, id, { crossWorld = false, canMessage = 
     ...(picker?.fields ?? []), labelField('昵称', name), labelField('关系模式', relation), labelField('关系备注', note),
     labelField('联系人头像', pick), line.node,
     el('button', { class: 'wechat-primary', type: 'submit' }, '保存联系人'),
+    prior && isHostContact(prior, space) && prior.id !== space.phoneIdentityId &&
+      textButton(isHiddenHostContact(prior, space) ? '恢复同步' : '从通讯录隐藏', () => run(async () => {
+        await adapters.storage.setHostContactHidden(space.id, prior.id, !isHiddenHostContact(prior, space));
+        await history.back();
+      })),
     canMessage && prior && prior.id !== space.phoneIdentityId && textButton('发消息', () => run(async () => {
       const thread = await adapters.storage.ensurePrivateThread(space.id, prior.id, { expectedIdentity: space.phoneIdentityId });
       history.push({ name: 'chat', id: thread.id });
@@ -179,7 +187,7 @@ export async function renderThreadSettings(env, id) {
   const owner = prior?.ownerIdentityId || space.phoneIdentityId;
   const title = editInput(prior?.title, { maxlength: 100, required: group, 'aria-label': '群聊名称' });
   const members = [...names.values()].filter(row => row.id !== owner &&
-    (group || prior.memberIds.includes(row.id))).map(row => {
+    (prior?.memberIds.includes(row.id) || group && !isHiddenHostContact(row, space))).map(row => {
     const existing = prior?.memberIds.includes(row.id);
     const box = el('input', { type: 'checkbox', checked: existing === true, disabled: existing === true, 'aria-label': row.displayName });
     return { row, box };
