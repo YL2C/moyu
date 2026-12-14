@@ -1,5 +1,5 @@
 import { formatError, generatedJSON } from './generated-json.js';
-import { phoneImageField } from './model.js';
+import { communityRefreshMax, phoneImageField } from './model.js';
 
 const clip = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const requiredPlatform = platform => {
@@ -12,16 +12,29 @@ export async function listSocialPosts(storage, { spaceId, platform, cursor, limi
   return { items: page.items.filter(post => post.platform === platform), nextCursor: page.nextCursor };
 }
 
+export function normalizeSocialTopic(value) {
+  return typeof value === 'string' ? value.replace(/^[\s#＃]+|[\s#＃]+$/gu, '').slice(0, 60).trim() : '';
+}
+
 export function socialTopics(value, body = '') {
   const labels = Array.isArray(value) ? value : String(value ?? '').split(/[，,\n]/u);
-  const tags = [...body.matchAll(/#([^#\n]{1,40})#/gu)].map(match => match[1]);
-  return [...new Set([...labels, ...tags].map(label => clip(label, 46).replace(/^#+|#+$/g, '').trim()).filter(Boolean))].slice(0, 12);
+  const tags = [...body.replaceAll('＃', '#').matchAll(/(#+)([^#\n]{1,60})\1/gu)].map(match => match[2]);
+  return [...new Set([...labels, ...tags].map(normalizeSocialTopic).filter(Boolean))].slice(0, 12);
+}
+
+export async function readWeiboHotPosts(storage, { spaceId, board, topic }, signal) {
+  if (!board?.entries.some(row => normalizeSocialTopic(row.topic) === topic)) return [];
+  // Look up the ranked batch through the existing post ID index even when it is older than the first feed page.
+  const posts = await Promise.all(Array.from({ length: communityRefreshMax }, (_, index) =>
+    storage.read('post', spaceId, board.batchId + '-' + index)));
+  signal.throwIfAborted();
+  return posts.filter(post => post?.platform === 'weibo' && post.batchId === board.batchId && socialTopics(post.topics).includes(topic));
 }
 
 export function weiboTrends(posts) {
   const topics = new Map();
   for (const post of posts) {
-    for (const topic of post.topics) {
+    for (const topic of socialTopics(post.topics)) {
       const entry = topics.get(topic) ?? { topic, score: 0, rank: Infinity };
       entry.score += 1 + post.likes.length + post.comments.length + post.reposts;
       if (post.hotRank > 0) entry.rank = Math.min(entry.rank, post.hotRank);

@@ -8,6 +8,7 @@ import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
 import { generatedJSON } from '../js/phone/generated-json.js';
 import { communityRefreshJob, observeCommunityRefresh, parseCommunityBatch, refreshCommunity, startCommunityRefresh } from '../js/phone/community-service.js';
 import { communityRefreshCount, communityRefreshDefaults } from '../js/phone/model.js';
+import { normalizeSocialTopic, readWeiboHotPosts, socialTopics, weiboTrends } from '../js/phone/social-service.js';
 
 globalThis.document = { getElementById: () => null };
 
@@ -31,17 +32,19 @@ async function fixture(t, storyId) {
 }
 function batch(platform, roles, suffix = '', count = communityRefreshDefaults[platform]) {
   const [a, b] = roles;
+  const hotTopics = ['灯市', '港口人流', '夜航班次', '灯塔施工', '本地天气'];
   const posts = Array.from({ length: count }, (_, i) => ({
     ...(i === 0 || platform === 'moments' ? { author: a } : { actor: i === 2 && platform === 'weibo'
       ? { nickname: '码头散步者', verified: false } : actor }),
-    title: '笔记' + i, text: '灯节内容' + suffix + i, topics: ['灯市'],
+    title: '笔记' + i, text: '灯节内容' + suffix + i,
+    topics: platform === 'weibo' ? [...new Set([hotTopics[i % 3], ...hotTopics.slice(0, 3).filter((_, j) => j % count === i)])] : ['灯市'],
     ...(platform !== 'moments' && { images: [{ description: '沿岸灯火', ratio: '3:4' }] }),
     likes: platform === 'moments' ? [b] : [],
     comments: platform === 'moments' ? [{ author: b, text: '等我一起去' }]
       : [{ author: b, text: '人多吗' }, { actor: { nickname: '港口路人' }, text: '已经开场了' },
         ...(platform === 'rednote' ? [{ actor: { nickname: '小吃摊主' }, text: '今天人多' }] : [])],
   }));
-  const hot = Array.from({ length: 5 }, (_, i) => ({ title: '词条' + i, topic: '灯市', score: i === 0 ? '9000' : null }));
+  const hot = hotTopics.map((topic, i) => ({ title: '##词条' + i + '##', topic: '##' + topic + '##', score: i === 0 ? '9000' : null }));
   return { posts, ...(platform === 'weibo' && { hot }) };
 }
 
@@ -61,6 +64,72 @@ test('JSON 容错处理围栏与解释，非法核心结构不能从子对象挽
   assert.equal(parsed.posts[2].actor.verified, false);
   example.posts[1].comments[0].author = 'unknown';
   assert.throws(() => parseCommunityBatch(JSON.stringify(example), { platform, roleIds: roles, batchId: 'local' }), /作者编号/);
+});
+
+test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜并覆盖前三', () => {
+  assert.equal(normalizeSocialTopic(' ＃ #北城大学教务处## ＃ '), '北城大学教务处');
+  assert.deepEqual(socialTopics(['##灯市##', '#灯市#'], '逛完 ##灯市## 再去 ＃＃广场＃＃'), ['灯市', '广场']);
+  assert.deepEqual(socialTopics([], '#灯市##广场#'), ['灯市', '广场']);
+  const example = batch('weibo', ['a', 'b']);
+  example.posts[0].topics = ['##灯市##', '#灯市#'];
+  const parse = () => parseCommunityBatch(JSON.stringify(example), { platform: 'weibo', roleIds: ['a', 'b'], batchId: 'hot-coverage' });
+  const result = parse();
+  assert.deepEqual(result.posts[0].topics, ['灯市']);
+  assert.deepEqual(result.hot[0], { title: '词条0', topic: '灯市', rank: 1, score: 9000, badge: '爆' });
+  assert.deepEqual(weiboTrends([{ ...result.posts[0], topics: ['#灯市#', '##灯市##'] }]).map(row => row.topic), ['灯市']);
+  example.posts[2].topics = ['无关内容'];
+  assert.throws(parse, /每条微博都要带本轮热搜话题/);
+  example.posts[2].topics = ['灯市'];
+  assert.throws(parse, /未覆盖热搜榜前三条话题/);
+  example.hot[1].topic = '#灯市#';
+  assert.throws(parse, /热搜词条重复/);
+});
+
+test('话题刷新独立于广场，合并同话题的并发触发并原子保存带标签的热评帖子', async t => {
+  const { storage, context, space, roles } = await fixture(t, 'topic-refresh');
+  const platform = 'weibo';
+  const gate = Promise.withResolvers();
+  const boardGate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const requested = [];
+  await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { weibo: 8 } } });
+  const adapters = { storage, context, api: { async generateText(_id, request, options) {
+    const { topic } = JSON.parse(request.messages[0].content);
+    assert.equal(options.singleRequest, true);
+    requested.push(topic);
+    if (!topic) {
+      assert.match(request.system, /恰好有 8 条/);
+      assert.match(request.system, /覆盖热搜前 3 条/);
+      await boardGate.promise;
+      return { text: JSON.stringify(batch(platform, roles, '', 8)) };
+    }
+    assert.equal(topic, '港口新话题');
+    assert.match(request.system, /恰好有 5 条/);
+    started.resolve();
+    await gate.promise;
+    const result = batch(platform, roles, '话题回复', 5);
+    for (const post of result.posts) post.topics = ['#别的标签#'];
+    return { text: JSON.stringify({ posts: result.posts }) };
+  } } };
+  const input = { adapters, space, platform };
+  const main = refreshCommunity({ ...input, signal: noAbort() });
+  const topic = refreshCommunity({ ...input, topic: ' ##港口新话题## ', signal: noAbort() });
+  await started.promise;
+  assert.equal(await refreshCommunity({ ...input, topic: '#港口新话题#', signal: noAbort() }), null);
+  boardGate.resolve();
+  const mainResult = await main;
+  const board = (await storage.readSpace(space.id)).weiboHot;
+  assert.equal(board.batchId, mainResult.batchId);
+  assert.equal((await readWeiboHotPosts(storage, { spaceId: space.id, board, topic: '港口人流' }, noAbort())).length, 3);
+  gate.resolve();
+  const result = await topic;
+  assert.equal(requested.length, 2);
+  assert.equal(result.hot, null);
+  assert.equal(result.posts.length, 5);
+  assert.ok(result.posts.every(post => post.topics[0] === '港口新话题' && post.comments.length >= 2));
+  const rows = (await storage.list('post', { spaceId: space.id })).items;
+  assert.equal(rows.filter(post => post.batchId === result.batchId && post.topics.includes('港口新话题')).length, 5);
+  assert.deepEqual((await storage.readSpace(space.id)).weiboHot, board);
 });
 
 test('三端分别只发一次请求，作者快照、热搜、图槽、互评与 Vault 同批落盘', async t => {

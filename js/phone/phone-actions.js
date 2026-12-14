@@ -69,7 +69,7 @@ export function createPhoneActions(root, life, className) {
 export const aiLabel = text => el('span', { 'data-ai-label': text }, text);
 
 export function createCommunityRefreshControls(root, life, className, {
-  adapters, spaceId, platform, readSpace, isList, onBatch, unit,
+  adapters, spaceId, platform, readSpace, isList, onBatch, unit, readTopic = () => '',
 }) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示',
@@ -77,7 +77,7 @@ export function createCommunityRefreshControls(root, life, className, {
   const cancel = el('button', { type: 'button', class: 'phone-feedback-close',
     onclick: () => job()?.cancel() }, '取消');
   const banner = el('div', { class: className + ' phone-feedback' }, text, close, cancel);
-  const job = () => communityRefreshJob(readSpace(), platform);
+  const job = () => communityRefreshJob(readSpace(), platform, readTopic());
   let timer;
   let notice;
 
@@ -89,21 +89,25 @@ export function createCommunityRefreshControls(root, life, className, {
   function sync() {
     if (life.aborted || !isList()) return clear();
     const pending = !!job();
-    const button = root.querySelector('[data-community-refresh]');
-    if (!button) return;
-    button.disabled = pending;
-    button.querySelector('[data-ai-label]').textContent = pending ? '生成中…' : '刷新';
+    const buttons = [...root.querySelectorAll('[data-community-refresh]')];
+    if (!buttons.length) return;
+    for (const button of buttons) {
+      button.disabled = pending;
+      const label = button.querySelector('[data-ai-label]');
+      if (label) label.textContent = pending ? '生成中…' : label.dataset.aiLabel;
+    }
     if (!pending && !notice) return banner.remove();
-    const header = button.closest('header');
+    const header = buttons[0].closest('header');
     if (header.nextElementSibling !== banner) header.after(banner);
     banner.dataset.error = String(!pending && !!notice?.error);
     text.textContent = pending ? '生成中…' : notice.text;
     close.hidden = pending;
     cancel.hidden = !pending;
   }
-  observeCommunityRefresh(spaceId, platform, ({ identity, pending, batch, error }) => {
-    if (batch) onBatch(batch, identity === readSpace()?.phoneIdentityId);
-    if (identity !== readSpace()?.phoneIdentityId) return;
+  observeCommunityRefresh(spaceId, platform, ({ identity, topic, pending, batch, error }) => {
+    const matches = identity === readSpace()?.phoneIdentityId && topic === readTopic();
+    if (batch) onBatch(batch, matches);
+    if (!matches) return;
     clear();
     if (!isList()) return;
     if (!pending) {
@@ -116,7 +120,7 @@ export function createCommunityRefreshControls(root, life, className, {
   life.addEventListener('abort', clear, { once: true });
   return { clear, sync, isBusy: () => !!job(), start() {
     const space = readSpace();
-    if (!life.aborted && space && isList()) startCommunityRefresh({ adapters, space, platform });
+    if (!life.aborted && space && isList()) startCommunityRefresh({ adapters, space, platform, topic: readTopic() });
   } };
 }
 

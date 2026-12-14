@@ -1,7 +1,7 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { formatTime, textButton } from './wechat-dom.js';
-import { weiboTrends } from './social-service.js';
+import { normalizeSocialTopic, socialTopics, weiboTrends } from './social-service.js';
 
 function stat(icon, title, count, callback, active = false) {
   return el('button', { type: 'button', class: 'weibo-stat-item' + (active ? ' liked' : ''),
@@ -11,6 +11,7 @@ function stat(icon, title, count, callback, active = false) {
 
 export function renderWeiboPost(post, ui, { detail = false, source = ui.source(post.repostOf) } = {}) {
   const active = post.likes.includes(ui.identity);
+  const topics = socialTopics(post.topics);
   return el('article', { class: 'weibo-post', 'data-post-id': post.id, 'data-new-content': ui.highlight === post.id ? '' : null },
     el('div', { class: 'weibo-post-header' },
       el('div', { class: 'weibo-post-avatar' }, ui.authorAvatar(post, 'weibo-post-avatar-circle')),
@@ -21,7 +22,7 @@ export function renderWeiboPost(post, ui, { detail = false, source = ui.source(p
         el('time', { class: 'weibo-post-time-device' }, formatTime(post.createdAt, { date: true }))),
       !detail && textButton('打开微博', () => ui.openPost(post.id), 'weibo-open-post')),
     el('div', { class: 'weibo-post-content' }, post.text),
-    post.topics.length > 0 && el('div', { class: 'weibo-post-topics' }, ...post.topics.map(topic =>
+    topics.length > 0 && el('div', { class: 'weibo-post-topics' }, ...topics.map(topic =>
       textButton('#' + topic + '#', () => ui.openTopic(topic), 'weibo-topic-link'))),
     post.repostOf && el('div', { class: 'weibo-card-preview' },
       source ? textButton('@' + ui.authorName(source) + '：' + (source.text || '图片微博').slice(0, 100),
@@ -59,11 +60,15 @@ export function renderWeiboFeed(posts, ui, route) {
   el('span', { class: 'weibo-tab-indicator', style: { width: '33.333%', transform: 'translateX(' + selected * 100 + '%)' } }));
   if (route.tab === 'hot') {
     const hot = ui.hot?.entries ?? weiboTrends(posts).map(({ topic, score }, i) => ({ title: topic, topic, rank: i + 1, score }));
-    const rows = hot.map(({ title, topic, rank, score, badge }) => el('button', { type: 'button', class: 'weibo-hot-item', 'aria-label': title,
-      onclick: () => ui.openTopic(topic) }, el('span', { class: 'weibo-hot-rank' + (rank <= 3 ? ' top3' : '') }, rank),
-    el('span', { class: 'weibo-hot-info' }, el('span', { class: 'weibo-hot-title' }, title),
+    const rows = hot.map(({ title, topic, rank, score, badge }) => {
+      const label = normalizeSocialTopic(title);
+      const target = normalizeSocialTopic(topic) || label;
+      return el('button', { type: 'button', class: 'weibo-hot-item', 'aria-label': label,
+        onclick: () => ui.openTopic(target) }, el('span', { class: 'weibo-hot-rank' + (rank <= 3 ? ' top3' : '') }, rank),
+      el('span', { class: 'weibo-hot-info' }, el('span', { class: 'weibo-hot-title' }, '#' + label + '#'),
       el('span', { class: 'weibo-hot-heat' }, '热度 ' + score)),
-    badge && el('span', { class: 'weibo-hot-tag ' + ({ '爆': 'tag-explosive', '热': 'tag-hot', '新': 'tag-new' }[badge]) }, badge), phoneIcon('chevron')));
+      badge && el('span', { class: 'weibo-hot-tag ' + ({ '爆': 'tag-explosive', '热': 'tag-hot', '新': 'tag-new' }[badge]) }, badge), phoneIcon('chevron'));
+    });
     return el('div', { class: 'weibo-feed' }, el('div', { class: 'weibo-banner-spacer' }), profile, bar,
       el('div', { class: 'weibo-hot-list' }, ...rows, !rows.length && el('p', { class: 'weibo-empty' }, '还没有热搜话题。')), ui.more);
   }

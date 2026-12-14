@@ -3,7 +3,7 @@ import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { allDirectoryRows, avatar, bindSwipeBack, byId, editInput, fileInput, iconButton, labelField,
   messageMedia, persistWithImages, showImage, textButton } from './wechat-dom.js';
-import { listSocialPosts, publishSocialPost, triggerSocialRole } from './social-service.js';
+import { listSocialPosts, normalizeSocialTopic, publishSocialPost, readWeiboHotPosts, socialTopics, triggerSocialRole } from './social-service.js';
 import { renderWeiboFeed, renderWeiboPost } from './weibo-view.js';
 import { RednoteAdapter } from './rednote-adapter.js';
 import { aiLabel, bindPullRefresh, createCommunityRefreshControls, createPhoneActions } from './phone-actions.js';
@@ -24,12 +24,14 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   root.append(bar, actions.banner, content);
 
   const current = () => routes.at(-1);
+  const canRefresh = () => current().name === 'feed' || weibo && current().name === 'topic';
   const refresh = createCommunityRefreshControls(root, life, 'phone-social-feedback', {
-    adapters, spaceId, platform, readSpace: () => activeSpace, isList: () => current().name === 'feed', unit: '内容',
-    onBatch(batch, sameIdentity) {
+    adapters, spaceId, platform, readSpace: () => activeSpace, isList: canRefresh, unit: '内容',
+    readTopic: () => weibo && current().name === 'topic' ? current().topic : '',
+    onBatch(batch, matches) {
       resetFeed();
-      if (sameIdentity) routes[0].highlight = batch.posts[0].id;
-      if (current().name === 'feed' || current().name === 'topic') void paint(sameIdentity ? 0 : root.scrollTop);
+      if (matches) current().highlight = batch.posts[0].id;
+      if (current().name === 'feed' || current().name === 'topic') void paint(matches ? 0 : root.scrollTop);
     },
   });
   const push = route => {
@@ -40,6 +42,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
   };
   const back = async () => {
     if (routes.length === 1) return onExit();
+    refresh.clear();
     const previous = routes.pop();
     const route = current();
     if (previous.name === 'post') {
@@ -68,7 +71,10 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     return paint();
   }
   const openPost = (id, comment = false) => push({ name: 'post', id, comment });
-  const openTopic = topic => push({ name: 'topic', topic });
+  const openTopic = value => {
+    const topic = normalizeSocialTopic(value);
+    if (topic) return push({ name: 'topic', topic });
+  };
   const openCompose = () => push({ name: 'publish' });
   const openRole = id => push({ name: 'role', id: typeof id === 'string' ? id : undefined });
 
@@ -85,7 +91,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         iconButton('back', atHome ? '退出' + name : name + '返回', back, 'phone-social-icon')),
       el('h1', { class: weibo ? 'weibo-nav-title' : 'rn-app-title' }, title),
       el('div', { class: weibo ? 'weibo-nav-right' : 'rn-app-right' },
-        atHome && el('button', { type: 'button', class: 'phone-social-icon phone-refresh-button',
+        canRefresh() && el('button', { type: 'button', class: 'phone-social-icon phone-refresh-button',
           'aria-label': '刷新', 'data-community-refresh': '', onclick: refresh.start }, phoneIcon('refresh'), aiLabel('刷新')),
         atHome && iconButton('spark', '角色发帖', openRole, 'phone-social-icon'),
         atHome && iconButton('add', weibo ? '发微博' : '发布笔记', openCompose, 'phone-social-icon')));
@@ -148,10 +154,15 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
         page = viewFor(feed.items, ui, route);
         if (!weibo) page.prepend(el('div', { class: 'rn-current-owner' }, ui.avatar(ui.identity, 'soc-avatar'), ui.name(ui.identity)));
       } else if (route.name === 'topic') {
-        const list = feed.items.filter(post => (weibo ? post.topics : post.tags).includes(route.topic));
+        let list = feed.items.filter(post => socialTopics(weibo ? post.topics : post.tags).includes(route.topic));
+        if (weibo && !list.length)
+          list = await readWeiboHotPosts(storage, { spaceId, board: ui.hot, topic: route.topic }, signal);
         page = weibo ? el('div', { class: 'weibo-topic-page' },
           el('div', { class: 'weibo-topic-header' }, el('strong', { class: 'weibo-topic-tag' }, '#' + route.topic + '#')),
-          ...list.map(post => renderWeiboPost(post, ui)), !list.length && el('p', { class: 'weibo-empty' }, '当前页没有匹配微博。'), ui.more)
+          ...list.map(post => renderWeiboPost(post, ui)),
+          !list.length && el('div', { class: 'weibo-empty' }, el('p', {}, '当前页没有匹配微博。'),
+            el('button', { type: 'button', class: 'weibo-action-btn', 'data-community-refresh': '', onclick: refresh.start }, '围绕该热搜刷一波')),
+          ui.more)
           : RednoteAdapter.renderTopic(list, ui);
       } else if (route.name === 'post') {
         Object.assign(ui, comments(ui.authorName, input => run(async () => saved(await storage.interactWithPost(post, {
@@ -220,7 +231,7 @@ export function mountPhoneSocial(root, { platform, adapters, spaceId, signal: li
     }
   });
   life.addEventListener('abort', unsubscribe, { once: true });
-  bindPullRefresh(root, { enabled: () => current().name === 'feed' && !actions.isBusy() && !refresh.isBusy(),
+  bindPullRefresh(root, { enabled: () => canRefresh() && !actions.isBusy() && !refresh.isBusy(),
     refresh: refresh.start, signal: life });
   bindSwipeBack(root, { canGoBack: () => routes.length > 1, back, signal: life });
   void paint();

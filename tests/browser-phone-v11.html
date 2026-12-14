@@ -9,6 +9,7 @@
 import { db } from '../js/db.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+import { identityKey, recordKey } from '../js/phone/model.js';
 
 if (!['127.0.0.1', 'localhost'].includes(location.hostname) || location.port !== '8976')
   throw new Error('请在独立的本机 8976 端口运行');
@@ -57,15 +58,18 @@ try {
     return started.promise;
   };
   const actor = { nickname: '港口大V', title: '本地博主', verified: true };
-  const makeBatch = (platform, number, size) => {
+  const rankedTopics = ['北城大学教务处', '港口人流', '夜航班次', '灯塔施工', '本地天气'];
+  const makeBatch = (platform, number, size, target) => {
     return {
-      ...(platform === 'weibo' && { hot: Array.from({ length: 5 }, (_, i) => ({
-        title: '灯会词条 ' + i, topic: '港湾', score: i === 0 ? '8080' : null,
+      ...(platform === 'weibo' && !target && { hot: rankedTopics.map((topic, i) => ({
+        title: '##灯会词条 ' + i + '##', topic: '##' + topic + '##', score: i === 0 ? '8080' : null,
       })) }),
       posts: Array.from({ length: size }, (_, i) => ({
         ...(platform === 'moments' || i === 0 ? { author: roles[0] } : { actor: i === 2 && platform === 'weibo'
           ? { nickname: '临街散步的人', verified: false } : actor }),
-        title: '第 ' + number + ' 轮笔记 ' + i, text: '第 ' + number + ' 轮内容 ' + i, topics: ['港湾'],
+        title: '第 ' + number + ' 轮笔记 ' + i,
+        text: target ? '讨论 ' + target + ' · 第 ' + number + ' 轮' : '第 ' + number + ' 轮内容 ' + i,
+        topics: platform === 'weibo' && !target ? ['##' + rankedTopics[i % 3] + '##'] : ['港湾'],
         images: [{ description: '港口风景', ratio: '4:3' }],
         likes: platform === 'moments' ? [roles[1]] : [],
         comments: platform === 'moments' ? [{ author: roles[1], text: '带上我' }]
@@ -96,11 +100,11 @@ try {
       if (deferred?.platform === platform) {
         const { started, reply } = deferred;
         deferred = null;
-        started.resolve({ finish: reply.resolve, signal: init.signal });
+        started.resolve({ finish: reply.resolve, signal: init.signal, topic: prompt.topic });
         await reply.promise;
       }
       reply = platform === 'rednote' && breakRednote ? '提供坏内容 {"posts":[{"text":"局部内容"}]'
-        : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size)) + '\n' + fence + '请查收';
+        : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size, prompt.topic)) + '\n' + fence + '请查收';
     }
     return Response.json({ choices: [{ message: { content: reply }, finish_reason: 'stop' }] });
   };
@@ -168,9 +172,16 @@ try {
   await until(() => find('.weibo-hot-list'), '站内热搜');
   check(find('.weibo-hot-list').children.length === 5 && find('.weibo-hot-tag').textContent === '爆' &&
     find('.weibo-hot-heat').textContent === '热度 8080' && d.querySelectorAll('.weibo-hot-rank.top3').length === 3, '微博热搜包含排名、热度和彩色标签');
-  await click('灯会词条 0');
+  const rankedRow = field('灯会词条 0');
+  const bounds = rankedRow.getBoundingClientRect();
+  const rowEdge = d.elementFromPoint(bounds.right - 6, bounds.top + bounds.height / 2);
+  check(rowEdge?.closest('.weibo-hot-item') === rankedRow && find('.weibo-hot-title').textContent === '#灯会词条 0#',
+    '热搜整行可点，词条只显示一层井号');
+  rowEdge.click();
   await page('topic');
-  check(find('.weibo-topic-page').textContent.includes('第 1 轮') && !status(), '点热搜词条筛选帖子，话题页无刷新横幅');
+  check(find('.weibo-topic-page').textContent.includes('第 1 轮') && !status() &&
+    find('.weibo-nav-title').textContent === '#北城大学教务处#' && find('.weibo-topic-link').textContent === '#北城大学教务处#',
+    '双井号热搜与同名微博匹配，话题页无广场刷新横幅');
   await click('微博返回');
   await page('feed');
   await click('推荐');
@@ -213,6 +224,55 @@ try {
   await until(() => field('微博频道').querySelector('[aria-current="page"]')?.textContent === '我的', '微博我的页');
   check(find('.weibo-nickname').textContent === '小舟' && d.querySelectorAll('.weibo-post').length === 1 &&
     find('.weibo-post').textContent.includes('这是自己的微博'), '我的页展示当前身份资料和自己的微博');
+
+  const boardSpace = await storage.readSpace(spaceId);
+  const oldBoard = { ...boardSpace.weiboHot, entries: boardSpace.weiboHot.entries.map(row => ({
+    ...row, title: '##' + row.title + '##', topic: '##' + row.topic + '##',
+  })) };
+  await db.kvSet(identityKey(spaceId), { ...boardSpace, weiboHot: oldBoard });
+  const olderPost = (await posts('weibo')).find(row => row.batchId === oldBoard.batchId && row.topics.includes('北城大学教务处'));
+  await db.kvSet(recordKey('post', olderPost), { ...olderPost, topics: ['##北城大学教务处##'] });
+  for (let i = 0; i < 21; i++) await storage.put('post', { schemaVersion: 1, spaceId, platform: 'weibo',
+    id: 'newer-' + i, author: roles[0], text: '更新的无关微博 ' + i, createdAt: Date.now() + i });
+  await home();
+  await click('微博');
+  await page('feed');
+  await click('热搜');
+  await click('灯会词条 0');
+  await page('topic');
+  check(find('.weibo-topic-page .weibo-post')?.dataset.postId === olderPost.id &&
+    find('.weibo-topic-link')?.textContent === '#北城大学教务处#', '旧热搜和双井号标签超出首屏时仍能找回对应微博');
+
+  pending = pauseRefresh('weibo');
+  await click('刷新');
+  const topicJob = await pending;
+  check(topicJob.topic === '北城大学教务处' && field('刷新').disabled, '话题页顶栏按规范化标签独立发起一次请求');
+  pull(find('.phone-social-content'));
+  check(calls.weibo === 4, '顶栏按钮与话题页下拉共用正在运行的任务');
+  await click('微博返回');
+  await page('feed');
+  check(!status() && !topicJob.signal.aborted && !field('刷新').disabled, '返回热搜榜后话题任务继续，广场刷新按钮独立');
+  await click('灯会词条 0');
+  await page('topic');
+  await until(() => field('刷新').disabled, '话题页重入恢复加载态');
+  topicJob.finish();
+  await until(() => find('.weibo-topic-page .weibo-post[data-new-content]') && status()?.textContent.includes('已刷新 3 条内容'), '话题页批量落盘');
+  const topicPosts = (await posts('weibo')).filter(post => post.text.includes('讨论 北城大学教务处'));
+  check(topicPosts.length === 3 && topicPosts.every(post => post.topics.includes('北城大学教务处') && post.comments.length >= 2) &&
+    (await storage.readSpace(spaceId)).weiboHot.batchId === oldBoard.batchId,
+    '只发一次模型请求，为三条新微博和热评落盘并自动打标签，热搜榜保持原批次');
+  await click('微博返回');
+  await page('feed');
+  await click('灯会词条 4');
+  await page('topic');
+  check(!find('.weibo-topic-page .weibo-post') && find('.weibo-topic-page [data-community-refresh]')?.textContent === '围绕该热搜刷一波',
+    '暂无帖子的话题提供就地刷新入口');
+  await click('围绕该热搜刷一波');
+  await until(() => find('.weibo-topic-page .weibo-post[data-new-content]'), '空话题生成新帖');
+  await until(() => !field('刷新').disabled, '空话题刷新完成');
+  pull(find('.phone-social-content'));
+  await until(async () => (await posts('weibo')).filter(post => post.text.includes('讨论 本地天气')).length === 6, '话题页下拉落盘');
+  check(calls.weibo === 6, '空态入口及下拉刷新分别单次生成当前话题帖子');
 
   await home();
   await click('小红书');
