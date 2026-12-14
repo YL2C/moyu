@@ -120,7 +120,7 @@ export const RednoteAdapter = {
         tool('comment', '写评论', '说点什么…', () => ui.focusComment()),
         tool('heart', liked ? '取消点赞' : '点赞', (post.likeCount ?? 0) + post.likes.length, () => ui.like(post, !liked), liked),
         tool('collect', collected ? '取消收藏' : '收藏笔记', post.collectCount, () => ui.collect(post, !collected), collected),
-        tool('comment', '查看评论', post.comments.length, () => ui.focusComment())));
+        tool('comment', '查看评论', Math.max(post.commentCount ?? 0, post.comments.length), () => ui.focusComment())));
   },
 };
 

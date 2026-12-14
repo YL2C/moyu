@@ -18,6 +18,7 @@ const actor = { nickname: '港口报摊', title: '街坊', verified: true };
 const fence = '\x60\x60\x60';
 const controller = () => new AbortController();
 const noAbort = () => controller().signal;
+const directory = ids => ids.map(id => ({ id }));
 
 async function fixture(t, storyId) {
   const context = createPhoneContextAdapter();
@@ -57,14 +58,18 @@ test('JSON 容错处理围栏与解释，非法核心结构不能从子对象挽
   const platform = 'weibo';
   const roles = ['a', 'b'];
   const example = batch(platform, roles);
-  const parsed = parseCommunityBatch(JSON.stringify(example), { platform, roleIds: roles, batchId: 'local' });
+  const parse = input => parseCommunityBatch(JSON.stringify(input), { platform, contacts: directory(roles), batchId: 'local' });
+  const parsed = parse(example);
   assert.equal(parsed.hot[0].score, 9000);
   assert.equal(parsed.hot[0].badge, '爆');
   assert.equal(parsed.posts[1].actor.nickname, '港口报摊');
   assert.equal(parsed.posts[1].media[0].assetId, undefined);
   assert.equal(parsed.posts[2].actor.verified, false);
   example.posts[1].comments[0].author = 'unknown';
-  assert.throws(() => parseCommunityBatch(JSON.stringify(example), { platform, roleIds: roles, batchId: 'local' }), /作者编号/);
+  assert.equal(parse(example).posts[1].comments[0].actor.nickname, '匿名用户');
+  assert.throws(() => parse([]), /缺少社区对象/);
+  assert.throws(() => parse({}), /缺少帖子列表/);
+  assert.throws(() => parse({ posts: [null, { text: ' ' }, { images: ['https://cdn.invalid/image'] }] }), /没有有效内容/);
 });
 
 test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、限长、断流和异常结束', async t => {
@@ -239,7 +244,70 @@ test('三端按实际条数提高线上输出参数，并发送短篇幅要求',
   assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 0);
 });
 
-test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜并覆盖前三', () => {
+test('完整 stop 响应中的无效作者、名字和备注及可选字段偏差在三端整批落盘', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'community-tolerant');
+  const [first, second] = roles;
+  const contact = await storage.read('contact', space.id, second);
+  await storage.put('contact', { ...contact, relationNote: '小时候的邻居' });
+  const connectionId = 'community-tolerant-model';
+  await db.put('connections', { id: connectionId, format: 'openai', stream: false, model: 'fixture',
+    baseUrl: 'https://tolerant.fixture/v1', apiKey: 'test-only' });
+  await db.updateStory(space.hostStoryId, story => ({ ...story, connectionId }));
+  const payload = { unknown: true, hot: [null, { title: '##夜航##', score: '8123' }, { topic: '夜航' }],
+    posts: [null, { text: ' ' }, {
+      authorId: 'npc_99', authorName: '盐灯摊主', text: '港口夜里也很热闹。', likeCount: '19', repostCount: '4', commentCount: '8',
+      topics: [null, '##夜航##', '#夜航#', 99, {}], images: [null, { description: '街角的灯' }, 'https://cdn.invalid/fake.png'],
+      likes: [first, second, 'npc_99', second], ignored: { authorId: 'never-save-this' },
+      comments: [{ authorId: first, authorName: '阿茶', text: '按编号识别' },
+        { authorId: '小时候的邻居', text: '按备注识别' }, { authorId: 'npc_42', authorName: '沿岸旅客', text: '路人评论' },
+        { text: '匿名评论' }, { authorId: second, text: ' ' }],
+    }, { authorId: '阿蓝', text: '名字形式的编号。', topics: {}, comments: { text: '单个评论对象' } },
+    { authorId: 'gone', authorName: '阿茶', text: '失效编号回落到名字。' },
+    { authorId: '', text: '空作者照常展示。' }] };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return Response.json({ choices: [{ message: { content: JSON.stringify(payload) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 180, completion_tokens: 1129 } });
+  });
+  const adapters = { storage, context, api: createPhoneApiAdapter() };
+  for (const platform of ['weibo', 'rednote', 'moments']) {
+    const before = await storage.list('contact', { spaceId: space.id });
+    const { batchId, posts } = await refreshCommunity({ adapters, space, platform, signal: noAbort() });
+    const saved = (await storage.list('post', { spaceId: space.id, reverse: true })).items.filter(row => row.batchId === batchId);
+    assert.deepEqual(saved, posts);
+    assert.equal(saved.length, 4);
+    const [npc, byName, byFallback, anonymous] = saved;
+    assert.deepEqual(saved.map(row => row.author), [null, first, second, null]);
+    assert.equal(npc.actor.nickname, '盐灯摊主');
+    assert.equal(npc.likeCount, 19);
+    assert.equal(npc.commentCount, 8);
+    assert.equal(npc.ignored, undefined);
+    assert.deepEqual(npc.comments.map(comment => [comment.author, comment.actor?.nickname]),
+      [[first, undefined], [second, undefined], [null, '沿岸旅客'], [null, '匿名用户']]);
+    assert.equal(byName.comments[0].actor.nickname, '匿名用户');
+    assert.equal(byFallback.likeCount, 0);
+    assert.equal(anonymous.actor.nickname, '匿名用户');
+    assert.deepEqual((platform === 'rednote' ? npc.gallery : npc.media).map(img => [img.description, img.ratio]), [['街角的灯', 0.75]]);
+    if (platform === 'rednote') {
+      assert.equal(npc.title, npc.text);
+      assert.deepEqual(npc.tags, ['夜航']);
+    }
+    if (platform === 'weibo') {
+      assert.equal(npc.reposts, 4);
+      assert.deepEqual(npc.topics, ['夜航']);
+      assert.deepEqual((await storage.readSpace(space.id)).weiboHot.entries.map(row => row.topic), ['夜航']);
+    }
+    if (platform === 'moments') assert.deepEqual(npc.likes, roles);
+    assert.deepEqual(await storage.list('contact', { spaceId: space.id }), before);
+  }
+  assert.equal(calls, 3);
+  await restoreVaultRecords(await captureVaultRecords(), 'all');
+  const restored = (await storage.list('post', { spaceId: space.id })).items.find(row => row.platform === 'moments' && row.actor?.nickname === '盐灯摊主');
+  assert.equal(restored.comments[2].actor.nickname, '沿岸旅客');
+});
+
+test('热搜与旧双井号帖子统一匹配，缺少关联和热搜重复时仍保留有效帖子', () => {
   assert.equal(normalizeSocialTopic(' ＃ #北城大学教务处## ＃ '), '北城大学教务处');
   assert.deepEqual(socialTopics(['##灯市##', '#灯市#'], '逛完 ##灯市## 再去 ＃＃广场＃＃'), ['灯市', '广场']);
   assert.deepEqual(socialTopics([], '#灯市##广场#'), ['灯市', '广场']);
@@ -247,17 +315,17 @@ test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜�
   assert.deepEqual(socialTopics([], '##' + longTopic + '##'), [longTopic]);
   const example = batch('weibo', ['a', 'b']);
   example.posts[0].topics = ['##灯市##', '#灯市#'];
-  const parse = () => parseCommunityBatch(JSON.stringify(example), { platform: 'weibo', roleIds: ['a', 'b'], batchId: 'hot-coverage' });
+  const parse = () => parseCommunityBatch(JSON.stringify(example), { platform: 'weibo', contacts: directory(['a', 'b']), batchId: 'hot-coverage' });
   const result = parse();
   assert.deepEqual(result.posts[0].topics, ['灯市']);
   assert.deepEqual(result.hot[0], { title: '词条0', topic: '灯市', rank: 1, score: 9000, badge: '爆' });
   assert.deepEqual(weiboTrends([{ ...result.posts[0], topics: ['#灯市#', '##灯市##'] }]).map(row => row.topic), ['灯市']);
   example.posts[2].topics = ['无关内容'];
-  assert.throws(parse, /每条微博都要带本轮热搜话题/);
-  example.posts[2].topics = ['灯市'];
-  assert.throws(parse, /未覆盖热搜榜前三条话题/);
+  assert.deepEqual(parse().posts[2].topics, ['无关内容']);
   example.hot[1].topic = '#灯市#';
-  assert.throws(parse, /热搜词条重复/);
+  assert.equal(parse().hot.filter(row => row.topic === '灯市').length, 1);
+  delete example.hot;
+  assert.ok(parse().hot.some(row => row.topic === '无关内容'));
 });
 
 test('话题刷新独立于广场，合并同话题的并发触发并原子保存带标签的热评帖子', async t => {
@@ -384,7 +452,7 @@ test('双触发合并，取消后迟到响应不会写入，索引碰撞与坏 J
   assert.equal((await storage.readSpace(space.id)).weiboHot.batchId, current.batchId);
 });
 
-test('刷新条数限制为 1–8，按 App 保存并随 Vault 恢复，严格校验批次数量', async t => {
+test('刷新条数限制为 1–8，按 App 保存并随 Vault 恢复，超额只取有效帖子', async t => {
   const { storage, space, roles, context } = await fixture(t, 'refresh-counts');
   assert.equal(communityRefreshCount(space.prefs, 'rednote'), 5);
   const saved = await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { weibo: 1, rednote: 8, moments: 9 } } });
@@ -402,26 +470,26 @@ test('刷新条数限制为 1–8，按 App 保存并随 Vault 恢复，严格�
   const input = { platform, space, signal: noAbort(), adapters: { storage, context, api } };
   assert.equal((await refreshCommunity(input)).posts.length, 1);
   example.posts.push(example.posts[0]);
-  await assert.rejects(refreshCommunity(input), /必须恰好有 1 条/);
-  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 1);
+  assert.equal((await refreshCommunity(input)).posts.length, 1);
+  assert.equal((await storage.list('post', { spaceId: space.id })).items.length, 2);
 });
 
-test('小红书校验作者与初始评论的路人比例，允许纯路人并且不写通讯录', async t => {
+test('小红书仅在提示词约定路人比例，解析允许偏差和纯路人并且不写通讯录', async t => {
   const { storage, space, roles, context } = await fixture(t, 'rednote-actor-only');
   const platform = 'rednote';
-  const input = { platform, roleIds: roles, batchId: 'rednote-actors' };
+  const input = { platform, contacts: directory(roles), batchId: 'rednote-actors' };
   const example = batch(platform, roles);
   const parse = () => parseCommunityBatch(JSON.stringify(example), input);
   assert.equal(parse().posts.filter(post => post.actor).length, 4);
   example.posts[1].author = roles[0];
   delete example.posts[1].actor;
-  assert.throws(parse, /故事角色最多 1 篇/);
+  assert.equal(parse().posts.filter(post => post.author).length, 2);
   for (const post of example.posts) {
     delete post.author;
     post.actor = actor;
   }
   example.posts[0].comments.pop();
-  assert.throws(parse, /初始评论应以路人/);
+  assert.equal(parse().posts[0].comments.length, 2);
   example.posts[0].comments.shift();
   await db.updateStory(space.hostStoryId, story => ({ ...story, cards: [...story.cards, { id: 'new', name: '未同步角色' }] }));
   const contacts = () => storage.list('contact', { spaceId: space.id }).then(page => page.items);

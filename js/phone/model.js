@@ -34,6 +34,7 @@ export const phoneImageField = record => record?.platform === 'rednote' && recor
 export const automaticImages = (prefs, app) => prefs?.imageAutoApps?.[app] ?? (prefs?.imageAuto === true);
 export const communityRefreshDefaults = Object.freeze({ weibo: 4, rednote: 5, moments: 4 });
 export const communityRefreshMax = 8;
+export const socialInteractionMax = 500;
 export function communityRefreshCount(prefs, app) {
   const value = prefs?.communityRefreshCounts?.[app];
   return Number.isInteger(value) && value >= 1 && value <= communityRefreshMax ? value : communityRefreshDefaults[app];
@@ -242,12 +243,12 @@ export function normalizePhoneRecord(kind, value) {
   }
   if (kind === 'post') {
     const platform = oneOf(value.platform, ['moments', 'weibo', 'rednote']);
-    if (platform === 'moments' && (value.actor || value.comments?.some(comment => comment.actor)))
-      throw new Error('朋友圈作者必须来自通讯录');
     return { ...common, spaceId, platform, ...socialAuthor(value.author, value.actor), text: socialText(value.text ?? ''),
-      media: platform === 'rednote' ? [] : mediaList(value.media, socialText), createdAt: time(value.createdAt), likes: array(value.likes ?? [], id),
-      comments: array(value.comments ?? [], comment), ...postDetails(platform, value),
+      media: platform === 'rednote' ? [] : mediaList(value.media, socialText), createdAt: time(value.createdAt),
+      likes: array(value.likes ?? [], id, socialInteractionMax),
+      comments: array(value.comments ?? [], comment, socialInteractionMax), ...postDetails(platform, value),
       ...(value.batchId && { batchId: id(value.batchId) }),
+      ...(value.commentCount != null && { commentCount: time(value.commentCount) }),
       ...(value.likeCount != null && { likeCount: time(value.likeCount) }) };
   }
   throw new Error('Phone 记录类型不正确');

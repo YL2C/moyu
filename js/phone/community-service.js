@@ -1,5 +1,5 @@
 import { formatError, generatedJSON } from './generated-json.js';
-import { communityRefreshCount, communityRefreshDefaults, isHiddenHostContact, phoneImageRatios } from './model.js';
+import { communityRefreshCount, communityRefreshDefaults, isWechatDirectoryContact, phoneImageRatios, socialInteractionMax } from './model.js';
 import { normalizeSocialTopic, socialTopics } from './social-service.js';
 
 const active = new Map();
@@ -31,112 +31,129 @@ const number = (value, fallback = 0) => {
   const converted = typeof value === 'string' ? Number(value.trim()) : value;
   return Number.isSafeInteger(converted) && converted >= 0 ? Math.min(999999999, converted) : fallback;
 };
-function range(rows, min, max, label) {
-  if (!Array.isArray(rows) || rows.length < min || rows.length > max) throw formatError(label + '数量应为 ' + min + '–' + max);
-  return rows;
-}
+const rows = value => Array.isArray(value) ? value : value == null ? [] : [value];
 
-function author(row, roles, platform) {
-  if (row?.author != null) {
-    if (typeof row.author !== 'string' || !roles.has(row.author) || row.actor != null) throw formatError('作者编号无效');
-    return { author: row.author };
-  }
-  const nickname = trimmedText(row?.actor?.nickname);
-  if (!nickname || platform === 'moments') throw formatError('缺少可识别的作者');
-  return { author: null, actor: { nickname, avatar: trimmedText(row.actor.avatar),
-    title: trimmedText(row.actor.title) || '本地用户', verified: row.actor.verified === true } };
-}
-
-function picture(item) {
-  const description = trimmedText(typeof item === 'string' ? item : item?.description);
-  if (!description || /https?:\/\/|data:image\/|base64,|^[A-Za-z0-9+/]{65,}={0,2}$/iu.test(description)) throw formatError('配图必须使用文字描述');
-  const ratio = item?.ratio;
-  const aspect = phoneImageRatios.includes(ratio) ? ratio : null;
-  const [width, height] = aspect ? aspect.split(':').map(Number) : [null, null];
-  return { type: 'image', description, generationStatus: 'idle', ratio: aspect ? width / height : null };
-}
-
-export function parseCommunityBatch(text, { platform, roleIds, batchId, count, topic, now = Date.now() }) {
-  const target = topicScope(platform, topic);
-  const limit = batchLimits[platform];
-  count ??= communityRefreshDefaults[platform];
-  const roles = new Set(roleIds);
-  const result = generatedJSON(text);
-  if (!result || typeof result !== 'object' || Array.isArray(result)) throw formatError('缺少社区对象');
-  if (!Array.isArray(result.posts) || result.posts.length !== count) throw formatError('帖子必须恰好有 ' + count + ' 条');
-  const posts = result.posts.map((row, index) => {
-    const origin = author(row, roles, platform);
-    const body = trimmedText(row?.text);
-    const title = platform === 'rednote' ? trimmedText(row?.title) : '';
-    if (!body || platform === 'rednote' && !title) throw formatError('帖子正文或笔记标题缺失');
-    const tags = platform === 'moments' ? [] : socialTopics(row?.topics, body);
-    const topics = range(tags, 0, 3, '帖子话题');
-    if (target && !topics.includes(target)) topics.unshift(target);
-    const images = range(row?.images ?? [], platform === 'rednote' ? 1 : 0, limit.images, '配图').map(picture);
-    const canReply = platform !== 'moments' || roles.size > 1;
-    const comments = range(row?.comments ?? [], platform === 'weibo' ? 2 : canReply ? 1 : 0, 4, '初始评论')
-      .map((comment, ordinal) => {
-        const writer = author(comment, roles, platform);
-        const text = trimmedText(comment?.text);
-        if (!text || platform === 'moments' && writer.author === origin.author) throw formatError('初始评论作者或内容无效');
-        return { ...writer, id: batchId + '-comment-' + index + '-' + ordinal, text, createdAt: now + ordinal };
-      });
-    if (platform === 'rednote' && comments.filter(comment => comment.actor).length <= comments.length / 2)
-      throw formatError('笔记初始评论应以路人网友为主');
-    let likes = [];
-    if (platform === 'moments') {
-      likes = [...new Set(range(row.likes ?? [], canReply ? 1 : 0, roles.size, '点赞角色'))];
-      if (likes.some(id => !roles.has(id) || id === origin.author)) throw formatError('点赞角色编号无效');
+function authorResolver(contacts) {
+  const byId = new Set(contacts.map(contact => contact.id));
+  const byName = new Map();
+  for (const contact of contacts) {
+    for (const value of [contact.displayName, contact.sourceProfile?.name, contact.relationNote]) {
+      const name = trimmedText(value);
+      if (!name) continue;
+      if (!byName.has(name)) byName.set(name, contact.id);
+      else if (byName.get(name) !== contact.id) byName.set(name, null);
     }
-    return { schemaVersion: 1, id: batchId + '-' + index, createdAt: now + count - index, ...origin,
-      text: body, comments, likes, ...(platform !== 'moments' && { likeCount: number(row.likeCount) }),
-      ...(platform === 'rednote' ? { title, tags: topics, gallery: images } : { media: images }),
-      ...(platform === 'weibo' && { topics, reposts: number(row.reposts), verified: row.verified === true || origin.actor?.verified === true }) };
-  });
-  if (platform === 'weibo' && (!posts.some(post => post.actor) || count > 1 && roles.size && !posts.some(post => post.author)))
-    throw formatError('广场需要混排路人与故事角色');
-  if (platform === 'weibo' && count >= (roles.size ? 3 : 2) &&
-      (!posts.some(post => post.actor?.verified === false) || !posts.some(post => post.actor?.verified === true)))
-    throw formatError('微博推荐需同时包含路人与本地大V');
-  if (platform === 'rednote' && posts.filter(post => post.author).length > rednoteRoleLimit(count))
-    throw formatError('这批笔记应以路人和本地博主为主，故事角色最多 ' + rednoteRoleLimit(count) + ' 篇');
-  const hot = platform === 'weibo' && !target ? range(result.hot, 5, 8, '热搜').map((row, i) => {
-    const title = normalizeSocialTopic(row?.title);
-    if (!title) throw formatError('热搜词条缺失');
-    const topic = normalizeSocialTopic(row.topic) || title;
-    const badge = ['热', '爆', '新'].includes(row.badge) ? row.badge : ['爆', '热', '新'][i % 3];
-    return { rank: i + 1, title, topic, score: number(row.score, (9 - i) * 1000), badge };
-  }) : null;
-  if (hot) {
-    const ranked = new Set(hot.map(row => row.topic));
-    if (ranked.size !== hot.length || new Set(hot.map(row => row.title)).size !== hot.length) throw formatError('热搜词条重复');
-    if (posts.some(post => !post.topics.some(topic => ranked.has(topic)))) throw formatError('每条微博都要带本轮热搜话题');
-    const linked = new Set(posts.flatMap(post => post.topics));
-    if (hot.slice(0, 3).some(row => !linked.has(row.topic))) throw formatError('微博未覆盖热搜榜前三条话题');
   }
+  return row => {
+    const identifiers = [row?.authorId, row?.author?.id, row?.author].map(trimmedText).filter(Boolean);
+    const name = trimmedText(row?.authorName) || trimmedText(row?.author?.name) || trimmedText(row?.actor?.nickname);
+    const author = identifiers.find(id => byId.has(id)) ||
+      [name, ...identifiers].map(value => byName.get(value)).find(Boolean);
+    if (author) return { author };
+    const profile = row?.actor;
+    return { author: null, actor: { nickname: name || '匿名用户', avatar: trimmedText(profile?.avatar),
+      title: trimmedText(profile?.title) || '本地用户', verified: !identifiers.length && profile?.verified === true } };
+  };
+}
+
+function pictures(value) {
+  return rows(value).flatMap(item => {
+    const description = trimmedText(typeof item === 'string' ? item : item?.description) ||
+      trimmedText(item?.caption) || trimmedText(item?.alt);
+    if (!description || /https?:\/\/|data:image\/|base64,|^[A-Za-z0-9+/]{65,}={0,2}$/iu.test(description)) return [];
+    const ratio = trimmedText(item?.ratio ?? item?.aspectRatio).replace('：', ':');
+    const [width, height] = (phoneImageRatios.includes(ratio) ? ratio : '3:4').split(':').map(Number);
+    return [{ type: 'image', description, generationStatus: 'idle', ratio: width / height }];
+  }).slice(0, 9);
+}
+
+function rankedTopics(value, posts) {
+  const titles = new Set();
+  const topics = new Set();
+  const result = [];
+  for (const row of [...rows(value), ...posts.flatMap(post => post.topics)]) {
+    const title = normalizeSocialTopic(typeof row === 'string' ? row : row?.title) || normalizeSocialTopic(row?.topic);
+    const topic = normalizeSocialTopic(row?.topic) || title;
+    if (!title || titles.has(title) || topics.has(topic)) continue;
+    titles.add(title);
+    topics.add(topic);
+    const rank = result.length + 1;
+    const badge = ['热', '爆', '新'].includes(row.badge) ? row.badge : ['爆', '热', '新'][(rank - 1) % 3];
+    result.push({ rank, title, topic, score: number(row.score, (10 - rank) * 1000), badge });
+    if (result.length === 8) break;
+  }
+  return result.length ? result : null;
+}
+
+export function parseCommunityBatch(text, { platform, contacts = [], batchId, count, topic, now = Date.now() }) {
+  const target = topicScope(platform, topic);
+  count ??= communityRefreshDefaults[platform];
+  const author = authorResolver(contacts);
+  const result = generatedJSON(text, { maxLength: Infinity });
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw formatError('缺少社区对象');
+  if (!Array.isArray(result.posts)) throw formatError('缺少帖子列表');
+  const posts = [];
+  for (const row of result.posts) {
+    const body = trimmedText(row?.text);
+    const images = pictures(row?.images ?? row?.gallery);
+    const title = platform === 'rednote' ? trimmedText(row?.title) : '';
+    if (!body && !title && !images.length) continue;
+    const index = posts.length;
+    const origin = author(row);
+    const labels = row.topics ?? row.tags;
+    const topics = platform === 'moments' ? [] : socialTopics(typeof labels === 'string' || Array.isArray(labels) ? labels : [], body);
+    if (target && !topics.includes(target)) topics.unshift(target);
+    const comments = rows(row.comments).flatMap((comment, ordinal) => {
+      const text = trimmedText(typeof comment === 'string' ? comment : comment?.text);
+      return text ? [{ ...author(comment), id: batchId + '-comment-' + index + '-' + ordinal, text, createdAt: now + ordinal }] : [];
+    }).slice(0, socialInteractionMax);
+    const likes = platform === 'moments' && Array.isArray(row.likes) ? [...new Set(row.likes
+      .map(value => author(typeof value === 'string' ? { author: value } : value).author)
+      .filter(id => id && id !== origin.author))].slice(0, socialInteractionMax) : [];
+    const likeCount = number(row.likeCount ?? row.likes);
+    posts.push({ schemaVersion: 1, id: batchId + '-' + index, createdAt: now + count - index, ...origin,
+      text: body, comments, likes, likeCount, commentCount: number(row.commentCount ?? row.comments),
+      ...(platform === 'rednote' ? { title: title || body.split('\n')[0].slice(0, 42) || '图片笔记',
+        tags: topics, gallery: images, collectCount: number(row.collectCount) } : { media: images }),
+      ...(platform === 'weibo' && { topics, reposts: number(row.reposts ?? row.repostCount),
+        verified: origin.actor ? origin.actor.verified : row.verified === true }) });
+    if (posts.length === count) break;
+  }
+  if (!posts.length) throw formatError('帖子列表没有有效内容');
+  const hot = platform === 'weibo' && !target ? rankedTopics(result.hot, posts) : null;
   return { posts, hot };
 }
 
 const rednoteRoleLimit = count => Math.min(2, Math.floor(count / 3));
 
+async function readContacts(storage, spaceId, signal) {
+  const contacts = [];
+  let cursor;
+  do {
+    const page = await storage.list('contact', { spaceId, limit: 200, cursor }, signal);
+    contacts.push(...page.items);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return contacts;
+}
+
 async function requestBatch({ adapters, space, platform, topic, topicPosts = [], signal }, interrupted) {
   const { storage, context, api } = adapters;
-  const [host, page, current] = await Promise.all([
-    context.readHost(space.hostStoryId), storage.list('contact', { spaceId: space.id, limit: 200 }, signal),
+  const [host, directory, current] = await Promise.all([
+    context.readHost(space.hostStoryId), readContacts(storage, space.id, signal),
     storage.readSpace(space.id),
   ]);
   if (!current) throw new Error('手机空间已不可用');
   const count = communityRefreshCount(current.prefs, platform);
   const limit = batchLimits[platform];
   const maxTokens = limit.baseTokens + (count - 1) * limit.tokensPerExtraPost;
-  const cards = page.items.filter(row => row.id !== space.phoneIdentityId && !isHiddenHostContact(row, current) &&
-    (!space.hostStoryId || row.sourceStoryId)).slice(0, 30);
-  if (platform === 'moments' && !cards.length) throw new Error('请先添加可参与朋友圈的角色');
+  const contacts = directory.filter(row => isWechatDirectoryContact(row, current));
+  const cards = contacts.filter(row => !space.hostStoryId || row.sourceStoryId).slice(0, 30);
   const profiles = await Promise.all(cards.map(async row => {
     const role = await context.resolveContact({ host, contact: row });
     return { id: row.id, ...role, frozenText: role.frozenText?.slice(0, 900) };
   }));
-  const knownAuthors = new Map(page.items.map(row => [row.id, row.displayName]));
+  const knownAuthors = new Map(directory.map(row => [row.id, row.displayName]));
   const existingPosts = topic ? topicPosts.filter(row => row.platform === 'weibo' && row.spaceId === space.id &&
     socialTopics(row.topics).includes(topic)).slice(0, 8).map(row => ({
     author: row.actor?.nickname || knownAuthors.get(row.author) || '未知作者',
@@ -145,7 +162,8 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
   })) : null;
   const batchId = crypto.randomUUID();
   const rules = platform === 'moments'
-    ? '只允许使用角色编号 author。每帖的 likes 是其他角色编号数组，comments 是其他角色的短评，多人自然斗嘴。只有一个角色时允许空互动。'
+    ? (cards.length ? '优先用候选角色编号 author。每帖的 likes 是其他角色编号数组，comments 是角色的短评，多人自然斗嘴。只有一个角色时允许空互动。'
+      : '没有候选角色，使用 actor:{nickname} 表示虚构作者或评论者，likes 返回空数组。')
     : '角色行填 author 为候选 ID；虚构路人行用 actor:{nickname,title,avatar,verified}，其中 avatar 是头像描述。评论同样带作者。' +
       (platform === 'rednote'
         ? '结合世界观虚构不同的路人、本地博主、探店/校园匿名号或吃瓜网友。至少 ' + (count - rednoteRoleLimit(count)) +
@@ -157,7 +175,7 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
     : '输出 hot 数组（5–8 条），每项是 {title,topic,score,badge}。title 和 topic 均不超过 ' + limit.title + ' 字，topic 是互不重复的纯文本话题名。' +
       '每帖 topics 至少包含本轮 hot 中的一个 topic，所有帖子合计必须覆盖热搜前 3 条；帖子数量少时可在同一帖标记多个相关词条。')
     : platform === 'rednote' ? '每条要有 title（最多 ' + limit.title + ' 字）、topics、1–' + limit.images + ' 张 images 图集占位卡与 1–4 条初始评论。' : '';
-  const fields = platform === 'moments' ? 'author,text,comments,likes 与可选 images' :
+  const fields = platform === 'moments' ? 'author 或 actor,text,comments,likes 与可选 images' :
     'author 或 actor,text,topics,comments 与可选 likeCount、images' + (platform === 'rednote' ? '、title' : '、reposts');
   const brevity = '每条正文 40–' + limit.body + ' 字，每条初始评论 10–' + shortFields.comment + ' 字，只写与帖子有关的内容。' +
     '每帖最多 ' + limit.images + ' 张图，每条配图描述 description 20–' + shortFields.image + ' 字，只写画面与可选 ratio（如 3:4），不返回 URL 或 Base64。' +
@@ -180,7 +198,7 @@ async function requestBatch({ adapters, space, platform, topic, topicPosts = [],
   if (failure) throw failure;
   let batch;
   try {
-    batch = parseCommunityBatch(output.text, { platform, roleIds: cards.map(card => card.id), batchId, count, topic });
+    batch = parseCommunityBatch(output.text, { platform, contacts, batchId, count, topic });
   } catch (error) {
     if (error.code === 'phone_format') error.completion = output.completion;
     throw error;

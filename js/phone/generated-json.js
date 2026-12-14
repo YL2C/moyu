@@ -1,7 +1,7 @@
 export const formatError = detail => Object.assign(new Error('模型返回格式异常' + (detail ? '：' + detail : '')), { code: 'phone_format' });
 
-export function generatedJSON(value) {
-  if (typeof value !== 'string' || value.length > 120_000) throw formatError('缺少可用的 JSON');
+export function generatedJSON(value, { maxLength = 120_000 } = {}) {
+  if (typeof value !== 'string' || value.length > maxLength) throw formatError('缺少可用的 JSON');
   const source = value.trim();
   try { return JSON.parse(source); } catch {}
   const fenced = source.match(/\x60{3}\s*(?:json\s*)?([\s\S]*?)\x60{3}/i);

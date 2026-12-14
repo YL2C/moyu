@@ -67,12 +67,14 @@ try {
       posts: Array.from({ length: size }, (_, i) => ({
         ...(platform === 'moments' || i === 0 ? { author: roles[0] } : { actor: i === 2 && platform === 'weibo'
           ? { nickname: '临街散步的人', verified: false } : actor }),
+        ...(platform === 'weibo' && i === 2 && { authorId: 'npc_99', authorName: '临街散步的人', likeCount: '7' }),
+        ...(platform === 'moments' && i === 0 && { author: 'unknown', authorName: '港湾路人', likeCount: '12' }),
         title: '第 ' + number + ' 轮笔记 ' + i,
         text: target ? '讨论 ' + target + ' · 第 ' + number + ' 轮' : '第 ' + number + ' 轮内容 ' + i,
         topics: platform === 'weibo' && !target ? ['##' + rankedTopics[i % 3] + '##'] : ['港湾'],
         images: [{ description: '港口风景', ratio: '4:3' }],
         likes: platform === 'moments' ? [roles[1]] : [],
-        comments: platform === 'moments' ? [{ author: roles[1], text: '带上我' }]
+        comments: platform === 'moments' ? [{ authorId: 'visitor_1', authorName: '岸边看客', text: '带上我' }]
           : [{ author: roles[1], text: '看见啦' }, { actor: { nickname: '路过群众' }, text: '真热闹' },
             ...(platform === 'rednote' ? [{ actor: { nickname: '匿名游客' }, text: '周末也想去' }] : [])],
       })),
@@ -164,13 +166,13 @@ try {
   pull(find('.phone-social-content'));
   check(calls.weibo === 1, '刷新按钮和下拉共享同一请求');
   release();
+  await until(() => status()?.textContent.includes('已刷新 3 条内容'), '微博刷新横幅');
   await until(() => find('.weibo-post[data-new-content]'), '微博刷新结果');
   await clear();
   check((await posts('weibo')).length === 3 && find('.weibo-post').textContent.includes('第 1 轮') && calls.weibo === 1,
     '一轮微博原子落盘三条帖子，自动展示新内容');
   check(['阿蓝', '港口大V', '临街散步的人'].every(name => find('.weibo-tab-content').textContent.includes(name)),
     '微博推荐混排故事角色、本地大V和路人');
-  await until(() => status()?.textContent.includes('已刷新 3 条内容'), '微博刷新横幅');
   await click('热搜');
   await until(() => find('.weibo-hot-list'), '站内热搜');
   check(find('.weibo-hot-list').children.length === 5 && find('.weibo-hot-tag').textContent === '爆' &&
@@ -390,6 +392,10 @@ try {
   check((await posts('moments')).length === 2 && calls.moments === 1 &&
     find('.interaction-likes') && find('.interaction-comments').textContent.includes('带上我'),
     '朋友圈在手机关闭时一次落盘，重入后直接显示动态、互赞与评论');
+  const streetMoment = [...d.querySelectorAll('.moment-item')].find(row => row.querySelector('.moment-author')?.textContent === '港湾路人');
+  check(streetMoment?.querySelector('.comment-author')?.textContent === '岸边看客' &&
+    streetMoment.querySelector('.interaction-likes').textContent.includes('12 次点赞'),
+    '朋友圈无效作者降级为路人快照，字符串点赞数正常显示');
   check(calls.images === 0 && (await storage.list('contact', { spaceId })).items.length === 3, '默认不自动生图，路人和大V不进入通讯录');
 
   await click('微信内返回');

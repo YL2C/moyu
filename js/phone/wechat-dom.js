@@ -112,7 +112,7 @@ export async function syncForm({ kind, rows, context, hostStoryId, names, histor
   if (!host?.nodeId) return el('p', { class: 'wechat-empty' }, '当前没有可同步的主线节点。');
   const fields = rows.slice(-30).map(row => {
     const input = el('input', { type: 'checkbox' });
-    const author = names.get(row.senderId ?? row.author)?.displayName || '联系人';
+    const author = row.actor?.nickname || names.get(row.senderId ?? row.author)?.displayName || '联系人';
     const preview = kind === 'moments' ? row.text || row.media[0]?.description || '[图片]' : previewMessage(row);
     return { row, input, text: author + '：' + preview };
   });

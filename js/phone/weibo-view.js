@@ -31,7 +31,7 @@ export function renderWeiboPost(post, ui, { detail = false, source = ui.source(p
       ...post.media.slice(0, 9).map((item, index) => ui.image(post, item, index))),
     el('div', { class: 'weibo-post-stats' },
       stat('repost', '转发', post.reposts, () => ui.repost(post.id)),
-      stat('comment', '评论', post.comments.length, () => detail ? ui.focusComment() : ui.openPost(post.id, true)),
+      stat('comment', '评论', Math.max(post.commentCount ?? 0, post.comments.length), () => detail ? ui.focusComment() : ui.openPost(post.id, true)),
       stat('heart', active ? '取消点赞' : '点赞', (post.likeCount ?? 0) + post.likes.length, () => ui.like(post, !active), active)),
     detail && el('section', { class: 'weibo-comment-thread' },
       el('h2', {}, '评论'),

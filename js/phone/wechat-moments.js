@@ -19,12 +19,13 @@ function postView(post, env) {
   const { names, adapters, space, history, signal, run } = env;
   const identityId = space.phoneIdentityId;
   const name = id => names.get(id)?.displayName || '未知联系人';
+  const authorName = row => row.actor?.nickname || name(row.author);
   const replying = el('form', { class: 'wechat-moment-reply', hidden: true });
   const input = editInput('', { maxlength: 1500, required: true, placeholder: '评论', 'aria-label': '评论内容' });
   let replyToId = null;
   const activate = comment => {
     replyToId = comment?.id ?? null;
-    input.placeholder = comment ? '回复 ' + name(comment.author) : '评论';
+    input.placeholder = comment ? '回复 ' + authorName(comment) : '评论';
     replying.hidden = false;
     input.focus();
   };
@@ -48,19 +49,22 @@ function postView(post, env) {
     textButton('角色互动', () => history.push({ name: 'moment-role', id: post.id }), 'action-popup-btn'),
     space.hostStoryId && textButton('同步', () => history.push({ name: 'sync', kind: 'moments', rows: [post] }), 'action-popup-btn'));
   const commentIndex = new Map(post.comments.map(comment => [comment.id, comment]));
-  const interactions = post.likes.length || post.comments.length ? el('div', { class: 'moment-interactions' },
-    post.likes.length > 0 && el('div', { class: 'interaction-likes' }, phoneIcon('heart'), el('span', { class: 'like-names' }, post.likes.map(name).join('、'))),
+  const likes = post.likes.map(name);
+  if (post.likeCount) likes.push(post.likeCount + ' 次点赞');
+  const interactions = likes.length || post.comments.length ? el('div', { class: 'moment-interactions' },
+    likes.length > 0 && el('div', { class: 'interaction-likes' }, phoneIcon('heart'), el('span', { class: 'like-names' }, likes.join('、'))),
     post.comments.length > 0 && el('div', { class: 'interaction-comments' }, ...post.comments.map(comment => {
       const parent = commentIndex.get(comment.replyToId);
       return el('div', { class: 'comment-row' },
-        el('strong', { class: 'comment-author' }, name(comment.author)),
-        parent && el('span', { class: 'comment-reply' }, ' 回复 ', el('strong', {}, name(parent.author))),
+        el('strong', { class: 'comment-author' }, authorName(comment)),
+        parent && el('span', { class: 'comment-reply' }, ' 回复 ', el('strong', {}, authorName(parent))),
         '：' + comment.text, textButton('回复', () => activate(comment), 'wechat-inline'));
     }))) : null;
   return el('article', { class: 'moment-item', 'data-post-id': post.id, 'data-new-content': env.highlight === post.id ? '' : null },
-    el('div', { class: 'moment-avatar-col' }, avatar(names.get(post.author), 'moment-avatar', { media: adapters.media, signal })),
+    el('div', { class: 'moment-avatar-col' }, avatar(post.actor ? { displayName: post.actor.nickname } : names.get(post.author),
+      'moment-avatar', { media: adapters.media, signal })),
     el('div', { class: 'moment-content-col' },
-      el('strong', { class: 'moment-author' }, name(post.author)),
+      el('strong', { class: 'moment-author' }, authorName(post)),
       post.text && el('div', { class: 'moment-text' }, post.text),
       post.media.length > 0 && el('div', { class: 'moment-images ' + (post.media.length === 1 ? 'single' : 'grid') },
         ...post.media.slice(0, 9).map((item, index) => messageMedia(item, {
