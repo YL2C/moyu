@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨游 Phone Step 2 浏览器验收</title>
+<style>iframe{width:min(100%,420px);height:680px;border:1px solid #aaa}pre{white-space:pre-wrap}</style>
+<pre id="report">正在验证微信与朋友圈生图…</pre>
+<script type="module">
+import { db, phoneMediaLocal } from '../js/db.js';
+import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
+import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+
+if (!['127.0.0.1', 'localhost'].includes(location.hostname) || location.port !== '8976')
+  throw new Error('请在独立的本机 8976 端口运行');
+const report = document.querySelector('#report');
+const results = [];
+function check(condition, label) {
+  if (!condition) throw new Error(label);
+  results.push(label);
+  report.textContent = results.join('\n');
+}
+async function until(fn, label) {
+  for (let i = 0; i < 350; i++) {
+    const value = await fn();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('等待超时 ' + label);
+}
+const browserFixture = 'phone-images-story';
+const mediaToken = 'm'.repeat(40);
+const textConnection = 'fixture-text';
+const privateAsset = '1'.repeat(48);
+const groupAsset = '2'.repeat(48);
+const momentsAsset = '3'.repeat(48);
+const autoAsset = '4'.repeat(48);
+const cdn = 'https://cdn.fixture.test/signed?private=';
+const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ9kAAAAASUVORK5CYII=';
+const image = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+const result = assetId => Response.json({ assetId, mime: 'image/png', width: 1, height: 1, bytes: image.length });
+const storage = createPhoneStorageAdapter({ context: createPhoneContextAdapter() });
+const requests = [];
+const imports = [];
+const uploads = [];
+const revoked = [];
+let releaseOldGroup;
+let oldGroupSignal;
+let groupCalls = 0;
+let failMoments = true;
+
+try {
+  await db.delStory(browserFixture);
+  await phoneMediaLocal.put(null);
+  await db.put('stories', { id: browserFixture, title: '手机生图验收', connectionId: textConnection, protagonist: { name: '我' } });
+  await db.put('connections', { id: textConnection, name: '文本验收', model: 'text-fixture', format: 'openai', stream: false,
+    apiKey: 'text-fixture-key', baseUrl: 'https://text.fixture.test/v1' });
+  const spaceId = await storage.warmSpace({ hostStoryId: browserFixture });
+  const owner = storage.getSpace(spaceId).phoneIdentityId;
+  for (const [id, displayName] of [['friend', '阿林'], ['friend2', '阿鱼']])
+    await storage.put('contact', { schemaVersion: 1, id, spaceId, sourceType: 'custom', displayName });
+  const privateChat = await storage.ensurePrivateThread(spaceId, 'friend');
+  const group = await storage.put('thread', { schemaVersion: 1, id: 'images-group', spaceId, type: 'group', title: '看图群',
+    ownerIdentityId: owner, memberIds: [owner, 'friend', 'friend2'] });
+  const oldImage = description => ({ type: 'image', description, generationStatus: 'placeholder' });
+  const message = (id, thread, description) => ({ schemaVersion: 1, id, spaceId, senderId: 'friend',
+    threadId: thread.id, type: 'image', direction: 'incoming', status: 'done', origin: 'reply', createdAt: Date.now(),
+    media: [oldImage(description)] });
+  for (const row of [message('private-one', privateChat, '私聊风景'), message('group-one', group, '群聊风景'),
+    message('history', privateChat, '历史占位')]) await storage.appendMessage(row);
+  const orphan = message('orphan', group, '上次等待的图');
+  await storage.appendMessage(orphan);
+  await storage.beginImageGeneration({ kind: 'message', ...orphan, index: 0 }, {
+    attemptId: 'fixture-orphan', startedAt: Date.now(), automatic: false,
+  });
+  const oldPost = { schemaVersion: 1, id: 'moment-one', spaceId, author: 'friend', platform: 'moments',
+    text: '窗外的雨景', createdAt: Date.now(), media: [oldImage('朋友圈风景')] };
+  await storage.put('post', oldPost);
+
+  async function mount(frame = document.createElement('iframe')) {
+    const previous = frame.contentDocument;
+    frame.src = '../index.html#/phone/' + browserFixture;
+    if (!frame.isConnected) document.body.append(frame);
+    const w = await until(() => {
+      const win = frame.contentWindow;
+      return win.document !== previous && win.document.querySelector('.moyu-phone-app') && win;
+    }, 'Phone 桌面');
+    const nativeFetch = w.fetch.bind(w);
+    const nativeRevoke = w.URL.revokeObjectURL.bind(w.URL);
+    w.URL.revokeObjectURL = url => { revoked.push(url); nativeRevoke(url); };
+    w.fetch = async (input, init = {}) => {
+      const url = String(input);
+      if (url.startsWith('https://text.fixture.test/')) {
+        return Response.json({ choices: [{ message: { content: JSON.stringify([
+          { senderId: 'friend', type: 'image', description: '新消息配图' },
+        ]) }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 8 } });
+      }
+      if (url.startsWith('https://openai.fixture.test/') || url.startsWith('https://sf.fixture.test/')) {
+        const body = JSON.parse(init.body);
+        requests.push({ url, ...body });
+        if (body.prompt.includes('私聊风景')) return Response.json({ data: [{ url: cdn + privateAsset }] });
+        if (body.prompt.includes('群聊风景')) {
+          if (++groupCalls === 1) {
+            oldGroupSignal = init.signal;
+            await new Promise(resolve => { releaseOldGroup = resolve; });
+            return Response.json({ data: [{ url: cdn + privateAsset }] });
+          }
+          return Response.json({ data: [{ b64_json: base64 }] });
+        }
+        if (body.prompt.includes('朋友圈风景')) return Response.json({ images: [{ url: cdn + momentsAsset }] });
+        if (body.prompt.includes('新消息配图')) return Response.json({ images: [{ url: cdn + autoAsset }] });
+        throw new Error('测试发起了意外的图片请求');
+      }
+      if (url.startsWith('https://media.fixture.test/')) {
+        if (init.headers.Authorization !== 'Bearer ' + mediaToken) return Response.json({}, { status: 401 });
+        if (url.endsWith('/import')) {
+          const { url: source } = JSON.parse(init.body);
+          imports.push(source);
+          if (source.endsWith(momentsAsset) && failMoments) return Response.json({}, { status: 502 });
+          return result(source.replace(cdn, ''));
+        }
+        if (init.method === 'POST' && url.endsWith('/assets')) {
+          const file = init.body.get('file');
+          uploads.push(file);
+          return result(groupAsset);
+        }
+        if (init.method === 'GET') return new Response(image, { headers: { 'Content-Type': 'image/png' } });
+      }
+      return nativeFetch(input, init);
+    };
+
+    const find = selector => w.document.querySelector(selector);
+    const field = name => find('[aria-label="' + name + '"]');
+    const click = async (name, scope) => (await until(
+      () => [...(scope || w.document).querySelectorAll('button')].find(button => !button.closest('[hidden]') && !button.disabled &&
+        (button.getAttribute('aria-label') === name || button.textContent.trim() === name)),
+      '按钮 ' + name)).click();
+    const pane = name => until(() => find('[data-wechat-page="' + name + '"]'), '页面 ' + name);
+    const enterWechat = async () => { await click('微信'); await pane('chats'); };
+    const enterChat = async name => {
+      (await until(() => [...w.document.querySelectorAll('.chat-item')].find(row => row.querySelector('.chat-name')?.textContent === name), name)).click();
+      await pane('chat');
+    };
+    const set = (name, value) => {
+      const node = field(name);
+      node.value = value;
+      node.dispatchEvent(new w.Event('input', { bubbles: true }));
+      node.dispatchEvent(new w.Event('change', { bubbles: true }));
+    };
+    const settings = async () => {
+      await click('返回手机桌面');
+      await click('设置');
+      await until(() => field('生图 API Key'), '生图设置');
+    };
+    const status = string => until(() => find('.phone-image-settings [role=status]')?.textContent === string, string);
+    const card = (description, state) => until(() => [...w.document.querySelectorAll('.phone-image-card')].find(node =>
+      node.querySelector('.phone-image-description')?.textContent === description && (!state || node.dataset.imageState === state)), description + '/' + state);
+    const showImage = async description => {
+      await card(description, 'ready');
+      return until(async () => {
+        const element = (await card(description, 'ready')).querySelector('img[src^="blob:"]');
+        return element?.complete && element.naturalWidth > 0 && element;
+      }, '已渲染 ' + description);
+    };
+    return { frame, find, click, field, enterWechat, enterChat, pane, set, settings, status, card, showImage };
+  }
+
+  let app = await mount();
+  await app.enterWechat();
+  await app.enterChat('阿林');
+  const privateIdle = await app.card('私聊风景', 'idle');
+  await app.click('生成', privateIdle);
+  check((await app.card('私聊风景', 'error')).textContent.includes('先在手机设置配置 Phone 媒体服务') && requests.length === 0,
+    '未配置自有媒体时提示设置，供应商零请求');
+
+  await app.settings();
+  check(!app.field('新图自动生图').checked && !app.field('生图 API Key').value, '自动生图默认关闭，密钥输入框不回填');
+  app.find('input[type="url"]:not([aria-label])').value = 'https://media.fixture.test';
+  app.find('input[type="password"]:not([aria-label])').value = mediaToken;
+  await app.click('保存媒体设置');
+  await until(() => app.find('.moyu-phone-panel-body').textContent.includes('已保存本机媒体设置'), '媒体配置');
+  app.set('生图供应商', 'openai');
+  app.set('生图 API Base URL', 'https://openai.fixture.test/v1');
+  app.set('生图 API Key', 'browser-image-key');
+  app.set('生图模型名', 'gpt-image-1');
+  await app.click('保存本机生图配置');
+  await app.status('已保存本机生图配置');
+  check(app.field('生图 API Key').value === '' && app.field('生图 API Key').placeholder.includes('已保存'), '保存后清空密钥输入');
+  app.set('微信风格前缀', '水彩');
+  app.set('朋友圈风格后缀', '胶片颗粒');
+  await app.click('保存生图偏好');
+  await app.status('已保存生图偏好');
+  await app.click('返回手机桌面');
+  await app.enterWechat();
+  await app.enterChat('阿林');
+  const retryPrivate = await app.card('私聊风景', 'error');
+  retryPrivate.querySelector('select').value = '3:4';
+  await app.click('重试', retryPrivate);
+  const first = await app.showImage('私聊风景');
+  check(requests[0].size === '1024x1536' && requests[0].prompt === '水彩\n私聊风景' && imports[0] === cdn + privateAsset,
+    '私聊重试走 OpenAI 尺寸和微信预设，URL 转存后用 Blob 渲染');
+  const firstObjectUrl = first.src;
+  await app.click('微信内返回');
+  await app.pane('chats');
+  check(revoked.includes(firstObjectUrl), '离开聊天回收对象 URL');
+
+  await app.enterChat('看图群');
+  check((await app.card('上次等待的图', 'error')).textContent.includes('上次生成被中断'),
+    '重开会话后没有活跃任务的 generating 恢复为可重试');
+  await app.click('生成', await app.card('群聊风景', 'idle'));
+  await until(() => releaseOldGroup, '第一轮群聊请求');
+  const generating = await app.card('群聊风景', 'generating');
+  check(![...generating.querySelectorAll('button')].some(button => button.textContent === '生成') &&
+    generating.textContent.includes('仍可能计费'), '生成中防重复触发并提示取消语义');
+  const secondApp = await mount();
+  await secondApp.enterWechat();
+  await secondApp.enterChat('看图群');
+  await secondApp.card('群聊风景', 'generating');
+  await secondApp.click('取消', await secondApp.card('群聊风景', 'generating'));
+  await until(() => oldGroupSignal.aborted, '跨标签页停止等待');
+  await app.click('重试', await app.card('群聊风景', 'error'));
+  await app.showImage('群聊风景');
+  releaseOldGroup();
+  await secondApp.showImage('群聊风景');
+  check(groupCalls === 2 && uploads.length === 1 && uploads[0].type === 'image/png' && imports.length === 1,
+    '跨页面取消与重试隔离尝试，迟到响应未转存，群聊 Base64 以 Blob 上传');
+  secondApp.frame.remove();
+
+  await app.settings();
+  check(app.field('生图 API Key').value === '', '重新打开设置仍无完整 API Key');
+  app.set('生图供应商', 'siliconflow');
+  app.set('生图 API Base URL', 'https://sf.fixture.test');
+  app.set('生图模型名', 'Kwai-Kolors/Kolors');
+  app.set('生图 API Key', 'fixture-sf-key');
+  await app.click('保存本机生图配置');
+  await app.status('已保存本机生图配置');
+  app.field('新图自动生图').checked = true;
+  await app.click('保存生图偏好');
+  await app.status('已保存生图偏好');
+  app.frame.remove();
+  const priorCalls = requests.length;
+  app = await mount();
+  await app.enterWechat();
+  await app.enterChat('阿林');
+  await app.card('历史占位', 'idle');
+  await app.showImage('私聊风景');
+  await app.click('微信内返回');
+  await app.click('发现');
+  await app.pane('discover');
+  await app.click('朋友圈');
+  await app.pane('moments');
+  await app.card('朋友圈风景', 'idle');
+  check(requests.length === priorCalls, '开启自动生图后刷新和重进只读取历史占位与已完成图片');
+
+  await app.click('生成', await app.card('朋友圈风景', 'idle'));
+  check((await app.card('朋友圈风景', 'error')).textContent.includes('转存到 Phone 媒体服务失败') &&
+    !app.find('.moments-feed img[src^="https:"]'), '媒体转存失败保持可重试状态，不渲染临时外链');
+  failMoments = false;
+  await app.click('重试', await app.card('朋友圈风景', 'error'));
+  await app.showImage('朋友圈风景');
+  const latest = requests.at(-1);
+  check(latest.image_size === '1024x1024' && latest.prompt === '朋友圈风景\n胶片颗粒' && !Object.hasOwn(latest, 'size'),
+    '朋友圈走硅基流动尺寸和独立预设，上传完成才出图');
+
+  await app.click('微信内返回');
+  await app.pane('discover');
+  await app.click('微信', app.find('.wechat-tabbar'));
+  await app.enterChat('阿林');
+  app.set('输入消息', '请为这条新消息配图');
+  await app.click('发送');
+  await app.showImage('新消息配图');
+  check(requests.at(-1).prompt === '水彩\n新消息配图' &&
+    requests.filter(request => request.prompt.includes('新消息配图')).length === 1 &&
+    (await app.card('历史占位')).dataset.imageState === 'idle', '新产生的槽位只自动生成一次，历史卡继续手动触发');
+
+  report.textContent = '通过：' + results.length + ' 项 Phone 生图浏览器验收\n' + results.join('\n');
+} catch (error) {
+  report.textContent = results.join('\n') + '\n失败：' + error.stack;
+} finally { storage.dispose(); }
+</script>

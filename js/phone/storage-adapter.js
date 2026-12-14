@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord } from './model.js';
+import { PHONE_META, hostKey, identityKey, recordKey, indexKey, recordPrefix, normalizePhoneRecord, isPhoneImageSlot } from './model.js';
 
 function readOnly(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -21,6 +21,7 @@ export function createPhoneStorageAdapter({ context }) {
   const spaces = new Map();
   const pages = new Map();
   const observers = new Map();
+  const imageInsertObservers = new Set();
   const bus = typeof window !== 'undefined' && typeof BroadcastChannel === 'function' ? new BroadcastChannel('moyu.phone.v1') : null;
   let revision = 0;
   let disposed = false;
@@ -97,23 +98,71 @@ export function createPhoneStorageAdapter({ context }) {
 
   async function commit(spaceId, reads, update) {
     const key = identityKey(spaceId);
-    let space;
+    let space, inserted, changed;
     const result = await db.kvUpdate([...new Set([key, ...reads])], values => {
       requireValue(values[key]);
       const change = update(values);
       space = change.values[key] ?? values[key];
+      inserted = change.inserted;
+      changed = Object.keys(change.values).length > 0;
       return change;
     });
-    if (disposed) return result;
+    if (disposed || !changed) return result;
     invalidate(spaceId);
     spaces.set(spaceId, readOnly(normalizePhoneRecord('space', space)));
     notify(spaceId);
     if (!disposed) bus?.postMessage(spaceId);
+    if (inserted && space.prefs?.imageAuto === true) {
+      const { kind, row } = inserted;
+      row.media.forEach((item, index) => {
+        if (isPhoneImageSlot(item) && item.generationStatus === 'idle')
+          for (const observer of imageInsertObservers) observer({ kind, spaceId, id: row.id,
+            threadId: row.threadId, platform: row.platform, createdAt: row.createdAt, index });
+      });
+    }
     return result;
+  }
+
+  async function imageUpdate(ref, update) {
+    const { kind, spaceId, index } = ref;
+    if (!['message', 'post'].includes(kind) || !Number.isInteger(index) || index < 0) throw new Error('图片槽位无效');
+    const key = recordKey(kind, ref);
+    return commit(spaceId, [key], values => {
+      const row = values[key];
+      const item = row?.media?.[index];
+      const next = isPhoneImageSlot(item) && update(item, values[identityKey(spaceId)]);
+      if (!next) return { values: {}, result: null };
+      const media = row.media.map((original, position) => position === index ? next : original);
+      const saved = normalizePhoneRecord(kind, { ...row, media });
+      return { values: { [key]: saved }, result: saved.media[index] };
+    });
   }
 
   return {
     warmSpace, warmPage,
+    subscribeNewImageSlots(listener) {
+      imageInsertObservers.add(listener);
+      return () => imageInsertObservers.delete(listener);
+    },
+    async readImageSlot(ref) {
+      const row = await db.kvGet(recordKey(ref.kind, ref));
+      return row?.media?.[ref.index] ?? null;
+    },
+    beginImageGeneration(ref, { attemptId, startedAt, aspectRatio, automatic }) {
+      return imageUpdate(ref, (item, space) => {
+        const idle = item.generationStatus === 'idle' || item.generationStatus === 'placeholder' || item.generationStatus === null;
+        if (item.assetId || (automatic ? !idle || space.prefs?.imageAuto !== true : !idle && item.generationStatus !== 'error')) return null;
+        return { ...item, generationStatus: 'generating', generationAttemptId: attemptId, generationStartedAt: startedAt, generationAspectRatio: aspectRatio };
+      });
+    },
+    finishImageGeneration(ref, attemptId, { assetId, error, width, height, signal }) {
+      return imageUpdate(ref, item => {
+        if (item.generationStatus !== 'generating' || item.generationAttemptId !== attemptId || signal?.aborted) return null;
+        const ratio = Number.isInteger(width) && width > 0 && Number.isInteger(height) && height > 0 ? width / height : item.ratio;
+        return assetId ? { ...item, assetId, ratio, generationStatus: 'ready' }
+          : { ...item, assetId: null, generationStatus: 'error', generationError: error };
+      });
+    },
     async read(kind, spaceId, id) {
       if (kind === 'contact' || kind === 'thread') return await db.kvGet(recordKey(kind, { spaceId, id }), null);
       const key = await db.kvGet(indexKey(kind, { spaceId, id }));
@@ -161,6 +210,10 @@ export function createPhoneStorageAdapter({ context }) {
       });
     },
     getSpace: id => spaces.get(id),
+    async readSpace(id) {
+      const space = await db.kvGet(identityKey(id));
+      return space ? readOnly(normalizePhoneRecord('space', space)) : null;
+    },
     getPage: (kind, query) => pages.get(pageKey(kind, query)),
     subscribe(spaceId, listener) {
       const set = observers.get(spaceId) ?? new Set();
@@ -175,7 +228,7 @@ export function createPhoneStorageAdapter({ context }) {
         const space = normalizePhoneRecord('space', { ...prior,
           wallpaperAssetId: Object.hasOwn(patch, 'wallpaperAssetId') ? patch.wallpaperAssetId : prior.wallpaperAssetId,
           apiConnection: Object.hasOwn(patch, 'apiConnection') ? patch.apiConnection : prior.apiConnection,
-          timelineMode: patch.timelineMode ?? prior.timelineMode, prefs: patch.prefs ?? prior.prefs, updatedAt: Date.now() });
+          timelineMode: patch.timelineMode ?? prior.timelineMode, prefs: patch.prefs ? { ...prior.prefs, ...patch.prefs } : prior.prefs, updatedAt: Date.now() });
         return { values: { [key]: space }, result: space };
       });
     },
@@ -198,7 +251,8 @@ export function createPhoneStorageAdapter({ context }) {
           row.lastMessageAt = previous?.lastMessageAt ?? null;
           row.unreadCount = previous?.unreadCount ?? 0;
         }
-        return { values: { [key]: row, ...(index && { [index]: key }) }, result: row };
+        return { values: { [key]: row, ...(index && { [index]: key }) }, result: row,
+          inserted: kind === 'post' && !values[key] ? { kind, row } : null };
       });
     },
     async appendMessage(message, { incrementUnread = false } = {}) {
@@ -220,7 +274,7 @@ export function createPhoneStorageAdapter({ context }) {
           row.createdAt === prior.lastMessageAt && key > recordKey('message', { ...row, id: prior.lastMessageId });
         const updated = { ...prior, unreadCount: prior.unreadCount + Number(incrementUnread === true),
           ...(isLatest && { lastMessageAt: row.createdAt, lastMessageId: row.id }) };
-        return { values: { [key]: row, [index]: key, [thread]: updated }, result: updated };
+        return { values: { [key]: row, [index]: key, [thread]: updated }, result: updated, inserted: { kind: 'message', row } };
       });
     },
     async markRead(spaceId, threadId) {
@@ -232,6 +286,7 @@ export function createPhoneStorageAdapter({ context }) {
       bus?.close();
       globalThis.window?.removeEventListener('moyu:story-index-refresh', onRestore);
       observers.clear();
+      imageInsertObservers.clear();
       invalidate(null);
     },
   };

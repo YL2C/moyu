@@ -1,5 +1,6 @@
 import { el } from '../util.js';
 import { createPhoneApiAdapter } from '../phone/api-adapter.js';
+import { createPhoneImageAdapter } from '../phone/image-adapter.js';
 import { createPhoneContextAdapter } from '../phone/context-adapter.js';
 import { createPhoneMediaAdapter } from '../phone/media-adapter.js';
 import { createPhoneStorageAdapter } from '../phone/storage-adapter.js';
@@ -10,13 +11,14 @@ export async function render(container, { storyId, returnTo }) {
   const context = createPhoneContextAdapter();
   const media = createPhoneMediaAdapter();
   const storage = createPhoneStorageAdapter({ context });
-  const adapters = { api: createPhoneApiAdapter(), context, media, storage };
   const leave = target => { location.hash = target; };
   let cleanup;
   try {
     const host = storyId && await context.readHost(storyId);
     if (storyId && !host) throw new Error('找不到宿主故事');
     const spaceId = await storage.warmSpace({ hostStoryId: storyId, signal: controller.signal });
+    const images = createPhoneImageAdapter({ storage, media, spaceId, signal: controller.signal });
+    const adapters = { api: createPhoneApiAdapter({ images }), context, media, storage };
     cleanup = renderPhoneShell(container, { adapters, spaceId, title: host?.title || '自由空间',
       returnToMoyu: () => leave(returnTo || (storyId ? '#/play/' + encodeURIComponent(storyId) : '#/')),
       signal: controller.signal });

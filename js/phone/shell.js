@@ -1,6 +1,7 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
 import { renderPhoneConnectionSettings } from './connection-settings.js';
+import { renderImageSettings } from './image-settings.js';
 import { renderMediaSettings } from './media-settings.js';
 import { mountWechat } from './wechat.js';
 
@@ -87,6 +88,7 @@ export function renderPhoneShell(container, { adapters, spaceId, title, returnTo
     try {
       await renderPhoneConnectionSettings(body, { api: adapters.api, storage, spaceId, signal: life });
       await renderMediaSettings(body, { media, storage, spaceId, signal: life, onWallpaper: refreshWallpaper });
+      if (adapters.api.images) await renderImageSettings(body, { images: adapters.api.images, storage, spaceId, signal: life });
     }
     catch (error) { if (!life.aborted) body.textContent = error.message; }
   }

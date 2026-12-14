@@ -61,7 +61,10 @@ function postView(post, env) {
       el('strong', { class: 'moment-author' }, name(post.author)),
       post.text && el('div', { class: 'moment-text' }, post.text),
       post.media.length > 0 && el('div', { class: 'moment-images ' + (post.media.length === 1 ? 'single' : 'grid') },
-        ...post.media.slice(0, 9).map(item => messageMedia(item, { media: adapters.media, signal }))),
+        ...post.media.slice(0, 9).map((item, index) => messageMedia(item, {
+          media: adapters.media, signal, images: adapters.api.images,
+          ref: { kind: 'post', spaceId: post.spaceId, id: post.id, platform: post.platform, createdAt: post.createdAt, index },
+        }))),
       post.location && el('div', { class: 'moments-location' }, post.location),
       el('div', { class: 'moment-footer' }, el('time', { class: 'moment-time' }, formatTime(post.createdAt, { date: true })),
         post.visibility !== 'all' && el('span', { class: 'moment-time' }, post.visibility === 'private' ? '仅自己可见' : '部分可见'),

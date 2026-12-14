@@ -65,8 +65,9 @@ async function requireConnection(request) {
   return result;
 }
 
-export function createPhoneApiAdapter() {
+export function createPhoneApiAdapter({ images } = {}) {
   const adapter = {
+    images,
     async listConnections() {
       return (await getConnections()).filter(usable).map(describe);
     },

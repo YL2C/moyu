@@ -9,7 +9,10 @@ const cardTypes = { packet: '红包', transfer: '转账', voice: '语音' };
 function messageBody(row, env) {
   const label = cardTypes[row.type];
   if (row.type === 'image') return el('div', { class: 'wechat-photo-message' },
-    ...row.media.map(item => messageMedia(item, { media: env.adapters.media, signal: env.signal })),
+    ...row.media.map((item, index) => messageMedia(item, {
+      media: env.adapters.media, signal: env.signal, images: env.adapters.api.images,
+      ref: { kind: 'message', spaceId: row.spaceId, threadId: row.threadId, id: row.id, createdAt: row.createdAt, index },
+    })),
     row.text && el('div', { class: 'message-text' }, row.text));
   if (row.type === 'voice') return el('details', { class: 'message-voice' },
     el('summary', { style: { minWidth: Math.min(170, 65 + (row.durationSeconds || 0) * 3) + 'px' } },

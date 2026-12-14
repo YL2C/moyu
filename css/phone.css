@@ -184,3 +184,11 @@
   background: #334353;
 }
 .moyu-phone-root .moyu-phone-home[hidden] { display: none; }
+
+.moyu-phone-root .phone-image-settings { display: grid; gap: 10px; padding-top: 8px; border-top: 1px solid #d7e0e8; }
+.moyu-phone-root .phone-image-settings h2 { font-size: 1rem; margin: 3px 0; }
+.moyu-phone-root .phone-image-settings .phone-image-auto { display: flex; align-items: center; }
+.moyu-phone-root .phone-image-settings .phone-image-auto input { min-height: 1em; accent-color: #16774a; }
+.moyu-phone-root .phone-image-settings fieldset { display: grid; gap: 6px; margin: 8px 0; padding: 8px; border: 1px solid #d7e0e8; }
+.moyu-phone-root .phone-image-settings textarea { resize: vertical; max-width: 100%; padding: 6px; font: inherit; font-size: 16px; }
+.moyu-phone-root .phone-image-settings-note { margin: 0; color: #505d67; font-size: .85em; }

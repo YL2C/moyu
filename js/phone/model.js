@@ -8,6 +8,25 @@ export const PHONE_META = PHONE_PREFIX + 'meta';
 export const isPhoneKey = key => typeof key === 'string' && key.startsWith(PHONE_PREFIX);
 export const isPhoneTaskKey = key => typeof key === 'string' && key.startsWith('background.phone.');
 export const assetPattern = /^[a-f0-9]{48}$/;
+export const phoneImageApps = Object.freeze(['wechat', 'moments', 'weibo', 'rednote']);
+export const phoneImageRatios = Object.freeze(['1:1', '3:4', '4:3', '9:16', '16:9']);
+export const phoneImageErrors = Object.freeze({
+  cancelled: '已停止等待，供应商仍可能计费',
+  interrupted: '上次生成被中断',
+  media_not_configured: '请先在手机设置配置 Phone 媒体服务',
+  provider_not_configured: '请先在手机设置配置生图供应商和 API Key',
+  unsupported_aspect_ratio: '当前模型不支持这个比例，请选择其他比例',
+  unsupported_reference_images: '当前生图模型未启用参考图',
+  invalid_image_prompt: '图片描述或风格预设无效',
+  invalid_image_response: '生图服务没有返回有效图片',
+  image_provider_network: '无法连接生图服务，请检查网络和跨域权限',
+  image_provider_timeout: '等待生图服务响应超时',
+  image_provider_http: '生图服务请求失败，请检查配置或稍后重试',
+  media_transfer_failed: '图片已生成，转存到 Phone 媒体服务失败',
+  generation_failed: '生图未完成，请重试',
+});
+export const isPhoneImageSlot = item => item?.type === 'image' && !!item.description?.trim();
+
 const id = value => {
   if (typeof value !== 'string' || !value || value.length > 256) throw new Error('Phone 编号无效');
   return value;
@@ -66,10 +85,26 @@ function binding(value) {
     sourceCutoffTurn: time(sourceCutoffTurn), sourceCutoffCreatedAt: nullable(sourceCutoffCreatedAt, time),
     snapshotRef: nullable(snapshotRef, id), mappings: names(mappings) };
 }
-function media({ type, description, ratio, assetId, generationStatus }) {
+function media({ type, description, ratio, assetId, generationStatus, generationAttemptId, generationStartedAt, generationError, generationAspectRatio }) {
   if (ratio != null && (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio <= 0)) throw new Error('Phone 图片比例无效');
-  return { type: text(type, 64), description: text(description ?? ''), ratio: ratio ?? null,
+  const item = { type: text(type, 64), description: text(description ?? ''), ratio: ratio ?? null,
     assetId: nullable(assetId, asset), generationStatus: nullable(generationStatus, status => text(status, 64)) };
+  if (item.type !== 'image') return item;
+  if (item.assetId) item.generationStatus = 'ready';
+  else if (isPhoneImageSlot(item) && !['idle', 'generating', 'error'].includes(item.generationStatus)) item.generationStatus = 'idle';
+  const attempt = nullable(generationAttemptId, id);
+  const started = nullable(generationStartedAt, time);
+  if (attempt && started !== null) {
+    item.generationAttemptId = attempt;
+    item.generationStartedAt = started;
+    if (phoneImageRatios.includes(generationAspectRatio)) item.generationAspectRatio = generationAspectRatio;
+  } else if (item.generationStatus === 'generating') {
+    item.generationStatus = 'error';
+    generationError = 'interrupted';
+  }
+  if (item.generationStatus === 'error') item.generationError = Object.hasOwn(phoneImageErrors, generationError)
+    ? generationError : 'generation_failed';
+  return item;
 }
 const mediaList = value => array(value ?? [], media, 20);
 function comment({ id: commentId, author, text: body, createdAt, replyToId }) {
@@ -94,6 +129,14 @@ export function normalizePhoneConnection(value) {
   throw new Error('Phone 线路策略无效');
 }
 
+function imageStyles(styles) {
+  const source = object(styles);
+  return Object.fromEntries(phoneImageApps.filter(app => Object.hasOwn(source, app)).map(app => {
+    const { prefix, suffix } = object(source[app]);
+    return [app, { prefix: text(prefix ?? '', 1500), suffix: text(suffix ?? '', 1500) }];
+  }));
+}
+
 export function normalizePhoneRecord(kind, value) {
   object(value);
   if (value.schemaVersion !== 1) throw new Error('不支持此 Phone 数据版本');
@@ -103,7 +146,9 @@ export function normalizePhoneRecord(kind, value) {
     return { ...common, hostStoryId: nullable(value.hostStoryId, id), phoneIdentityId: id(value.phoneIdentityId),
       wallpaperAssetId: nullable(value.wallpaperAssetId, asset), apiConnection: normalizePhoneConnection(value.apiConnection),
       timelineMode: oneOf(value.timelineMode ?? 'story', ['story', 'realtime']),
-      prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }) },
+      prefs: { ...(typeof prefs.showStatusBar === 'boolean' && { showStatusBar: prefs.showStatusBar }),
+        ...(typeof prefs.imageAuto === 'boolean' && { imageAuto: prefs.imageAuto }),
+        ...(prefs.imageStyles !== undefined && { imageStyles: imageStyles(prefs.imageStyles) }) },
       createdAt: time(value.createdAt), updatedAt: time(value.updatedAt) };
   }
   const spaceId = id(value.spaceId);

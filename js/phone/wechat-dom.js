@@ -1,5 +1,6 @@
 import { el } from '../util.js';
 import { phoneIcon } from './icons.js';
+import { renderPhoneImageCard } from './image-card.js';
 import { previewMessage, syncSelection } from './wechat-service.js';
 
 export const byId = rows => new Map(rows.map(row => [row.id, row]));
@@ -55,8 +56,9 @@ export function threadAvatar(thread, contacts, style, env) {
     ...thread.memberIds.slice(0, 4).map(id => avatar(contacts.get(id), 'wechat-group-tile', env)));
 }
 export function messageMedia(item, env) {
-  const body = el('div', { class: 'moment-img-placeholder' }, item.description || '图片');
-  showImage(body, item.assetId, { ...env, description: item.description || '图片' });
+  const body = el('div', { class: 'moment-img-placeholder' });
+  renderPhoneImageCard(body, item, { ...env, renderImage: (assetId, signal) =>
+    showImage(body, assetId, { media: env.media, signal, description: item.description || '图片' }) });
   return body;
 }
 export async function persistWithImages(files, { media, signal }, persist) {

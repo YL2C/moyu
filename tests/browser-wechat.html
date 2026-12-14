@@ -294,7 +294,7 @@ try {
   await page('moments');
   await text('角色的新动态');
   await finish();
-  check(find('.moment-img-placeholder')?.textContent === '夕阳', '角色能发动态并携带 AI 图片占位');
+  check(find('.phone-image-description')?.textContent === '夕阳', '角色能发动态并携带 AI 图片占位');
   await click('动态操作', find('.moment-item'));
   await click('同步', find('.moment-item'));
   await page('sync');

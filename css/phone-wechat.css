@@ -1177,3 +1177,26 @@
   justify-content: start;
   gap: 8px;
 }
+
+.moyu-phone-root .phone-image-card:not([data-image-state="ready"]) {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 5px;
+  padding: 8px 5px;
+  aspect-ratio: auto;
+  min-height: 106px;
+}
+.moyu-phone-root .phone-image-description { overflow-wrap: anywhere; white-space: pre-wrap; }
+.moyu-phone-root .phone-image-feedback:empty { display: none; }
+.moyu-phone-root .phone-image-feedback { color: #463b32; font-size: 11px; }
+.moyu-phone-root .phone-image-controls { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
+.moyu-phone-root .wechat-app .phone-image-controls select { padding: 4px; }
+.moyu-phone-root .wechat-app .phone-image-action {
+  min-height: 30px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: #fff;
+  color: #205949;
+  font-size: 12px;
+}

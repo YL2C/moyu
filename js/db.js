@@ -10,6 +10,7 @@ import { isPhoneKey, isPhoneTaskKey, PHONE_PREFIX } from './phone/model.js';
 
 const DB_VER = 3;
 const PHONE_MEDIA_CONFIG = 'phoneMediaConfig';
+const PHONE_IMAGE_CONFIG = 'phoneImageConfig';
 export const CHAT_ORGANIZE_JOB = 'local.chatOrganizeJob';
 export const SCHEMA = 1; // 存档格式版本，以后升级格式时据此迁移
 
@@ -708,4 +709,10 @@ export const phoneMediaLocal = {
   get: () => run(BACKUP_META, 'readonly', store => store.get(PHONE_MEDIA_CONFIG)),
   put: value => run(BACKUP_META, 'readwrite', store => value == null
     ? store.delete(PHONE_MEDIA_CONFIG) : store.put(value, PHONE_MEDIA_CONFIG)),
+};
+
+export const phoneImageLocal = {
+  get: () => run(BACKUP_META, 'readonly', store => store.get(PHONE_IMAGE_CONFIG)),
+  put: value => run(BACKUP_META, 'readwrite', store => value == null
+    ? store.delete(PHONE_IMAGE_CONFIG) : store.put(value, PHONE_IMAGE_CONFIG)),
 };

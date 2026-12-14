@@ -5,7 +5,7 @@ const json = text => {
   try { return JSON.parse(source); } catch { throw new Error('模型回复格式不正确，可以重试'); }
 };
 const clipped = (value, length = 1200) => typeof value === 'string' ? value.trim().slice(0, length) : '';
-const mediaHint = description => ({ type: 'image', description, assetId: null, generationStatus: 'placeholder' });
+const mediaHint = description => ({ type: 'image', description, assetId: null, generationStatus: 'idle' });
 export const previewMessage = message => message?.text || ({
   image: '[图片]', voice: '[语音]', packet: '[红包]', transfer: '[转账]',
 }[message?.type] || '暂无消息');
