@@ -5,6 +5,7 @@ import { db } from '../js/db.js';
 import { captureVaultRecords, restoreVaultRecords } from '../js/vault-data.js';
 import { createPhoneContextAdapter } from '../js/phone/context-adapter.js';
 import { createPhoneStorageAdapter } from '../js/phone/storage-adapter.js';
+import { createPhoneApiAdapter } from '../js/phone/api-adapter.js';
 import { generatedJSON } from '../js/phone/generated-json.js';
 import { communityRefreshJob, observeCommunityRefresh, parseCommunityBatch, refreshCommunity, startCommunityRefresh } from '../js/phone/community-service.js';
 import { communityRefreshCount, communityRefreshDefaults } from '../js/phone/model.js';
@@ -64,6 +65,91 @@ test('JSON 容错处理围栏与解释，非法核心结构不能从子对象挽
   assert.equal(parsed.posts[2].actor.verified, false);
   example.posts[1].comments[0].author = 'unknown';
   assert.throws(() => parseCommunityBatch(JSON.stringify(example), { platform, roleIds: roles, batchId: 'local' }), /作者编号/);
+});
+
+test('五帖八热搜二十热评，通过真实 Phone 请求链区分完整、限长、断流和异常结束', async t => {
+  const { storage, space, roles, context } = await fixture(t, 'community-output-pressure');
+  const connectionId = 'community-pressure-fixture';
+  await db.put('connections', { id: connectionId, format: 'openai', stream: true, model: 'fixture',
+    apiKey: 'test-only', baseUrl: 'https://pressure.fixture/v1' });
+  await db.updateStory(space.hostStoryId, story => ({ ...story, connectionId }));
+  await storage.updateSpace(space.id, { prefs: { communityRefreshCounts: { weibo: 5 } } });
+  const result = batch('weibo', roles, '', 5);
+  result.hot.push(...['停靠变更', '海边集市', '今日放映'].map(topic => ({ title: topic, topic })));
+  result.hot.forEach((row, i) => { row.title = '潮'.repeat(31) + i; });
+  for (const row of result.posts) {
+    row.text = '灯'.repeat(155) + ' } ]"';
+    row.images = Array.from({ length: 2 }, () => ({ description: '景'.repeat(80), ratio: '3:4' }));
+    row.comments = Array.from({ length: 4 }, (_, i) => ({ text: '评'.repeat(60),
+      actor: { nickname: '客'.repeat(23) + i, title: '本'.repeat(24), avatar: '像'.repeat(40) } }));
+  }
+  const complete = JSON.stringify(result);
+  const partial = complete.slice(0, 4647);
+  assert.ok(complete.length > 5000);
+  assert.equal(partial.length, 4647);
+  let reply, calls = 0;
+  const limit = 8000;
+  const reportedTokens = 7900;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls++;
+    assert.equal(String(url), 'https://pressure.fixture/v1/chat/completions');
+    const request = JSON.parse(options.body);
+    assert.equal(request.max_tokens, limit);
+    assert.match(request.messages[0].content, /恰好有 5 条/);
+    assert.match(request.messages[0].content, /评论建议 10–60 字/);
+    const { text, finish, sse, broken } = reply;
+    const usage = { prompt_tokens: 150, completion_tokens: reportedTokens };
+    if (!sse) return Response.json({ choices: [{ message: { content: text }, finish_reason: finish }], usage });
+    const encoder = new TextEncoder();
+    const chunks = [text.slice(0, 2300), text.slice(2300)].map((content, i) => encoder.encode(
+      'data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason: i ? finish : null }],
+        ...(i && finish && { usage }) }) + '\n\n'));
+    return new Response(new ReadableStream({ pull(controller) {
+      if (chunks.length) controller.enqueue(chunks.shift());
+      else if (broken) controller.error(new Error('模拟连接中途丢失'));
+      else controller.close();
+    } }), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const run = () => refreshCommunity({ adapters: { storage, context, api: createPhoneApiAdapter() },
+    space, platform: 'weibo', signal: noAbort() });
+  for (const response of [{ text: complete }, { text: complete, sse: true },
+    { text: fence + 'json\n' + complete + '\n' + fence }, { text: '按你的要求：' + complete + '\n请查收' }]) {
+    reply = { ...response, finish: 'stop' };
+    const batch = await run();
+    assert.equal(batch.hot.length, 8);
+    assert.equal(batch.posts.length, 5);
+    assert.equal(batch.posts.reduce((sum, post) => sum + post.comments.length, 0), 20);
+  }
+  const retained = (await storage.list('post', { spaceId: space.id })).items;
+  const board = (await storage.readSpace(space.id)).weiboHot;
+  for (const [response, code, message, reason] of [
+    [{ text: partial, finish: 'stop' }, 'phone_format', /JSON 内容未完整返回/, 'stop'],
+    [{ text: partial, finish: 'length' }, 'phone_output_limit', /内容生成过长，返回被截断/, 'length'],
+    [{ text: partial, finish: 'max_tokens', sse: true }, 'phone_output_limit', /内容生成过长，返回被截断/, 'max_tokens'],
+    [{ text: partial, sse: true }, 'phone_stream_interrupted', /返回中途断开/, null],
+    [{ text: partial, sse: true, broken: true }, 'phone_stream_interrupted', /返回中途断开/, null],
+    [{ text: complete, finish: 'content_filter' }, 'phone_provider_finish', /异常状态结束/, 'content_filter'],
+  ]) {
+    const before = calls;
+    reply = response;
+    await assert.rejects(run(), error => {
+      assert.equal(error.code, code);
+      assert.match(error.message, message);
+      assert.equal(error.completion.reason, reason);
+      assert.equal(error.completion.textChars, response.text.length);
+      assert.equal(error.completion.maxTokens, limit);
+      assert.equal(error.completion.outputTokens, response.finish ? reportedTokens : null);
+      return true;
+    });
+    assert.equal(calls, before + 1);
+    assert.deepEqual((await storage.list('post', { spaceId: space.id })).items, retained);
+    assert.deepEqual((await storage.readSpace(space.id)).weiboHot, board);
+  }
+  result.posts[0].text = '长'.repeat(161);
+  reply = { text: JSON.stringify(result), finish: 'stop' };
+  await assert.rejects(run(), /正文超过 160 字/);
+  assert.equal(calls, 11);
+  console.log('社区压力样本：完整 ' + complete.length + ' 字符，截断 ' + partial.length + ' 字符');
 });
 
 test('热搜与旧双井号帖子统一匹配，批次须为每帖标注热搜并覆盖前三', () => {
@@ -149,6 +235,7 @@ test('三端分别只发一次请求，作者快照、热搜、图槽、互评�
       calls++;
       assert.ok(id);
       assert.equal(options.singleRequest, true);
+      assert.equal(request.maxTokens, { weibo: 8000, rednote: 8500, moments: 5500 }[platform]);
       const prompt = JSON.parse(request.messages[0].content);
       assert.equal(prompt.world, world);
       assert.equal(prompt.platform, platform);

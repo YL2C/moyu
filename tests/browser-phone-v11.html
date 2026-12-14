@@ -50,7 +50,7 @@ try {
   const find = selector => d.querySelector(selector);
   const status = () => find('.phone-feedback:not([hidden])');
   const calls = { weibo: 0, rednote: 0, moments: 0, role: 0, images: 0 };
-  let deferred = null, breakRednote = true, breakRole = true, breakTopic = false;
+  let deferred = null, breakRednote = true, breakRole = true, breakTopic = '';
   const pauseRefresh = platform => {
     const started = Promise.withResolvers();
     const reply = Promise.withResolvers();
@@ -87,7 +87,7 @@ try {
     }
     const body = JSON.parse(init.body);
     const prompt = JSON.parse(body.messages.at(-1).content);
-    let reply;
+    let reply, finishReason = 'stop';
     if (prompt.action) {
       calls.role++;
       reply = breakRole ? '{"posts":[找不到 JSON]' : '下面是草稿：' + fence + 'json\n' +
@@ -104,10 +104,12 @@ try {
           existingPosts: prompt.existingPosts, identity: prompt.identity, world: prompt.world });
         await reply.promise;
       }
-      reply = (platform === 'rednote' && breakRednote || prompt.topic && breakTopic) ? '提供坏内容 {"posts":[{"text":"局部内容"}]'
-        : '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size, prompt.topic)) + '\n' + fence + '请查收';
+      if (platform === 'rednote' && breakRednote || prompt.topic && breakTopic) {
+        finishReason = breakTopic === 'length' && prompt.topic ? 'length' : 'stop';
+        reply = '提供坏内容 {"posts":[{"text":"局部内容"}]';
+      } else reply = '下面是完整结果：' + fence + 'json\n' + JSON.stringify(makeBatch(platform, number, size, prompt.topic)) + '\n' + fence + '请查收';
     }
-    return Response.json({ choices: [{ message: { content: reply }, finish_reason: 'stop' }] });
+    return Response.json({ choices: [{ message: { content: reply }, finish_reason: finishReason }] });
   };
   async function click(label, scope = d) {
     (await until(() => [...scope.querySelectorAll('button')].find(node => !node.disabled && !node.closest('[hidden]') &&
@@ -281,17 +283,22 @@ try {
   await page('topic');
   check(!find('.weibo-topic-page .weibo-post') && refill()?.textContent === '围绕该热搜再刷一波' && calls.weibo === 4,
     '暂无帖子的话题提供就地刷新入口');
-  breakTopic = true;
+  breakTopic = 'invalid';
   await click('围绕该热搜再刷一波');
   await until(() => status()?.textContent.includes('模型返回格式异常') && refill() && !refill().disabled, '补刷失败恢复按钮');
   check(refill().textContent === '围绕该热搜再刷一波' && !find('.weibo-topic-page .weibo-post'), '补刷失败可重试且没有部分写入');
-  breakTopic = false;
+  breakTopic = 'length';
+  await click('围绕该热搜再刷一波');
+  await until(() => status()?.textContent.includes('本次社区内容生成过长，返回被截断') && refill() && !refill().disabled, '输出预算截断提示');
+  check(calls.weibo === 6 && !find('.weibo-topic-page .weibo-post') && status().textContent.includes('结束 length') &&
+    status().textContent.includes('上限 10000 token') && !status().textContent.includes('模型返回格式异常'), 'length 明确报限长，解锁按钮且无重试或部分写入');
+  breakTopic = '';
   await click('围绕该热搜再刷一波');
   await until(() => find('.weibo-topic-page .weibo-post[data-new-content]'), '空话题生成新帖');
   await until(() => !field('刷新').disabled, '空话题刷新完成');
   pull(find('.phone-social-content'));
   await until(async () => (await posts('weibo')).filter(post => post.text.includes('讨论 本地天气')).length === 12, '话题页下拉落盘');
-  check(calls.weibo === 7, '空态入口及下拉刷新分别单次生成当前话题帖子');
+  check(calls.weibo === 8, '空态入口及下拉刷新分别单次生成当前话题帖子');
 
   await home();
   await click('小红书');

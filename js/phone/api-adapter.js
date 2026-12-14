@@ -24,6 +24,15 @@ function usable(connection) {
 
 const describe = connection => ({ id: connection.id, label: connLabel(connection), model: connection.model });
 
+const finishReasons = new Set(['stop', 'end_turn', 'stop_sequence', 'completed', 'length', 'max_tokens',
+  'max_output_tokens', 'max_completion_tokens', 'content_filter', 'safety', 'blocked', 'prohibited_content',
+  'recitation', 'refusal', 'tool_calls', 'function_call', 'pause_turn', 'error', 'other']);
+function safeFinishReason(reason) {
+  if (typeof reason !== 'string' || !reason.trim()) return null;
+  const code = reason.trim().toLowerCase();
+  return finishReasons.has(code) ? code : 'unknown';
+}
+
 async function selectConnection({ spaceId, threadId }) {
   const [space, thread, connections, defaultId] = await Promise.all([
     spaceId ? db.kvGet(identityKey(spaceId)) : null,
@@ -78,16 +87,38 @@ export function createPhoneApiAdapter({ images } = {}) {
       const { connection, ...resolution } = result;
       return { ...resolution, connection: connection ? describe(connection) : null };
     },
-    async streamText(request, { signal, onText, onProgress, singleRequest = false } = {}) {
+    async streamText(request, { signal, onText, onProgress, singleRequest = false, reportCompletion = false } = {}) {
       const { connection: conn, hostStoryId } = await requireConnection(request);
       const { system, messages, maxTokens, requestId } = request;
-      const result = await streamWithRetry(conn, { system, messages, maxTokens, signal, onText, onProgress, direct: !singleRequest },
-        { requestKind: '手机', storyId: hostStoryId ?? '', ...(singleRequest && { retries: 0, allowCompatibilityRetry: false }) });
+      let sse = false, endMarker = false, eventReason;
+      function completion(result, error) {
+        const providerUsage = result?.usage ?? error?.usage;
+        const count = providerUsage?.completion_tokens ?? providerUsage?.output_tokens ?? providerUsage?.candidatesTokenCount;
+        const detail = typeof error?.detail === 'string' && ['empty', 'blocked', 'refusal'].includes(error.kind)
+          ? /^结束原因：([\w-]{1,48})$/.exec(error.detail)?.[1] : null;
+        return { sse, endMarker, reason: safeFinishReason(result?.finish ?? eventReason ?? detail),
+          truncated: result?.truncated === true, flagged: result?.flagged === true,
+          textChars: (result?.text ?? error?.partial ?? '').length, maxTokens,
+          outputTokens: Number.isSafeInteger(count) && count >= 0 ? count : null };
+      }
+      let result;
+      try {
+        result = await streamWithRetry(conn, { system, messages, maxTokens, signal, onText, onProgress, direct: !singleRequest,
+          ...(reportCompletion && { retainErrorUsage: true, onStreamEvent(event) {
+            sse = true;
+            if (event === null || event?.type === 'message_stop') endMarker = true;
+            eventReason = event?.choices?.[0]?.finish_reason ?? event?.delta?.stop_reason ??
+              event?.candidates?.[0]?.finishReason ?? eventReason;
+          } }) }, { requestKind: '手机', storyId: hostStoryId ?? '', ...(singleRequest && { retries: 0, allowCompatibilityRetry: false }) });
+      } catch (error) {
+        if (reportCompletion) error.completion = completion(null, error);
+        throw error;
+      }
       const usage = normalizeUsage(result.usage, { outChars: result.text.length,
         inChars: (system?.length || 0) + messages.reduce((n, row) => n + row.content.length, 0) });
       const cost = computeCost(usage, result.route || conn);
       await recordUsage({ kind: '手机', storyId: hostStoryId ?? '', model: conn.model, usage, cost, requestId });
-      return { text: result.text, usage, cost };
+      return { text: result.text, usage, cost, ...(reportCompletion && { completion: completion(result) }) };
     },
     async startTextTask(key, request) {
       const { connection: conn, hostStoryId } = await requireConnection(request);
@@ -95,8 +126,8 @@ export function createPhoneApiAdapter({ images } = {}) {
       const { system, messages, maxTokens } = request;
       return startTask(phoneTaskKey(key), { conn, system, messages, maxTokens, kind: '手机', storyId: hostStoryId ?? '' });
     },
-    async generateText(key, request, { signal, resume = false, singleRequest = false } = {}) {
-      if (singleRequest) return adapter.streamText(request, { signal, singleRequest });
+    async generateText(key, request, { signal, resume = false, singleRequest = false, reportCompletion = false } = {}) {
+      if (singleRequest) return adapter.streamText(request, { signal, singleRequest, reportCompletion });
       const existing = await getTask(phoneTaskKey(key));
       if (resume || ['done', 'pending', 'running'].includes(existing?.state)) {
         signal?.throwIfAborted();

@@ -13,6 +13,16 @@ function errorMessage(error, aborted) {
   return message;
 }
 
+function communityErrorMessage(error) {
+  const message = errorMessage(error);
+  const completion = error?.completion;
+  if (!completion) return message;
+  const { reason, sse, endMarker, textChars, outputTokens, maxTokens } = completion;
+  const finish = reason ?? (endMarker ? '收到结束标记' : sse ? '未收到流结束' : '未报告');
+  return message + '（结束 ' + finish + ' · 正文 ' + textChars + ' 字符 · ' +
+    (outputTokens === null ? '上游未报输出用量 · 上限 ' + maxTokens : '输出 ' + outputTokens + ' / ' + maxTokens) + ' token）';
+}
+
 export function createPhoneActions(root, life, className) {
   const text = el('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const close = el('button', { type: 'button', class: 'phone-feedback-close', 'aria-label': '关闭提示', hidden: true,
@@ -117,7 +127,7 @@ export function createCommunityRefreshControls(root, life, className, {
     clear();
     if (!isList()) return;
     if (!pending) {
-      notice = error ? { text: errorMessage(error), error: true }
+      notice = error ? { text: communityErrorMessage(error), error: true }
         : { text: '已刷新 ' + batch.posts.length + ' 条' + unit };
       if (!error) timer = setTimeout(clear, 2500);
     }
