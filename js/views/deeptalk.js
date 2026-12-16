@@ -1,7 +1,9 @@
 import { webSourceUrl } from '../deeptalk-web-search.js';
 import { el, sheet, toast, menu, autoGrow } from '../util.js';
 import { connLabel, getCurrentStory, go } from '../state.js';
-import { supportsReasoningEffort } from '../api.js';
+import { supportsReasoningEffort, supportsVisionInput } from '../api.js';
+import { createPhoneMediaAdapter } from '../phone/media-adapter.js';
+import { MAX_VISION_IMAGES, VISION_LINE_REQUIRED, visionThumbnail } from '../deeptalk-images.js';
 import { fmtMoney, fmtTokens } from '../cost.js';
 import { deepTalkSettings, deepTalkConnections, selectedReply, readDeepTalkThread, saveDeepTalkSettings, generateDeepTalk,
   chooseDeepTalkReply, rememberDeepTalkTurn, setTurnExcluded, stopPendingDeepTalk, deepTalkRequestPreview,
@@ -92,6 +94,12 @@ export async function render(root) {
   let refreshSpend = null;
   const carry = new Map();
   const idleListeners = new Set();
+  const media = createPhoneMediaAdapter();
+  const picks = [];
+  let draftRevision = 0;
+  let previewTask;
+  let historyImages;
+  let imageViewer;
 
   const status = el('p', { class: 'deeptalk-status', role: 'status', hidden: true });
   const organizeNote = el('span', { role: 'status' });
@@ -108,14 +116,61 @@ export async function render(root) {
   const viewport = el('div', { class: 'deeptalk-scroll' }, feed);
   const earlier = button('更早的消息', () => void older());
   const draft = el('textarea', { rows: '1', maxlength: MAX_USER_CHARS, placeholder: '说点什么…', 'aria-label': '日常聊天输入' });
+  const imageInput = el('input', { type: 'file', accept: 'image/*,.heic,.heif', multiple: true, hidden: true });
+  const addImage = button('+', () => imageInput.click(), { 'aria-label': '添加图片' });
+  const previews = el('div', { class: 'deeptalk-image-strip', hidden: true });
   const send = button('发送', () => void run(), { class: 'btn primary deeptalk-send' });
   const deepen = button('本条深入想想', () => { oneShot = !oneShot; sync(); }, { 'aria-pressed': 'false' });
   const review = button('本轮资料', () => void openPreview());
   const carried = el('div', { class: 'deeptalk-carry', hidden: true });
   const composer = el('div', { class: 'composer deeptalk-composer' },
-    carried,
+    carried, previews,
     el('div', { class: 'deeptalk-composer-tools' }, deepen, review),
-    el('div', { class: 'inrow' }, draft, send));
+    el('div', { class: 'inrow' }, addImage, draft, send));
+
+  function drawPicks() {
+    previews.hidden = !picks.length;
+    previews.replaceChildren(...picks.map((item, index) => el('div', { class: 'deeptalk-image-preview' },
+      item.url ? el('img', { src: item.url, alt: `待发送图片 ${index + 1}` })
+        : item.previewFailed ? '无法预览' : '正在预览…',
+      button('×', () => removePicks([item]), { 'aria-label': `移除图片 ${index + 1}` }))));
+    sync();
+  }
+
+  function removePicks(items) {
+    for (const item of items) {
+      const index = picks.indexOf(item);
+      if (index < 0) continue;
+      picks.splice(index, 1);
+      item.preview?.abort();
+      if (item.url) URL.revokeObjectURL(item.url);
+    }
+    drawPicks();
+  }
+
+  function queuePreview() {
+    if (disposed || running || previewTask) return;
+    const item = picks.find(pick => !pick.preview);
+    if (!item) return;
+    const controller = item.preview = new AbortController();
+    previewTask = visionThumbnail(item.file, controller.signal).then(blob => {
+      if (!controller.signal.aborted) item.url = URL.createObjectURL(blob);
+    }).catch(() => { item.previewFailed = true; }).finally(() => {
+      previewTask = null;
+      if (!disposed) { drawPicks(); queuePreview(); }
+    });
+  }
+
+  imageInput.addEventListener('change', () => {
+    const files = [...imageInput.files];
+    imageInput.value = '';
+    if (!supportsVisionInput(conn()) || disposed) return;
+    const room = MAX_VISION_IMAGES - picks.length;
+    if (files.length > room) toast('一次最多发送 4 张图片。');
+    picks.push(...files.slice(0, room).map(file => ({ file })));
+    drawPicks();
+    queuePreview();
+  });
 
   function showLibrary(initialTab) {
     drawer?.close();
@@ -170,7 +225,11 @@ export async function render(root) {
     effort.disabled = changing;
     addConnection.hidden = !!connections.length;
     send.textContent = running ? '停止' : '发送';
-    send.disabled = !running && (!connection || !draft.value.trim() || changing);
+    addImage.hidden = !supportsVisionInput(connection);
+    if (addImage.hidden) imageInput.remove();
+    else if (imageInput.parentNode !== composer) composer.append(imageInput);
+    addImage.disabled = changing || picks.length >= MAX_VISION_IMAGES;
+    send.disabled = !running && (!connection || (!draft.value.trim() && !picks.length) || changing);
     carried.hidden = !carry.size;
     carried.replaceChildren(...[...carry].map(([key, title]) => button(`${title} · 移除`, () => { carry.delete(key); sync(); })));
     const message = running?.message || lastMessage;
@@ -186,16 +245,40 @@ export async function render(root) {
   }
   models.addEventListener('change', () => { oneShot = false; void selectSetting({ connectionId: models.value }); });
   effort.addEventListener('change', () => { if (conn()) void selectSetting({ efforts: { [conn().id]: effort.value } }); });
-  draft.addEventListener('input', sync);
+  draft.addEventListener('input', () => { draftRevision++; sync(); });
   draft.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.isComposing && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (!running) void run(); }
   });
 
   function renderConversation({ follow = false } = {}) {
     const previous = viewport.scrollTop;
+    historyImages?.abort();
+    historyImages = new AbortController();
     feed.replaceChildren(...(start > 0 ? [el('div', { class: 'deeptalk-earlier' }, earlier)] : []),
       ...(turns.length ? turns.map(turnCard) : [empty]));
     if (follow) scrollBottom(); else viewport.scrollTop = previous;
+  }
+
+  function displayImage(container, assetId, signal, onOpen) {
+    const fallback = () => { container.textContent = '图片暂不可用'; };
+    void media.acquireImage(assetId, { signal }).then(({ url, release }) => {
+      if (signal.aborted) { release(); return; }
+      signal.addEventListener('abort', release, { once: true });
+      const img = el('img', { src: url, alt: '聊天图片', decoding: 'async',
+        loading: onOpen ? 'lazy' : 'eager', onerror: fallback });
+      container.replaceChildren(onOpen ? button(img, onOpen, {
+        class: 'deeptalk-image-button', 'aria-label': '查看大图',
+      }) : img);
+    }).catch(() => { if (!signal.aborted) fallback(); });
+  }
+
+  function openImage(assetId) {
+    imageViewer?.close();
+    const controller = new AbortController();
+    imageViewer = sheet({ title: '聊天图片', onClose: () => { controller.abort(); imageViewer = null; } });
+    imageViewer.body.classList.add('deeptalk-image-viewer');
+    imageViewer.body.textContent = '正在读取图片…';
+    displayImage(imageViewer.body, assetId, controller.signal);
   }
 
   function turnCard(turn) {
@@ -210,14 +293,20 @@ export async function render(root) {
     const tokens = deepTalkReplyTokens(reply);
     const overBudget = reply?.contextWindow && (reply.contextWindow.overTarget ||
       (reply.usage?.est === false && reply.usage.input > reply.contextWindow.targetTokens));
+    const images = turn.attachments?.length && el('div', { class: 'deeptalk-image-strip' }, turn.attachments.map(({ assetId }) => {
+      const tile = el('div', { class: 'deeptalk-image-tile' }, '正在读取图片…');
+      displayImage(tile, assetId, historyImages.signal, () => openImage(assetId));
+      return tile;
+    }));
     const user = el('div', { class: 'deeptalk-message user' },
-      el('div', { class: 'deeptalk-bubble', text: turn.text }),
+      el('div', { class: 'deeptalk-bubble' }, !(images && turn.attachmentOnly === true) && turn.text, images),
       el('div', { class: 'deeptalk-message-tools' }, el('span', {}, time), button('⋯', () => void turnMenu(turn), { 'aria-label': '你的消息操作' })));
     const output = el('div', { class: 'deeptalk-bubble', 'data-chat-reply': turn.id, text: shown || (active ? '正在等回复…' : '') });
     const error = !active && (reply?.error || (reply?.status === 'running' ? '上次生成中断' : ''));
     const assistant = el('div', { class: 'deeptalk-message assistant' },
       output,
       error && el('div', { class: 'deeptalk-reply-status' }, error),
+      reply?.imageWarning && el('div', { class: 'deeptalk-reply-status' }, reply.imageWarning),
       reply?.contextWindow?.hardLimited && el('div', { class: 'deeptalk-reply-status' }, '已按连接的上下文硬上限减少近期原文。'),
       overBudget && el('div', { class: 'deeptalk-reply-status' }, '本轮输入超出目标预算，可在「本轮资料」核对。'),
       !active && el('div', { class: 'deeptalk-message-tools' },
@@ -226,7 +315,7 @@ export async function render(root) {
         turn.replies.length > 1 && button('上一版', () => void switchReply(turn, position - 1), { disabled: position <= 0 || busy() }),
         turn.replies.length > 1 && el('span', {}, `${position + 1}/${turn.replies.length}`),
         turn.replies.length > 1 && button('下一版', () => void switchReply(turn, position + 1), { disabled: position >= turn.replies.length - 1 || busy() }),
-        last && !reply?.relayJob && button(reply?.status === 'done' ? '重写' : '重试', () => void run(turn.id), { disabled: busy() }),
+        !reply?.relayJob && button(reply?.status === 'done' ? '重写' : '重试', () => void run(turn.id), { disabled: busy() }),
         last && reply?.relayJob && button('接回回复', () => void run(turn.id, true), { disabled: busy() }),
         last && reply?.relayJob && button('停止后台', () => void endPending(turn), { disabled: busy() }),
         shown && button('⋯', () => void turnMenu(turn, reply), { 'aria-label': '回复操作' })));
@@ -531,11 +620,19 @@ export async function render(root) {
     if (running) { running.controller.abort('stop'); return; }
     if (changing) return;
     const text = draft.value.trim();
-    if (!turnId && !text) return;
+    const selected = turnId ? [] : [...picks];
+    const revision = draftRevision;
+    if (!turnId && !text && !selected.length) return;
     if (!resume && turns.some(turn => selectedReply(turn)?.relayJob)) {
       toast('请先接回或停止上一条后台回复'); return;
     }
     if (!resume && !conn()) { toast('先选择日常聊天模型'); return; }
+    const anchor = turnId && turns.find(turn => turn.id === turnId);
+    if (!resume && (selected.length || anchor?.attachments?.length) && !supportsVisionInput(conn())) {
+      lastMessage = VISION_LINE_REQUIRED;
+      sync();
+      return;
+    }
     const controller = new AbortController();
     running = { controller, message: '正在连接…', id: '', text: '' };
     lastMessage = ''; sync();
@@ -545,7 +642,9 @@ export async function render(root) {
     let gapTurnId;
     let pressureStarted = false;
     try {
-      const result = await generateDeepTalk({ text, turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
+      await previewTask;
+      if (controller.signal.aborted) return;
+      const result = await generateDeepTalk({ text, imageFiles: selected.map(item => item.file), turnId, resume, deeper: oneShot, manualKeys: [...carry.keys()], signal: controller.signal,
         onToolPending: pending => {
           running.toolPending = pending;
           if (ownerDocument.visibilityState === 'hidden') stopToolOnLeave();
@@ -556,13 +655,18 @@ export async function render(root) {
             : stage === 'history-expand' ? '正在用相关词补查…' : '正在回忆…';
           sync();
         },
+        onImageWarning: message => { lastMessage = message; toast(message); sync(); },
         onStart: turn => {
           if (afterGap) gapTurnId = turn.id;
+          if (disposed) return;
           replaceTurn(turn); running.id = turn.id; running.text = selectedReply(turn).text;
           running.message = '正在连接…';
-          if (!turnId) { draft.value = ''; draft.dispatchEvent(new Event('input')); }
+          if (!turnId) {
+            removePicks(selected);
+            if (draftRevision === revision) { draft.value = ''; draft.dispatchEvent(new Event('input')); }
+          }
           carry.clear(); oneShot = false;
-          renderConversation({ follow: true }); sync();
+          renderConversation({ follow: !turnId || atBottom() }); sync();
         },
         onText: value => {
           const follow = atBottom();
@@ -588,9 +692,11 @@ export async function render(root) {
       if (!result) return;
       replaceTurn(result);
       completed = selectedReply(result)?.status === 'done';
-    } catch (error) { lastMessage = error.message || '聊天暂时不可用'; }
+    } catch (error) { lastMessage = controller.signal.aborted ? '已停止' : error.message || '聊天暂时不可用'; }
     finally {
-      running = null; sync(); renderConversation({ follow: atBottom() });
+      if (controller.signal.aborted) removePicks(selected);
+      running = null;
+      if (!disposed) { sync(); renderConversation({ follow: atBottom() }); queuePreview(); }
       void refreshSpend?.();
       if (!pressureStarted && (completed || gapTurnId)) void organize({ automatic: true, beforeTurnId: gapTurnId });
       notifyIdle();
@@ -606,14 +712,19 @@ export async function render(root) {
   }
 
   const stopToolOnLeave = () => { if (running?.toolPending) running.controller.abort('leave'); };
+  const releaseDraftImages = () => { stopToolOnLeave(); removePicks([...picks]); };
   updateModels(); renderConversation();
-  ownerDocument.defaultView?.addEventListener('pagehide', stopToolOnLeave);
+  ownerDocument.defaultView?.addEventListener('pagehide', releaseDraftImages);
   ownerDocument.addEventListener('visibilitychange', resumeOrganization);
   const close = () => {
     disposed = true;
     clearTimeout(organizeTimer);
     ownerDocument.removeEventListener('visibilitychange', resumeOrganization);
-    ownerDocument.defaultView?.removeEventListener('pagehide', stopToolOnLeave);
+    ownerDocument.defaultView?.removeEventListener('pagehide', releaseDraftImages);
+    removePicks([...picks]);
+    historyImages?.abort();
+    imageViewer?.close();
+    media.dispose();
     drawer?.close();
   };
   close.mounted = () => { scrollBottom(); resumeOrganization(); };

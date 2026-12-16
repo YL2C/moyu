@@ -86,7 +86,7 @@ export function createPhoneMediaAdapter() {
     for (const [id, entry] of entries) evict(id, entry);
     controller = new AbortController();
   }
-  async function request(path, { signal, method = 'GET', body, json = false }, read = response => response.json()) {
+  async function request(path, { signal, method = 'GET', body, json = false, retry = true }, read = response => response.json()) {
     if (disposed) throw new Error('Phone 页面已关闭');
     const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
     const settings = await phoneMediaLocal.get();
@@ -107,7 +107,7 @@ export function createPhoneMediaAdapter() {
         combined.throwIfAborted();
         const transient = [502, 503, 504].includes(error.status) ||
           ['TypeError', 'NetworkError', 'TimeoutError', 'AbortError'].includes(error.name);
-        if (!transient || method === 'DELETE' || attempt >= retryDelays.length) {
+        if (!retry || !transient || method === 'DELETE' || attempt >= retryDelays.length) {
           if (error.status || !transient) throw error;
           const detail = safeDetail(error.message, settings.token);
           const kind = error.name === 'TimeoutError' ? '媒体服务响应超时' : error.name;
@@ -175,13 +175,16 @@ export function createPhoneMediaAdapter() {
       await phoneMediaLocal.put(settings);
       clear();
     },
-    upload(file, { signal } = {}) {
+    upload(file, { signal, profile } = {}) {
       const body = new FormData();
       body.append('file', file, 'image');
-      return assetResult('/media/assets', { method: 'POST', body, signal });
+      return assetResult(profile === 'vision' ? '/media/assets?profile=vision' : '/media/assets', { method: 'POST', body, signal, retry: profile !== 'vision' });
     },
     importUrl(url, { signal } = {}) {
       return assetResult('/media/import', { method: 'POST', body: JSON.stringify({ url }), json: true, signal });
+    },
+    readImage(assetId, { signal } = {}) {
+      return request('/media/assets/' + validAsset(assetId), { signal }, readImage);
     },
     acquireCachedImage,
     invalidateImage(assetId, url) {

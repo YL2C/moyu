@@ -138,3 +138,29 @@
   .deeptalk-feed { padding-inline: 12px; }
   .deeptalk-bubble { max-width: 96%; }
 }
+
+.deeptalk-image-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 6px;
+}
+.deeptalk-image-strip[hidden] { display: none; }
+.deeptalk-image-preview, .deeptalk-image-tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  inline-size: min(6rem, 24vw);
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 8px;
+  font-size: .75rem;
+}
+.deeptalk-image-strip img, .deeptalk-image-button {
+  inline-size: 100%;
+  block-size: 100%;
+}
+.deeptalk-image-strip img { display: block; object-fit: cover; }
+.deeptalk-image-button { border: 0; padding: 0; background: transparent; cursor: zoom-in; }
+.deeptalk-image-preview .btn { position: absolute; inset-block-start: 2px; inset-inline-end: 2px; }
+.deeptalk-image-viewer img { display: block; max-width: 100%; max-height: 70vh; margin: auto; object-fit: contain; }

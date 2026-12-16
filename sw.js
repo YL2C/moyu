@@ -99,6 +99,7 @@ const OPTIONAL_ASSETS = [
   './server/vertex-policy.mjs', // Shared browser/relay module imported by js/api.js.
   './js/discuss.js',
   './js/deeptalk.js',
+  './js/deeptalk-images.js',
   './js/long-term-memory-data.js',
   './js/long-term-memory.js',
   './js/long-term-memory-recall.js',

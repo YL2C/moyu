@@ -244,3 +244,24 @@ test('远程 768×1024 PNG 实际转成 WebP，重启可读可删，上传大图
     assert.equal(result.height, result.width / 2);
   }
 });
+
+test('Vision 保留原始编码及 1536px，普通上传仍缩至 1024px', async t => {
+  const sharp = createRequire(new URL('../server/package.json', import.meta.url))('sharp');
+  const { call, restart } = await media(t);
+  const image = width => sharp({ create: { width, height: 100, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const jpeg = await image(1536);
+  const upload = (path, bytes) => call(path, { method: 'POST', body: form(bytes, 'image/jpeg') });
+  const vision = '/media/assets?profile=vision';
+  assert.equal((await call(vision, { method: 'OPTIONS' }, false)).headers.get('Access-Control-Allow-Methods'), 'POST, OPTIONS');
+  const uploaded = await upload(vision, jpeg);
+  assert.equal(uploaded.status, 201);
+  const { assetId, width, height, mime } = await uploaded.json();
+  assert.deepEqual([width, height, mime], [1536, 100, 'image/jpeg']);
+  await restart();
+  assert.deepEqual(Buffer.from(await (await call('/media/assets/' + assetId)).arrayBuffer()), jpeg);
+  const regular = await (await upload('/media/assets', jpeg)).json();
+  assert.equal(regular.width, 1024);
+  assert.equal(regular.mime, 'image/webp');
+  assert.equal((await upload(vision, await image(1537))).status, 415);
+  assert.equal((await upload(vision, png)).status, 415);
+});

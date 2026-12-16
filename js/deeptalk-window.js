@@ -1,4 +1,10 @@
 import { stripReasoning } from './reasoning.js';
+import { visionPlaceholder } from './deeptalk-images.js';
+
+function historyUserText(turn) {
+  return turn.attachments?.length && turn.attachmentOnly !== true
+    ? turn.text + '\n' + visionPlaceholder(turn.attachments.length) : turn.text;
+}
 
 export const DEFAULT_CHAT_INPUT_BUDGET = 20_000;
 export const DEFAULT_CHAT_MIN_ROUNDS = 10;
@@ -46,7 +52,7 @@ export function chatInputCalibration(history, connection, format) {
   const ratios = [];
   for (const turn of history.slice().reverse()) {
     for (const reply of (turn.replies || []).slice().reverse()) {
-      if (reply.webSearch) continue;
+      if (reply.webSearch || reply.visionUsed) continue;
       const base = reply.contextWindow?.baseInputTokens;
       const actual = Object.hasOwn(reply.contextWindow || {}, 'actualInputTokens')
         ? reply.contextWindow.actualInputTokens : reply.memorySearch ? null : reply.usage?.input;
@@ -91,7 +97,7 @@ export function withChatWindow(context, turns, {
   let historyBase = 0;
   let hardLimited = estimate(fixed) > hardBudget;
   for (const row of (idleReduced ? recent.slice(-floor) : recent).reverse()) {
-    const tokens = textTokens(row.turn.text) + textTokens(row.reply) + 8;
+    const tokens = textTokens(historyUserText(row.turn)) + textTokens(row.reply) + 8;
     const input = estimate(fixed + historyBase + tokens);
     if (selected.length >= floor && input + reserve > workingBudget) break;
     if (input > hardBudget) { hardLimited = true; break; }
@@ -106,7 +112,8 @@ export function withChatWindow(context, turns, {
   const organizeBefore = pressure ? floorStart?.id : outside > 0 ? selected[0]?.turn.id : undefined;
   return {
     ...context,
-    messages: [...selected.flatMap(({ turn, reply }) => [{ role: 'user', content: turn.text }, { role: 'assistant', content: reply }]), current],
+    messages: [...selected.flatMap(({ turn, reply }) => [{ role: 'user', content: historyUserText(turn) }, { role: 'assistant', content: reply }]), current],
+    historyTurnIds: selected.map(row => row.turn.id),
     contextWindow: {
       rounds: selected.length, oldestAt: selected[0]?.turn.at ?? null, pendingOutside: outside,
       historyTokens: estimate(historyBase), estimatedInputTokens, baseInputTokens, targetTokens, minimum,

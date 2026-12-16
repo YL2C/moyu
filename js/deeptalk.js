@@ -5,7 +5,10 @@ import { LONG_TERM_KEYS, PENDING_MEMORY_KEY } from './long-term-memory-data.js';
 import { runLongTermWriter } from './long-term-writer.js';
 import { estimateWriterInput, LONG_TERM_WRITE_KIND, longTermWriteLimits } from './long-term-write-rules.js';
 import { getConnections, canUseMemoryConnection } from './state.js';
-import { streamWithRetry, supportsReasoningEffort, guessFormat } from './api.js';
+import { streamWithRetry, supportsReasoningEffort, supportsVisionInput, guessFormat } from './api.js';
+import { createPhoneMediaAdapter } from './phone/media-adapter.js';
+import { deleteVisionUploads, uploadVisionImages, visionSelection, readVisionImages, MAX_VISION_IMAGES,
+  visionPlaceholder, VISION_LINE_REQUIRED } from './deeptalk-images.js';
 import { cancelRelayJob } from './relay.js';
 import { normalizeUsage, computeCost, recordUsage, getRequestLog, CUR } from './cost.js';
 import { uid, APP_VERSION } from './util.js';
@@ -126,10 +129,16 @@ export async function readDeepTalkThread({ count = 30, before } = {}) {
   return { turns: turns.filter(Boolean), start, total: ids.length };
 }
 
-async function prepareChatWindow({ thread, history, settings, conn, at, userMessageAt = at, idleAllowed, signal, ...options }) {
-  const state = await readLongTermMemory().catch(() => null);
+function turnAtCutoff(turn, cutoff) {
+  const replies = turn.replies?.filter(reply => (reply.at ?? turn.at) <= cutoff) || [];
+  const selectedId = replies.some(reply => reply.id === turn.selectedId) ? turn.selectedId : replies.at(-1)?.id;
+  return { ...turn, replies, selectedId };
+}
+
+async function prepareChatWindow({ thread, history, settings, conn, at, userMessageAt = at, idleAllowed, signal, originalOnly, ...options }) {
+  const state = originalOnly ? null : await readLongTermMemory().catch(() => null);
   const memory = state && await readLongTermForRecall(options.memory, state).catch(() => null);
-  const context = buildDeepTalkContext({ ...options, memory: memory || { ...options.memory, entries: [] },
+  const context = buildDeepTalkContext({ ...options, memory: originalOnly ? {} : memory || { ...options.memory, entries: [] },
     turns: history, longTermSettings: settings, at, prepareOnly: true });
   const time = formatChatTimeContext(at, history.at(-1)?.at, { timeZone: settings.timeZone, userMessageAt });
   context.messages[0].content = time + '\n\n' + context.messages[0].content;
@@ -143,8 +152,9 @@ async function prepareChatWindow({ thread, history, settings, conn, at, userMess
       let keys = ids.slice(Math.max(0, end - 100), end);
       if (eligible >= MAX_CHAT_ROUNDS) keys = keys.filter(id => !known.has(id));
       const page = await db.kvGetMany(keys.map(turnKey));
-      for (const turn of page.reverse()) {
-        if (!turn) continue;
+      for (const stored of page.reverse()) {
+        if (!stored) continue;
+        const turn = originalOnly ? turnAtCutoff(stored, at) : stored;
         if (eligible < MAX_CHAT_ROUNDS && chatRoundReply(turn, context.activeSensitive)) {
           earlier.push(turn);
           eligible++;
@@ -408,7 +418,7 @@ async function startTurn(turn, reply, rewriting) {
   const key = turnKey(turn.id);
   return db.kvUpdate([THREAD_KEY, key, MEMORY_KEY], stored => {
     const ids = stored[THREAD_KEY] || [];
-    if (rewriting && ids.at(-1) !== turn.id) throw new Error('请先回到最后一条回复再重写');
+    if (rewriting && (!ids.includes(turn.id) || !stored[key])) throw new Error('找不到要重写的聊天');
     const old = stored[key];
     const value = { ...(old || turn), selectedId: reply.id,
       sensitiveTopics: [...new Set([...(old?.sensitiveTopics || []), ...turn.sensitiveTopics])],
@@ -772,36 +782,50 @@ function priorStoryAnchor(turn) {
   return { storyId, title };
 }
 
-export async function generateDeepTalk({ text, turnId = '', resume = false, deeper = false, manualKeys = [], signal,
+export async function generateDeepTalk({ text, imageFiles = [], turnId = '', resume = false, deeper = false, manualKeys = [], signal,
   onSearching = () => {}, onToolPending = () => {}, onStart = () => {}, onWindowPressure = () => {}, onMemoryUpdate = () => {},
-  onText = () => {}, onThinking = () => {} }) {
+  onText = () => {}, onThinking = () => {}, onImageWarning = () => {} }) {
   const submitted = new Date();
+  const files = Object.freeze([...imageFiles]);
+  if (files.length > MAX_VISION_IMAGES) throw new Error('一次最多发送 4 张图片。');
   return generationLock(async () => {
+    const ids = turnId ? await db.kvGet(THREAD_KEY, []) : [];
+    const anchorIndex = turnId ? ids.indexOf(turnId) : -1;
+    if (turnId && anchorIndex < 0) throw new Error('找不到要重写的聊天');
+    const pastAnchor = !!turnId && anchorIndex < ids.length - 1;
+    if (resume && pastAnchor) throw new Error('只能接回最后一条回复');
     const [settings, connections, thread, materials, memory] = await Promise.all([
-      deepTalkSettings(), deepTalkConnections(), readDeepTalkThread({ count: MAX_CHAT_ROUNDS + (turnId ? 1 : 0) }),
+      deepTalkSettings(), deepTalkConnections(),
+      readDeepTalkThread({ count: MAX_CHAT_ROUNDS + (turnId ? 1 : 0), before: turnId ? anchorIndex + 1 : undefined }),
       deepTalkMaterials(), deepTalkMemory(),
     ]);
     const previousTurn = turnId ? thread.turns.at(-1) : null;
-    if (turnId && previousTurn?.id !== turnId) throw new Error('只能重写或接回最后一条回复');
+    if (turnId && previousTurn?.id !== turnId) throw new Error('找不到要重写的聊天');
     const pending = resume ? selectedReply(previousTurn) : null;
     if (resume && !pending?.relayJob) throw new Error('这条回复没有可接回的后台任务');
     const configured = connections.find(conn => conn.id === (pending?.connectionId ?? settings.connectionId));
     if (!configured) throw new Error('请先为日常聊天选择一条有效的 API 连接');
     let conn = pending ? { ...configured, model: pending.model, format: pending.format, stream: pending.stream } : configured;
-    const prompt = previousTurn?.text ?? String(text ?? '').trim();
+    const visionSupported = supportsVisionInput(conn);
+    const anchorImages = turnId ? previousTurn.attachments?.length : files.length;
+    if (!pending && anchorImages && !visionSupported) throw new Error(VISION_LINE_REQUIRED);
+    const typed = String(text ?? '').trim();
+    const attachmentOnly = !turnId && !typed && files.length > 0;
+    const prompt = previousTurn?.text ?? (attachmentOnly ? visionPlaceholder(files.length) : typed);
     if (!prompt || prompt.length > MAX_USER_CHARS) throw new Error('请输入 1 至 24000 字');
     if (!turnId && isRecallFeedback(prompt)) await muteLastRecall(thread.turns.at(-1));
-    const history = previousTurn ? thread.turns.slice(0, -1) : thread.turns;
+    let history = previousTurn ? thread.turns.slice(0, -1) : thread.turns;
+    if (pastAnchor) history = history.map(turn => turnAtCutoff(turn, previousTurn.at));
     const historySelector = connections.find(conn => conn.id === settings.memoryConnectionId);
     const selector = (settings.autoTopics || settings.autoStoryRecall) && historySelector;
     const previous = history.at(-1);
     const skipped = storyRecallSkip(prompt, previous, manualKeys);
-    const historyPlan = !pending && !['manual', 'skipped'].includes(skipped) && planHistoryRecall({
+    const historyPlan = !pending && !pastAnchor && !anchorImages && !['manual', 'skipped'].includes(skipped) && planHistoryRecall({
       text: prompt, at: previousTurn?.at ?? +submitted,
       offset: previousTurn ? previousTurn.utcOffsetMinutes : -submitted.getTimezoneOffset(), recent: history, memory,
     });
     let recall = { storyLookupStatus: settings.autoStoryRecall ? skipped || 'skipped' : 'off' };
-    if (!pending && !signal?.aborted && (historyPlan || (!skipped && (settings.autoStoryRecall || selector)))) {
+    if (!pending && !pastAnchor && !signal?.aborted && (historyPlan || (!skipped && (settings.autoStoryRecall || selector)))) {
       const recent = previous && !previous.excludeContext && !previous.sensitiveTopics?.length ? previous.text : '';
       const recentTurns = history.slice(-3).flatMap(turn => {
         const reply = selectedReply(turn);
@@ -816,7 +840,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const { historyRecall } = recall;
     if (signal?.aborted) return null;
     const context = pending ? null : await prepareChatWindow({
-      text: prompt, thread, history, materials, memory, manualKeys, settings, conn, at: +submitted,
+      text: prompt, thread, history, materials, memory, manualKeys, settings, conn, at: pastAnchor ? previousTurn.at : +submitted, originalOnly: pastAnchor,
       userMessageAt: previousTurn?.at ?? +submitted, idleAllowed: !turnId, signal, ...recall,
     });
     if (signal?.aborted) return null;
@@ -835,7 +859,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const historyMiss = historyRecall?.definite && historyRecall.status !== 'hit';
     let toolLimit = 0;
     const writeLimits = longTermWriteLimits(settings);
-    if (settings.autoSearchMemory && context && !manualKeys.length && historyRecall?.status !== 'hit' && !historyRecall?.expanded &&
+    if (!pastAnchor && settings.autoSearchMemory && context && !manualKeys.length && historyRecall?.status !== 'hit' && !historyRecall?.expanded &&
         !context.used.some(ref => ref.story) && !isRecallFeedback(prompt) && writeLimits.requests > 1 &&
         context.contextWindow.estimatedInputTokens * 2 + 2000 <= writeLimits.input) {
       toolLimit = memorySearchLimit(conn, context.contextWindow, prompt);
@@ -850,6 +874,8 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     const recallReport = historyRecall && {
       status: historyRecall.status, hits: historyRecall.hits, days: historyRecall.days, ms: historyRecall.ms, expanded: historyRecall.expanded,
     };
+    const media = createPhoneMediaAdapter();
+    const attachments = !turnId && files.length ? await uploadVisionImages(media, files, signal) : [];
     const reply = pending || { id: uid(), kind, connectionId: conn.id, model: conn.model, format: guessFormat(conn), stream: conn.stream !== false,
       effort, status: 'running', text: '', at: +replyTime, utcOffsetMinutes: -replyTime.getTimezoneOffset(), inputChars: contextLength(context),
       refs: context.used, always: context.always, longTermInput: context.longTermInput, contextKey: context.contextKey,
@@ -859,8 +885,16 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
       storyRoute: storyLookupStatus !== 'ambiguous' && (context.used.some(ref => ref.story) || ['title', 'continuation'].includes(recall.storyRoute?.method))
         ? recall.storyRoute : undefined, appVersion: APP_VERSION };
     const draft = pending ? null : { id: turnId || uid(), at: +submitted, utcOffsetMinutes: -submitted.getTimezoneOffset(),
-      text: prompt, sensitiveTopics: context.activeSensitive };
-    let turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
+      text: prompt, sensitiveTopics: context.activeSensitive,
+      ...(attachments.length && { attachments, ...(attachmentOnly && { attachmentOnly }) }) };
+    let turn;
+    try {
+      signal?.throwIfAborted();
+      turn = pending ? await putReply(turnId, reply.id, { status: 'running', error: '' }) : await startTurn(draft, reply, !!turnId);
+    } catch (error) {
+      await deleteVisionUploads(media, attachments);
+      throw error;
+    }
     onStart(turn);
     if (historyMiss && !toolLimit) {
       turn = await putReply(turn.id, reply.id, { status: 'done', text: HISTORY_MISS, refs: [], always: [],
@@ -894,10 +928,27 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
     let writeAfterReply = false;
     const started = Date.now();
     try {
-      if (context?.organizeBefore && settings.autoMemory && settings.memoryConnectionId)
+      if (!pastAnchor && context?.organizeBefore && settings.autoMemory && settings.memoryConnectionId)
         void Promise.resolve().then(() => onWindowPressure(context.organizeBefore)).catch(() => {});
+      const selection = context && visionSupported
+        ? visionSelection(turn, history, context.historyTurnIds, context.messages.length - 1) : [];
+      const missing = new Set();
+      const visionImages = await readVisionImages(media, selection, signal, index => missing.add(index));
+      const currentMissing = context && missing.has(context.messages.length - 1);
+      if (missing.size) {
+        const imageWarning = currentMissing && turnId
+          ? '原图片目前无法读取，因此本次重写不会包含该图片。'
+          : '有图片目前无法读取，本次请求会以文字占位。';
+        turn = await putReply(turn.id, reply.id, { imageWarning });
+        onImageWarning(imageWarning);
+      }
+      if (visionImages.length) turn = await putReply(turn.id, reply.id, { visionUsed: true });
+      const messages = currentMissing && !turn.attachmentOnly
+        ? context.messages.map((message, index, list) => index === list.length - 1
+          ? { ...message, content: message.content + '\n' + visionPlaceholder(turn.attachments.length) } : message)
+        : context?.messages;
       const request = {
-        system: context?.system, messages: context?.messages, reasoningEffort: pending?.effort ?? effort,
+        system: context?.system, messages, visionImages, reasoningEffort: pending?.effort ?? effort,
         cachePrefix: context?.cachePrefix, cacheScope: 'deeptalk', signal, retainErrorUsage: true,
         resumeJob: relayJob || null, relayServer, routeSnapshot: pending?.routes,
         firstByteMs: /:flex$/i.test(conn.model) ? 270_000 : 180_000,
@@ -914,7 +965,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           void putReply(turn.id, reply.id, { text: full }, true).catch(() => {});
         },
         onThinking,
-        onPost: body => postedInputs.push(estimateWriterInput(body)),
+        onPost: (body, textBody) => postedInputs.push(estimateWriterInput(textBody ?? body)),
       };
       const ordinaryOptions = { retries: 0, requestKind: resume ? RESUME_KIND : kind };
       let result;
@@ -923,7 +974,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         result = await streamWithRetry(conn, {
           ...request, vertexRetry: true,
           // 只接回旧任务时没有原始提示，不重新发起聊天。
-          onModelChange: pending ? null : async next => {
+          onModelChange: pending || visionImages.length ? null : async next => {
             conn = next;
             relayJob = relayServer = '';
             await putReply(turn.id, reply.id, { connectionId: next.id, model: next.model, format: next.format,
@@ -936,7 +987,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         const toolRequest = { ...request, tools, parallelToolCalls: false, onText: undefined,
           onJob: (id, server) => { selectionJob = { id, server }; } };
         const onePost = { ...ordinaryOptions, allowCompatibilityRetry: false };
-        finalContext = toolRequest;
+        finalContext = { ...context, tools };
         try { result = await streamWithRetry(conn, toolRequest, onePost); }
         catch (error) {
           const unsupported = error.kind === 'badreq' && [400, 422].includes(error.status) &&
@@ -951,7 +1002,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
         signal?.throwIfAborted();
         selectionJob = null;
         if (!result.flagged && (result.toolCalls?.length || result.finish === 'tool_calls')) {
-          toolReceipt = await recordDeepTalkUsage(conn, result, toolRequest, reply.id + ':lookup', null, CHAT_KIND);
+          toolReceipt = await recordDeepTalkUsage(conn, result, finalContext, reply.id + ':lookup', null, CHAT_KIND);
           const at = previousTurn?.at ?? +submitted;
           const offset = previousTurn ? previousTurn.utcOffsetMinutes : -submitted.getTimezoneOffset();
           const call = toolLimit && memorySearchCall(result.toolCalls, prompt, at, offset);
@@ -988,7 +1039,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           setToolPending(false);
           const follow = { ...request, onText: historyMiss && toolReport?.status !== 'hit' ? undefined : request.onText,
             tools, toolMessages, toolChoice: 'none' };
-          finalContext = follow;
+          finalContext = { ...context, tools, toolMessages };
           result = await streamWithRetry(conn, follow, { ...onePost, requestKind: HISTORY_TOOL_KIND });
         }
         setToolPending(false);
@@ -1028,7 +1079,7 @@ export async function generateDeepTalk({ text, turnId = '', resume = false, deep
           actualInputTokens: toolReceipt.usage?.est === false ? toolReceipt.usage.input : null } }),
         ...(toolLimit && toolReport && { memorySearch: { ...toolReport, followFailed: true } }),
         ...combinedToolReceipt(toolReceipt, { ...failed, elapsed }) });
-    } finally { setToolPending(false); }
+    } finally { media.dispose(); setToolPending(false); }
     if (writeAfterReply) void runLongTermWriter({ turn, replyId: reply.id, conn, history,
       foreground: turn.replies.find(item => item.id === reply.id)?.requestMetrics,
       onUpdate: onMemoryUpdate, reportUsage: (result, context, id, elapsed) =>

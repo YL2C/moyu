@@ -14,6 +14,7 @@ import { db } from './db.js';
 import { chooseAnotherModel, prepareRoutes, directVertex, reportRoute, diagnostic } from './vertex-routes.js';
 import { MAX_ATTEMPTS } from '../server/vertex-policy.mjs';
 import { recordRequest } from './cost.js';
+import { fitVisionRequest, VISION_BODY_BYTES, VISION_LINE_REQUIRED } from './deeptalk-images.js';
 
 export const FORMAT_LABEL = { auto: '自动识别', openai: 'OpenAI 兼容', anthropic: 'Claude 原生', vertex: 'Google Vertex AI（服务账号 JSON）' };
 
@@ -106,19 +107,35 @@ function num(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+const textPart = text => ({ type: 'text', text });
+const contentParts = content => Array.isArray(content) ? content : [textPart(content)];
+const hasImages = messages => messages.some(message => Array.isArray(message?.content) &&
+  message.content.some(part => part?.type === 'image_url'));
+
 /** 合并相邻同角色消息，保证第一条是 user（部分接口要求） */
 export function tidyMessages(messages) {
   const out = [];
   for (const m of messages) {
     if (!m || !m.content) continue;
-    const content=m.role==='assistant'?stripReasoning(m.content):m.content;
-    if(!content)continue;
-    const last = out[out.length - 1];
-    if (last && last.role === m.role) last.content += '\n\n' + content;
-    else out.push({ role: m.role, content });
+    const clean = text => m.role === 'assistant' ? stripReasoning(text) : text;
+    const content = Array.isArray(m.content) ? m.content.flatMap(part => {
+      if (part?.type === 'image_url' && typeof part.image_url?.url === 'string') return [part];
+      if (part?.type !== 'text' || typeof part.text !== 'string') return [];
+      const text = clean(part.text);
+      return text ? [textPart(text)] : [];
+    }) : typeof m.content === 'string' ? clean(m.content) : '';
+    if (!content.length) continue;
+    const last = out.at(-1);
+    if (last?.role !== m.role) out.push({ role: m.role, content });
+    else if (typeof last.content === 'string' && typeof content === 'string') last.content += '\n\n' + content;
+    else last.content = [...contentParts(last.content), ...contentParts(content)];
   }
   if (out.length && out[0].role !== 'user') out.unshift({ role: 'user', content: '（故事从这里继续）' });
   return out;
+}
+
+export function supportsVisionInput(conn) {
+  return conn?.visionInput === true && ['openai', 'vertex'].includes(guessFormat(conn));
 }
 
 export function supportsReasoningEffort(conn) {
@@ -375,8 +392,10 @@ export async function streamChat(conn, opts = {}) {
     throw e;
   }
 }
-async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, onProgress, backgroundRetry = false, retainErrorUsage = false }) {
+async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls, onStreamEvent, signal, onText = () => {}, onThinking = () => {}, onJob, onPost, resumeJob = null, relayServer = '', direct = false, firstByteMs = 150000, idleMs = 90000, cachePrefix = '', cacheScope = '', onCache = () => {}, requestStats = null, onProgress, backgroundRetry = false, retainErrorUsage = false, visionImages = [] }) {
   const vertex = conn?.format === 'vertex';
+  const vision = !resumeJob && (visionImages.length > 0 || hasImages(messages));
+  if (vision && !supportsVisionInput(conn)) throw new ApiError('vision_unsupported', VISION_LINE_REQUIRED);
   if (!resumeJob) checkConn(conn);
   const config = resumeJob || (conn.viaRelay && !direct) ? await getRelay() : null;
   const viaRelay = !!resumeJob || !!(config?.on && conn.viaRelay && !direct);
@@ -403,15 +422,19 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
   const format = guessFormat(conn);
   const url = resumeJob ? '' : normalizeUrl(format, conn.baseUrl);
   const wantStream = conn.stream !== false;
-  const body = buildBody(format, conn, { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls });
+  if (vision && format !== 'openai') throw new ApiError('vision_unsupported', VISION_LINE_REQUIRED);
+  const bodyOptions = { system, messages, stream: wantStream, maxTokens, reasoningEffort, routing, tools, toolChoice, toolMessages, parallelToolCalls };
+  const body = buildBody(format, conn, bodyOptions);
   const collectTools = format === 'openai' && tools?.length && toolChoice !== 'none';
   const ctrl = linkAbort(signal);
   const report = (trace, relay) => {
     if (requestStats) reportRoute(requestStats, trace, relay, onProgress);
   };
+  const routePlan = limit => routes ? { slot: routes[0].slot, limit,
+    backups: routes.slice(1).map(({ slot, url, token }) => ({ slot, url, token })) } : undefined;
   const request = (target, init, relayOptions = {}, type = 'generation') => {
     const onSubmit = () => {
-      onPost?.(init.body);
+      onPost?.(init.body, vision && visionImages.length ? JSON.stringify(body) : undefined);
       if (!requestStats) return;
       requestStats.posts++;
       if (type === 'cache') requestStats.cachePosts++;
@@ -421,8 +444,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
     const limit = MAX_ATTEMPTS - (requestStats?.posts || 0);
     if (routed && limit <= 0) throw new ApiError('ratelimit', '本轮已达到请求上限');
     if (viaRelay) {
-      const plan = routed ? { slot: routes[0].slot, limit,
-        backups: routes.slice(1).map(({ slot, url, token }) => ({ slot, url, token })) } : undefined;
+      const plan = routed ? routePlan(limit) : undefined;
       return relayFetch(target, init, { config, ...relayOptions, onSubmit, vertex: plan, onReport: report,
         backgroundRetry: backgroundRetry && type === 'generation',
         onWaiting: () => arm(firstByteMs),
@@ -435,7 +457,7 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
   let useBody = body;
   let vertexCache = null;
   let cacheMode = '';
-  if (!resumeJob && cachePrefix) {
+  if (!resumeJob && cachePrefix && !vision) {
     const suffix = system.slice(cachePrefix.length).trim();
     const target = vertex ? vertexCacheTarget(url, conn.model) : null;
     if (target) {
@@ -494,10 +516,34 @@ async function streamChatRaw(conn, { system, messages = [], maxTokens, reasoning
     ? new ApiError(viaRelay ? 'relay_network' : 'timeout', '长时间没有响应', { hint: viaRelay ? '服务器仍会继续生成，回到前台或点“接回后台生成”可重新获取。' : '网络太慢或接口卡住了。已收到的部分会保留，可以续写或重试。', partial: text, url })
     : new ApiError('aborted', '已停止', { partial: text, url }));
 
-  arm(firstByteMs);
+  const headers = headersFor(format, conn, url);
+  // The relay's outer JSON includes an escaped copy of the upstream payload.
+  const fitsRelay = serialized => !viaRelay || new TextEncoder().encode(JSON.stringify({
+    url, method: 'POST', headers: Object.fromEntries(new Headers(headers)), body: serialized,
+    vertex: routePlan(MAX_ATTEMPTS - (requestStats?.posts || 0)), ...(backgroundRetry && { backgroundRetry: true }),
+  })).length <= 2 * 1024 ** 2;
+  const send = async input => {
+    let serialized;
+    if (visionImages.length && !resumeJob) {
+      try {
+        serialized = await fitVisionRequest(visionImages, parts => buildBody(format, conn, {
+          ...bodyOptions, messages: messages.map((message, index) => parts.has(index)
+            ? { ...message, content: [...contentParts(message.content), ...parts.get(index)] } : message),
+        }), fitsRelay, ctrl.signal);
+      } catch (error) {
+        throw new ApiError('vision_size', error.message);
+      }
+    } else {
+      serialized = JSON.stringify(input);
+      if (vision && (new TextEncoder().encode(serialized).length >= VISION_BODY_BYTES || !fitsRelay(serialized)))
+        throw new ApiError('vision_size', '图片请求超过大小上限，请减少图片数量或缩短本轮文字后重试。');
+    }
+    if (ctrl.signal.aborted) throw abortedErr();
+    arm(firstByteMs);
+    return request(url, { method: 'POST', headers, body: serialized, signal: ctrl.signal }, { onJob, resumeJob, relayServer });
+  };
   let res;
   try {
-    const send = b => request(url, { method: 'POST', headers: headersFor(format, conn, url), body: JSON.stringify(b), signal: ctrl.signal }, { onJob, resumeJob, relayServer });
     if (ctrl.signal.aborted) throw abortedErr();
     res = await send(useBody);
     if (useBody !== body && [400, 403, 404].includes(res.status)) {

@@ -549,6 +549,9 @@ export async function render(root, { section }) {
     const streamSw = el('input', { type: 'checkbox' }); streamSw.checked = c.stream !== false;
     const viaRelay = el('input', { type: 'checkbox' }); viaRelay.checked = !!c.viaRelay;
     const promptCache = el('input', { type: 'checkbox', 'aria-label': '正文提示缓存' }); promptCache.checked = c.promptCache === true;
+    const visionInput = el('input', { type: 'checkbox', 'aria-label': '日常聊天图片输入' });
+    visionInput.checked = c.visionInput === true;
+    for (const field of [fmt, base, model]) field.addEventListener('input', () => { visionInput.checked = false; });
     const priceIn = el('input', { type: 'number', min: '0', step: '0.01', placeholder: '不填' }); priceIn.value = c.priceIn ?? '';
     const priceOut = el('input', { type: 'number', min: '0', step: '0.01', placeholder: '不填' }); priceOut.value = c.priceOut ?? '';
     const priceCache = el('input', { type: 'number', min: '0', step: '0.01', placeholder: '同输入价' }); priceCache.value = c.priceCache ?? '';
@@ -631,7 +634,7 @@ export async function render(root, { section }) {
       model: model.value.trim(), maxTokens: Number(maxT.value) || 8000, mt8000: true, temperature: temp.value === '' ? '' : Number(temp.value),
       contextLimitTokens: contextLimit.validity.valid && contextLimit.value ? Number(contextLimit.value) : '',
       stream: streamSw.checked, viaRelay: viaRelay.checked,
-      promptCache: promptCache.checked,
+      promptCache: promptCache.checked, visionInput: visionInput.checked,
       priceIn: priceIn.value === '' ? '' : Number(priceIn.value),
       priceOut: priceOut.value === '' ? '' : Number(priceOut.value),
       priceCache: priceCache.value === '' ? '' : Number(priceCache.value),
@@ -765,6 +768,9 @@ export async function render(root, { section }) {
         el('label', { class: 'switch' }, viaRelay, el('span'))),
       el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '正文提示缓存', el('small', { text: '适用于官方 Claude 和支持显式缓存的 Vertex Gemini。Google 会把固定前缀保存约 5 分钟，并可能收取存储费。' })),
         el('label', { class: 'switch' }, promptCache, el('span'))),
+      el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '日常聊天图片输入',
+        el('small', { text: '确认当前模型和线路接受图片后启用。支持 OpenAI 兼容（含 Requesty）和 Vertex。' })),
+        el('label', { class: 'switch' }, visionInput, el('span'))),
       el('div', { style: { marginTop: '12px' } }, testBtn),
       log,
       flexButton && el('div', { style: { marginTop: '12px' } }, flexButton,

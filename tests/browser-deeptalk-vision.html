@@ -1,0 +1,230 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>DeepTalk Vision</title>
+<link rel="stylesheet" href="../css/app.css">
+<pre id="report">正在验证…</pre><div id="fixture"></div><div id="toast"></div>
+<script type="module">
+import { db, phoneMediaLocal } from '../js/db.js';
+import { generateDeepTalk, readDeepTalkThread, saveDeepTalkSettings, selectedReply } from '../js/deeptalk.js';
+import { organizeDeepTalk } from '../js/deeptalk-memory.js';
+import { captureVaultRecords } from '../js/vault-data.js';
+import { render } from '../js/views/deeptalk.js';
+import { streamChat } from '../js/api.js';
+import { VISION_IMAGE_BYTES, VISION_BODY_BYTES } from '../js/deeptalk-images.js';
+
+const output = document.querySelector('#report');
+const fixture = document.querySelector('#fixture');
+if (location.origin !== 'http://127.0.0.1:8976') throw new Error('仅允许独立本机测试端口');
+const results = [];
+const check = (value, text) => {
+  if (!value) throw new Error(text);
+  results.push('✓ ' + text);
+  output.textContent = results.join('\n');
+};
+const wait = async fn => {
+  for (let i = 0; i < 350; i++) {
+    if (await fn()) return;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error('等待超时');
+};
+const imageParts = body => body.messages.flatMap(({ content }) =>
+  Array.isArray(content) ? content.filter(item => item.type === 'image_url').map(item => item.image_url.url) : []);
+const serializedSize = value => new TextEncoder().encode(value).length;
+const answer = text => Response.json({ choices: [{ message: { content: text }, finish_reason: 'stop' }] });
+const conn = { id: 'vision', mt8000: true, format: 'openai', model: 'fixture', visionInput: true, stream: false,
+  apiKey: 'test', baseUrl: 'https://model.test/v1' };
+const assets = new Map(), writes = [], posts = [], memoryRequests = [], envelopes = [];
+let failModel = true;
+let active = 0, peak = 0, rawDecodes = 0;
+const bitmap = window.createImageBitmap.bind(window);
+window.createImageBitmap = async (blob, options) => {
+  active++;
+  peak = Math.max(peak, active);
+  try {
+    const image = await bitmap(blob, options);
+    if (image.width >= 4000 || image.height >= 4000) rawDecodes++;
+    const close = image.close.bind(image);
+    image.close = () => { active--; close(); };
+    return image;
+  } catch (error) { active--; throw error; }
+};
+
+const originalFetch = window.fetch;
+window.fetch = async (url, init) => {
+  const target = new URL(url, location.href);
+  if (target.hostname === 'media.test') {
+    if (init.method === 'POST') {
+      if (target.search !== '?profile=vision') throw new Error('缺少 Vision profile');
+      const blob = init.body.get('file');
+      const image = await bitmap(blob);
+      const { width, height } = image;
+      image.close();
+      const assetId = (writes.length + 1).toString(16).padStart(48, '0');
+      writes.push({ assetId, width, height });
+      assets.set(assetId, blob);
+      return Response.json({ assetId, mime: blob.type, width, height, bytes: blob.size }, { status: 201 });
+    }
+    const id = target.pathname.split('/').at(-1);
+    if (init.method === 'DELETE') { assets.delete(id); return Response.json({ ok: true }); }
+    return assets.has(id) ? new Response(assets.get(id)) : Response.json({ message: '图片不存在' }, { status: 404 });
+  }
+  if (target.hostname === 'relay.test') {
+    if (init.method === 'POST') {
+      envelopes.push(init.body);
+      return Response.json({ id: 'fixture-job' });
+    }
+    if (target.pathname.endsWith('/stream')) return new Response(answer('转发完成').body, {
+      headers: { 'X-Upstream-Status': '200', 'X-Upstream-Content-Type': 'application/json' },
+    });
+    return Response.json({ state: 'done', status: 200 });
+  }
+  if (target.hostname !== 'model.test') return originalFetch(url, init);
+  const body = JSON.parse(init.body);
+  if (body.model === 'memory') { memoryRequests.push(init.body); return answer('{"snapshot":[],"memories":[]}'); }
+  posts.push({ body, raw: init.body });
+  if (failModel) { failModel = false; return Response.json({ error: 'fixture' }, { status: 400 }); }
+  return answer('收到图片。');
+};
+
+async function makeLargeFile() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 4032;
+  canvas.height = 3024;
+  const ctx = canvas.getContext('2d');
+  const row = ctx.createImageData(canvas.width, 16);
+  for (let y = 0; y < canvas.height; y += 16) {
+    crypto.getRandomValues(new Uint8Array(row.data.buffer, 0, 65536));
+    for (let i = 65536; i < row.data.length; i++) row.data[i] = row.data[i % 65536];
+    for (let i = 3; i < row.data.length; i += 4) row.data[i] = 255;
+    ctx.putImageData(row, 0, y);
+  }
+  const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .96));
+  canvas.width = canvas.height = 1;
+  return jpeg;
+}
+
+let close;
+try {
+  await db.putMany('connections', [conn, { ...conn, id: 'text', visionInput: false }, { ...conn, id: 'memory', model: 'memory' }]);
+  await setLine('vision');
+  await phoneMediaLocal.put({ url: 'https://media.test', token: 'x'.repeat(40) });
+  output.textContent = '正在准备四张相机尺寸的图片…';
+  const jpeg = await makeLargeFile();
+  // EXIF orientation 6, stored in a minimal TIFF IFD. Browser must rotate before resizing.
+  const exif = Uint8Array.from([255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0]);
+  const options = { type: 'application/octet-stream' };
+  const files = [
+    new File([jpeg.slice(0, 2), exif, jpeg.slice(2)], 'portrait.heic', options),
+    ...[2, 3, 4].map(i => new File([jpeg], i + '.jpg', options)),
+  ];
+  output.textContent = '正在上传和压缩四张图片…';
+  const first = await generateDeepTalk({ imageFiles: files });
+  const sent = posts[0];
+  const data = imageParts(sent.body).map(url => url.split(',')[1]);
+  const stats = { images: data.length, binaryBytes: data.reduce((sum, value) => sum + atob(value).length, 0),
+    base64Chars: data.reduce((sum, value) => sum + value.length, 0), jsonBytes: serializedSize(sent.raw) };
+  check(rawDecodes === 4 && peak === 1 && active === 0, '四张 12MP 图顺序解码，同一时间仅一张位图');
+  check(writes[0].height === 1536 && writes[0].width < writes[0].height, 'EXIF 竖图旋转后记录真实尺寸');
+  check(stats.images === 4 && stats.binaryBytes <= VISION_IMAGE_BYTES && stats.jsonBytes < VISION_BODY_BYTES,
+    '四图实际负载 ' + JSON.stringify(stats));
+  check(first.attachmentOnly && first.text === '[用户发送了 4 张图片]' && selectedReply(first).status === 'error', '纯图请求失败后仍保存附件元数据');
+  const retried = await generateDeepTalk({ turnId: first.id });
+  check(writes.length === 4 && JSON.stringify(first.attachments) === JSON.stringify(retried.attachments) &&
+    imageParts(posts.at(-1).body).length === 4 && selectedReply(retried).status === 'done', '重试复用已上传的 assetId');
+
+  const second = await generateDeepTalk({ text: '[用户发送了 1 张图片]', imageFiles: [files[1]] });
+  const secondBody = posts.at(-1).body;
+  check(!second.attachmentOnly && imageParts(secondBody).length === 4 &&
+    imageParts({ messages: [secondBody.messages.at(-1)] }).length === 1, '带字发图，当前图优先，旧图总数降级到四张');
+  const third = await generateDeepTalk({ text: '追问这两轮' });
+  check(imageParts(posts.at(-1).body).length === 4, '追问携带前两个用户轮的图片');
+  await generateDeepTalk({ text: '第三轮之外应保留文字占位' });
+  check(imageParts(posts.at(-1).body).length === 1 && posts.at(-1).raw.includes('[用户发送了 4 张图片]'),
+    '较早轮次只保留文字占位');
+  const futureCanvas = document.createElement('canvas');
+  futureCanvas.width = futureCanvas.height = 48;
+  const futureContext = futureCanvas.getContext('2d');
+  futureContext.fillStyle = 'orange';
+  futureContext.fillRect(0, 0, 48, 48);
+  const futureBlob = await new Promise(resolve => futureCanvas.toBlob(resolve, 'image/jpeg'));
+  const future = await generateDeepTalk({ text: 'FUTURE_TEXT', imageFiles: [new File([futureBlob], 'future.jpg')] });
+  const futureUrl = imageParts(posts.at(-1).body).at(-1);
+  await db.kvSet('deeptalk.v1.memory', { entries: [{ id: 'future', text: 'FUTURE_MEMORY', status: 'active', pinned: true }], snapshot: [], processed: [] });
+  await generateDeepTalk({ turnId: second.id });
+  check(!posts.at(-1).raw.includes('FUTURE_') && !imageParts(posts.at(-1).body).includes(futureUrl) &&
+    imageParts(posts.at(-1).body).length === 4, '旧轮重写只使用锚点及之前的聊天，排除后续文字、图片和记忆');
+  check((await readDeepTalkThread()).turns.at(-1).id === future.id, '历史重写保持线程顺序');
+
+  await setLine('text');
+  close = await render(fixture);
+  await wait(() => fixture.querySelector('[aria-label="查看大图"]'));
+  const bubbles = fixture.querySelectorAll('.deeptalk-message.user .deeptalk-bubble');
+  check(!bubbles[0].textContent.includes(first.text) && bubbles[1].textContent.includes(second.text),
+    '历史图片可展示，只隐藏带布尔标记的纯图占位');
+  check(fixture.querySelector('[aria-label="添加图片"]').hidden, '不支持图片的线路隐藏选图按钮');
+  const requestCount = posts.length;
+  for (const params of [{ turnId: second.id }, { imageFiles: [files[1]] }]) {
+    let denied = false;
+    try { await generateDeepTalk(params); } catch (error) { denied = error.message.includes('切换到支持图片'); }
+    check(denied && posts.length === requestCount, '不支持的线路拦截带图' + (params.turnId ? '重写' : '发送'));
+  }
+  close();
+  close = null;
+  fixture.replaceChildren();
+
+  await setLine('vision');
+  assets.delete(second.attachments[0].assetId);
+  const missing = await generateDeepTalk({ turnId: second.id });
+  check(selectedReply(missing).imageWarning?.includes('原图片目前无法读取') && posts.at(-1).raw.includes(second.text),
+    '原图丢失时保留文字并明确提示重写缺图');
+  try { await generateDeepTalk({ imageFiles: [new File(['<svg/>'], 'fake.jpg', { type: 'image/jpeg' })] }); }
+  catch (error) { check(error.message.includes('SVG'), '拒绝伪装成 JPEG 的 SVG'); }
+
+  await organizeDeepTalk({ beforeTurnId: third.id });
+  check(memoryRequests.length > 0 && memoryRequests.every(body => !/data:image|image_url|assetId|attachments/.test(body)),
+    '记忆整理只接收文本和占位');
+  const rows = await captureVaultRecords();
+  const row = rows.find(row => row.key === 'deeptalk.v1.turn.' + first.id);
+  const vault = new TextDecoder().decode(row.bytes);
+  check(row.store === 'kv' && !/data:image|base64|image_url/.test(vault) &&
+    JSON.stringify(JSON.parse(vault).value.attachments) === JSON.stringify(first.attachments), 'Vault 只导出图片 JSON 元数据');
+
+  await db.kvSet('relay', { on: true, url: 'https://relay.test', token: 'fixture' });
+  const image = assets.get(first.attachments[0].assetId);
+  const viaRelay = { ...conn, viaRelay: true };
+  await streamChat(viaRelay, { messages: [{ role: 'user', content: 'x' }], visionImages: [{ index: 0, blob: image }],
+    system: '"'.repeat(480000) });
+  const envelope = envelopes.at(-1);
+  check(serializedSize(envelope) <= 2 * 1024 ** 2 && serializedSize(JSON.parse(envelope).body) < VISION_BODY_BYTES,
+    '引号密集的请求先压缩再通过双层 JSON 校验');
+  let blocked = false;
+  try { await streamChat(viaRelay, { messages: [{ role: 'user', content: 'x' }], visionImages: [{ index: 0, blob: image }],
+    system: '"'.repeat(1000000) }); }
+  catch (error) { blocked = error.kind === 'vision_size' && error.message.includes('减少图片数量'); }
+  check(blocked && envelopes.length === 1, '最低画质仍超限时不发送 relay 请求');
+  await db.kvSet('relay', { on: false });
+  close = await render(fixture);
+  const input = fixture.querySelector('input[type=file]');
+  const selection = new DataTransfer();
+  selection.items.add(new File([image], 'draft.webp', { type: image.type }));
+  input.files = selection.files;
+  const beforeUpload = writes.length;
+  input.dispatchEvent(new Event('change'));
+  await wait(() => fixture.querySelector('.deeptalk-image-preview img'));
+  check(writes.length === beforeUpload, '选图只生成本地缩略图，不上传');
+  fixture.querySelector('.deeptalk-send').click();
+  fixture.querySelector('[aria-label="移除图片 1"]').click();
+  const composer = fixture.querySelector('textarea');
+  composer.value = '下一轮草稿';
+  composer.dispatchEvent(new Event('input'));
+  await wait(() => !close.busy());
+  check(writes.length === beforeUpload + 1 && composer.value === '下一轮草稿' &&
+    (await readDeepTalkThread()).turns.at(-1).attachmentOnly, '发送快照不受移除缩略图或修改下一轮草稿的影响');
+
+  output.textContent = '通过：' + results.length + ' 项浏览器验收\n' + results.join('\n');
+} catch (error) {
+  output.textContent = '失败：' + error.stack + '\n' + results.join('\n');
+} finally { close?.(); }
+async function setLine(connectionId) {
+  await saveDeepTalkSettings({ connectionId, memoryConnectionId: 'memory', autoSearchMemory: false, autoWriteLongTermMemory: false });
+}
+</script>

@@ -66,7 +66,8 @@ export async function createMediaServer({ token, origins = [], directory, maxByt
     }
     const assetPrefix = '/media/assets/';
     const asset = req.url.startsWith(assetPrefix) ? req.url.slice(assetPrefix.length) : undefined;
-    const create = req.url === '/media/assets';
+    const vision = req.url === '/media/assets?profile=vision';
+    const create = req.url === '/media/assets' || vision;
     const importUrl = req.url === '/media/import';
     if (asset === undefined && !create && !importUrl) return json(res, 404, { code: 'missing', message: '接口不存在' });
     if (req.method === 'OPTIONS') {
@@ -97,7 +98,12 @@ export async function createMediaServer({ token, origins = [], directory, maxByt
           try { input = JSON.parse(body.toString('utf8')); } catch { throw mediaError(400, 'invalid_json', '导入参数无效'); }
           buffer = await importMediaBytes(input?.url, { maxBytes, signal, resolve, request });
         }
-        const prepared = await prepareImage(buffer, maxBytes, signal);
+        let prepared = buffer;
+        if (vision) {
+          const { mime, width, height } = inspectImage(buffer);
+          if (!['image/jpeg', 'image/webp'].includes(mime) || Math.max(width, height) > 1536)
+            throw mediaError(415, 'vision_format', 'Vision 图片须为最长边不超过 1536px 的 JPEG 或 WebP');
+        } else prepared = await prepareImage(buffer, maxBytes, signal);
         const metadata = await store.put(prepared, signal);
         if (!res.destroyed) json(res, 201, metadata);
       } else if (asset !== undefined && (req.method === 'GET' || req.method === 'DELETE')) {
