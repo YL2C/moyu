@@ -527,12 +527,7 @@
   background: var(--bg2);
 }
 
-:root[data-theme="patent"] .document-play .composer .bar > button:not(.continue-chip) {
-  display: none;
-}
-
-:root[data-theme="patent"] .document-play .composer.document-collapsed > :not(.document-composer-title, .status-row),
-:root[data-theme="patent"] .document-play .composer .bar.document-no-continue {
+:root[data-theme="patent"] .document-play .composer.document-collapsed > :not(.document-composer-title, .status-row) {
   display: none;
 }
 

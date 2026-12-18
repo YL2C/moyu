@@ -1285,7 +1285,7 @@ test('选项框内独立编辑，正文页内出戏连聊两轮，确认结论�
   } finally { dispose(); }
 });
 
-test('文风入口显示开关，弹层只选主文风，记住从故事规则选择的子项', async () => {
+test('快捷菜单显示文风状态，弹层只选主文风，记住从故事规则选择的子项', async () => {
   const {story} = await seedStory();
   await db.kvSet('packs', [{id:'style-a',name:'龙族文风预设',kind:'preset'},{id:'style-b',name:'另一个文风',kind:'preset'},{id:'world',name:'世界书',kind:'lore'}]);
   await saveModules([
@@ -1294,9 +1294,11 @@ test('文风入口显示开关，弹层只选主文风，记住从故事规则�
     {id:'b1',pack:'style-b',name:'其他写法',text:'其他写法规则',mode:'always'},
   ]);
   let dispose = await play.render(root,{id:story.id});
-  const chip = () => root.querySelector('.composer [aria-haspopup=dialog]');
+  const chip = () => root.querySelector('.play-tools-panel [aria-haspopup=dialog]');
   const show = async () => {
+    root.querySelector('.play-tools-trigger').click();
     chip().click();
+    assert.ok(root.querySelector('.play-tools-panel').hidden);
     await wait(() => document.querySelector('[aria-label=主文风]'));
     return document.querySelector('[role=dialog]');
   };
@@ -1309,21 +1311,21 @@ test('文风入口显示开关，弹层只选主文风，记住从故事规则�
     await wait(() => !document.querySelector('[role=dialog]'));
   };
   try {
-    assert.equal(chip().textContent, '文风预设：关');
+    assert.equal(chip().querySelector('.play-tools-value').textContent, '关');
     let s = await show();
     assert.equal(s.querySelector('[aria-label=主文风] option[value=world]'), null);
     selectPreset('style-a');
     assert.equal(s.querySelectorAll('input[type=checkbox]').length, 0);
     await save(s);
-    assert.equal(chip().textContent, '文风预设：开');
+    assert.equal(chip().querySelector('.play-tools-value').textContent, '龙族文风预设');
     const stored = await db.get('stories', story.id);
     assert.deepEqual([stored.modules.a1, stored.modules.a2], [true, true]);
     await db.put('stories', {...stored, modules: {...stored.modules, a2: false}});
     s = await show(); selectPreset(''); await save(s);
-    assert.equal(chip().textContent, '文风预设：关');
+    assert.equal(chip().querySelector('.play-tools-value').textContent, '关');
     s = await show(); selectPreset('style-b'); await save(s);
     s = await show(); selectPreset('style-a'); await save(s);
-    assert.equal(chip().textContent, '文风预设：开');
+    assert.equal(chip().querySelector('.play-tools-value').textContent, '龙族文风预设');
     button('继续').click();
     await wait(() => requests.length === 1 && !dispose.busy());
     assert.ok(requests[0].body.messages[0].content.includes('文风甲规则'));
@@ -1333,6 +1335,10 @@ test('文风入口显示开关，弹层只选主文风，记住从故事规则�
     assert.ok(s.textContent.includes('上一轮实发 · 龙族文风预设 · 1 项'));
     assert.ok(!s.textContent.includes('甲文风'));
     button('取消',s).click();
+    const latest = await db.get('stories', story.id);
+    await db.put('stories', {...latest, modules: {...latest.modules, b1:true}});
+    root.querySelector('.play-tools-trigger').click();
+    assert.equal(chip().querySelector('.play-tools-value').textContent, '已开 2 套');
   } finally { dispose(); }
 });
 

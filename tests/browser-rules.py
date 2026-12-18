@@ -1,20 +1,24 @@
-"""Rule entry points and touch targets. Serve the repository on localhost:8976."""
+"""Play shortcuts, rule entry points and touch targets. Serve the repository on localhost:8976."""
 from shutil import which
 
 from playwright.sync_api import expect, sync_playwright
 
 
 def audit(page, touch):
-    page.set_default_timeout(5000)
+    page.set_default_timeout(10000)
     page.goto("http://127.0.0.1:8976/index.html")
-    page.evaluate("""async () => {
+    page.evaluate(r"""async () => {
       const { db } = await import('/js/db.js');
       const rule = {id:'core', pack:'shared', name:'3. 核心', text:'原有正文', mode:'always'};
       await db.kvSet('modules', [rule, {...rule, id:'long', name:'0. 使用说明：独立文风，只借节奏、密度与知觉顺序'}]);
       await db.kvSet('packs',[{id:'shared',name:'金鱼灯',kind:'preset'}]);
       await db.put('stories',{id:'s',title:'港口与旧城的夜晚',world:'码头',rules:'故事规则',
-        cards:[],modules:{core:true,local:false},packs:[{id:'p',name:'旧城世界书',kind:'worldbook'}],
+        headId:'a',danmu:true,options:true,memEvery:0,cards:[],modules:{core:true,long:false,local:false},packs:[{id:'p',name:'旧城世界书',kind:'worldbook'}],
         localModules:[{id:'local',pack:'p',name:'关于住址',mode:'keyword',keywords:'旧城、住址',text:'灯塔旁'}]});
+      await db.putMany('nodes', [
+        {id:'u',storyId:'s',parentId:null,role:'user',kind:'start',text:'开始',createdAt:1},
+        {id:'a',storyId:'s',parentId:'u',role:'assistant',kind:'play',status:'done',createdAt:2,
+         text:'# 暮色中的码头\n\n潮水拍打石阶。旧城的灯亮了，邮船慢慢靠岸。\n\n【弹幕】\n潮声：信里写了什么？\n\n【选项】\nA. 去码头接人\nB. 在茶馆等候\nC. 打开那封信\nD. 去灯塔找守夜人'}]);
       location.hash='#/play/s';
     }""")
     def press(locator):
@@ -31,13 +35,96 @@ def audit(page, touch):
         press(label(dialog, "保存"))
         expect(dialog).to_have_count(0)
 
-    nav = page.locator(".story-shortcuts")
-    expect(nav).to_be_visible()
+    trigger = label(page, "游玩快捷菜单")
+    nav = page.locator(".play-tools-panel")
+    danmu = nav.get_by_role("switch", name="弹幕")
+    ooc = page.get_by_role("switch", name="出戏")
+    expect(trigger).to_be_visible()
+    expect(ooc).to_be_visible()
+    expect(label(page, "继续")).to_be_visible()
+    expect(page.locator(".story-shortcuts")).to_have_count(0)
     fits(page.locator(".document-play .topbar"))
-    press(label(nav, "世界设定"))
+    press(trigger)
+    expect(nav).to_be_visible()
+    expect(nav.locator("button")).to_have_count(4)
+    expect(nav.locator(".play-tools-value")).to_have_text("金鱼灯")
+    expect(danmu).to_have_attribute("aria-checked", "true")
+    fits(nav)
+    def check_bounds():
+        rect = nav.bounding_box()
+        assert rect["x"] >= 0 and rect["x"] + rect["width"] <= page.viewport_size["width"]
+        assert rect["y"] >= 0 and rect["y"] + rect["height"] < trigger.bounding_box()["y"]
+    check_bounds()
+    if page.viewport_size["width"] == 375:
+        # A short viewport must leave the trigger in place and let the menu scroll.
+        initial = page.viewport_size
+        page.set_viewport_size({"width": 375, "height": 330})
+        expect(nav).to_be_in_viewport(ratio=1)
+        check_bounds()
+        assert nav.evaluate("e => e.scrollHeight > e.clientHeight")
+        page.set_viewport_size(initial)
+        expect(label(nav, "规则")).to_be_in_viewport()
+    press(trigger)
+    expect(nav).to_be_hidden()
+    press(trigger)
+    page.keyboard.press("Escape")
+    expect(nav).to_be_hidden()
+    expect(trigger).to_be_focused()
+
+    # Use coordinates so a click-through bug would hit the actual choice or rewrite button.
+    page.evaluate("""() => {
+      window.underClicks = 0;
+      document.querySelectorAll('.options button, .turn .btn').forEach(b =>
+        b.addEventListener('click', () => window.underClicks++, true));
+    }""")
+    # Leave scroll space below the last turn so even the rewrite action can sit above the menu.
+    page.locator(".document-play .feed").evaluate("e => e.style.paddingBottom = '55vh'")
+    for target in [page.locator('[data-choice="A"]'), label(page, "重写这轮")]:
+        target.evaluate("e => e.scrollIntoView({block:'center'})")
+        press(trigger)
+        box = target.bounding_box()
+        x, y = box["x"] + box["width"] - 12, box["y"] + box["height"]/2
+        assert page.evaluate("([x,y])=>document.elementFromPoint(x,y).matches('.play-tools-shield')", [x,y])
+        if touch:
+            page.touchscreen.tap(x,y)
+        else:
+            page.mouse.click(x,y)
+        expect(nav).to_be_hidden()
+        assert page.evaluate("window.underClicks") == 0
+    page.locator(".document-play .feed").evaluate("e => e.style.removeProperty('padding-bottom')")
+    press(trigger)
+    press(danmu)
+    expect(danmu).to_have_attribute("aria-checked", "false")
+    expect(page.locator(".danmu")).to_have_count(0)
+    expect(nav).to_be_visible()
+    press(nav.locator('[aria-haspopup="dialog"]'))
+    expect(nav).to_be_hidden()
+    select = page.get_by_label("主文风")
+    expect(select).to_have_value("shared")
+    select.select_option("")
+    press(label(page.get_by_role("dialog"), "保存"))
+    expect(select).to_have_count(0)
+    press(trigger)
+    expect(nav.locator(".play-tools-value")).to_have_text("关")
+    press(nav.locator('[aria-haspopup="dialog"]'))
+    select.select_option("shared")
+    press(label(page.get_by_role("dialog"), "保存"))
+    expect(select).to_have_count(0)
+    press(trigger)
+    expect(nav.locator(".play-tools-value")).to_have_text("金鱼灯")
+    press(label(nav, "世界观设定"))
     tabs = page.locator(".story-tabs")
     expect(label(tabs, "世界设定")).to_have_attribute("aria-current", "page")
+    setting = page.locator(".story-settings .switch-row").filter(has_text="弹幕")
+    expect(setting.locator("input")).not_to_be_checked()
+    press(setting.locator(".switch span"))
     press(label(page.locator(".story-settings .topbar"), "返回"))
+    press(ooc)
+    expect(page.locator(".ooc-panel")).to_be_visible()
+    press(ooc)
+    press(trigger)
+    expect(danmu).to_have_attribute("aria-checked", "true")
+    expect(page.locator(".danmu")).to_have_count(1)
     press(label(nav, "规则"))
     expect(label(tabs, "规则")).to_have_attribute("aria-current", "page")
     dialog = page.locator(".rule-editor")
@@ -97,7 +184,7 @@ def audit(page, touch):
       const {db}=await import('/js/db.js');
       const s=await db.get('stories','s');
       return [s.modules,s.localModules.map(m=>[m.id,m.pack]),(await db.kvGet('modules')).map(m=>[m.id,m.pack])];
-    }""") == [{"core": True, "local": False}, [["local", "p"]], [["core", "shared"], ["long", "shared"]]]
+    }""") == [{"core": True, "long": False, "local": False}, [["local", "p"]], [["core", "shared"], ["long", "shared"]]]
 
 
 with sync_playwright() as pw:

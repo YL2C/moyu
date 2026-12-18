@@ -23,6 +23,73 @@ import { documentLines, documentStatus } from './document-reader.js';
 import { playModeSwitch } from './deeptalk.js';
 import { normalizeUsage, computeCost, fmtMoney, fmtTokens, recordUsage, getMonthSpend, getBudget, hasPrice, priceMode, CUR, getUsageLog, getRequestLog } from '../cost.js';
 
+// 图标只使用本地固定路径，菜单状态由游玩页提供。
+function toolIcon(path) {
+  return el('span', { class: 'play-tool-icon', 'aria-hidden': 'true',
+    html: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>` });
+}
+
+function playQuickMenu({ toggleDanmu, openStyle, openSettings }) {
+  const id = 'tools-' + uid();
+  const trigger = el('button', { type: 'button', class: 'play-tools-trigger', 'aria-label': '游玩快捷菜单',
+    'aria-controls': id, 'aria-expanded': 'false', onclick: event => {
+      if (!panel.hidden) return close();
+      panel.hidden = shield.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      fit();
+      observer?.observe(anchor.closest('.composer'));
+      observer?.observe(anchor.closest('.view'));
+      window.addEventListener('resize', fit);
+      document.addEventListener('keydown', escape);
+      document.addEventListener('focusin', leave);
+      if (!event.detail) danmu.focus({ preventScroll: true });
+    } }, toolIcon('M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0'));
+  // 遮挡层保留到完整 click 结束，点菜单外的选项或重写只会收起菜单。
+  const shield = el('div', { class: 'play-tools-shield', hidden: true, 'aria-hidden': 'true',
+    onclick: event => { event.stopPropagation(); close(); } });
+  const danmu = el('button', { type: 'button', role: 'switch', 'aria-label': '弹幕', onclick: toggleDanmu },
+    toolIcon('M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3ZM7 9h10M7 13h6'),
+    '弹幕', el('span', { class: 'play-tools-switch', 'aria-hidden': 'true' }));
+  const preset = el('span', { class: 'play-tools-value' });
+  const navigate = (path, name, action, value) => el('button', { type: 'button',
+    'aria-haspopup': value ? 'dialog' : null, onclick: () => { close(); action(); } },
+    toolIcon(path), name, value, el('span', { class: 'play-tools-chevron', 'aria-hidden': 'true' }));
+  const panel = el('div', { class: 'play-tools-panel', hidden: true, id, role: 'group', 'aria-label': '游玩快捷设置' },
+    danmu,
+    navigate('M4 20 18 6m-4 9 6-6a4.2 4.2 0 0 0-6-6l-6 6-3 10 9-3v-1Zm0 0H9', '文风预设', openStyle, preset),
+    el('div', { class: 'play-tools-divider' }),
+    navigate('M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z', '世界观设定', () => openSettings('setting')),
+    navigate('M9 6h11M9 12h11M9 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2', '规则', () => openSettings('rules')));
+  const anchor = el('div', { class: 'play-tools' }, trigger, shield, panel);
+  const observer = window.ResizeObserver && new window.ResizeObserver(fit);
+  function fit() {
+    const top = trigger.getBoundingClientRect().top - (window.visualViewport?.offsetTop || 0);
+    panel.style.maxHeight = Math.max(0, top - 20) + 'px';
+  }
+  function escape(event) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    close();
+    trigger.focus({ preventScroll: true });
+  }
+  function leave(event) { if (!anchor.contains(event.target)) close(); }
+  function close() {
+    if (panel.hidden) return;
+    panel.hidden = shield.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    observer?.disconnect();
+    window.removeEventListener('resize', fit);
+    document.removeEventListener('keydown', escape);
+    document.removeEventListener('focusin', leave);
+  }
+  function sync(on, styles) {
+    danmu.setAttribute('aria-checked', String(on));
+    preset.textContent = styles.length > 1 ? `已开 ${styles.length} 套` : styles[0]?.name || '关';
+    preset.title = styles.map(p => p.name).join('、');
+  }
+  return { anchor, close, sync, isOpen: () => !panel.hidden };
+}
+
 export async function render(root, { id }) {
   const story = await db.get('stories', id);
   if (!story) { toast('找不到这个故事'); setCurrentStory(null); go(''); return; }
@@ -100,19 +167,27 @@ export async function render(root, { id }) {
   const ta = el('textarea', { rows: '1', enterkeyhint: 'enter', placeholder: '自由输入…' });
   const sendBtn = el('button', { class: 'send', onclick: () => onSend() });
   const chipQuote = el('button', { class: 'bracket-btn', 'aria-label': '插入动作或心理括号', onmousedown: (e) => e.preventDefault(), onclick: () => insertAtCursor(ta, '（', '）') }, '（ ）');
-  const chipDanmu = el('button', { class: 'chip', role: 'switch', 'aria-label': '弹幕', onclick: async () => {
+  let savingDanmu = false;
+  async function toggleDanmu() {
+    if (savingDanmu) return;
+    savingDanmu = true;
     const before = story.danmu;
-    chipDanmu.disabled = true;
-    story.danmu = story.danmu === false;
+    story.danmu = before === false;
+    updateComposer();
     try {
       await db.put('stories', story);
       renderFeed({ keepScroll: true });
-      toast(story.danmu ? '已打开弹幕' : '已关闭弹幕，之后生成也不写弹幕');
-    } catch { story.danmu = before; }
-    finally { chipDanmu.disabled = false; updateComposer(); }
-  } });
+      if (!tools.isOpen()) toast(story.danmu ? '已打开弹幕' : '已关闭弹幕，之后生成也不写弹幕');
+    } catch {
+      story.danmu = before;
+      updateComposer();
+      toast('弹幕设置保存失败，请重试');
+    } finally { savingDanmu = false; }
+  }
+  const openStyle = () => openStylePresets().catch(e => toast(e.message));
+  const tools = playQuickMenu({ toggleDanmu, openStyle,
+    openSettings: tab => go('story/' + encodeURIComponent(id) + '/' + tab) });
   const chipCont = el('button', { class: 'chip continue-chip', onclick: () => send('continue', '') }, '继续');
-  const chipStyle = el('button', { class: 'chip', 'aria-haspopup': 'dialog', onclick: () => openStylePresets().catch(e => toast(e.message)) });
   const oocId = 'ooc-' + uid();
   const chipOoc = el('button', { class: 'chip', role: 'switch', 'aria-label': '出戏', 'aria-controls': oocId, onclick: () => setOoc(!st.ooc) }, '出戏');
   const statusRow = el('div', { class: 'status-row' });
@@ -128,7 +203,7 @@ export async function render(root, { id }) {
     'aria-expanded': 'true', onclick: () => setComposerCollapsed(!composer.classList.contains('document-collapsed')) },
     el('span', {}, '续写'), el('span', { 'aria-hidden': 'true', class: 'document-fold' }));
   const pickedChoices = el('div', { class: 'document-picks', hidden: true });
-  const composerTools = el('div', { class: 'bar' }, chipDanmu, chipStyle, chipOoc, el('span', { class: 'spacer' }), chipCont);
+  const composerTools = el('div', { class: 'bar' }, tools.anchor, chipOoc, el('span', { class: 'spacer' }), chipCont);
   const composer = el('div', { class: 'composer' },
     composerTitle, statusRow, pickedChoices, composerTools,
     playInputRow, oocPanel
@@ -157,11 +232,7 @@ export async function render(root, { id }) {
   root.append(el('div', { class: 'view document-play' },
     el('div', { class: 'topbar' },
       el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: () => go('') }, '‹'),
-      titleEl,
-      el('nav', { class: 'story-shortcuts', 'aria-label': '世界设定与规则' },
-        el('button', { 'aria-label': '世界设定', onclick: () => go('story/' + encodeURIComponent(id)) }, '设定'),
-        el('button', { onclick: () => go('story/' + encodeURIComponent(id) + '/rules') }, '规则')),
-      chip,
+      titleEl, chip,
       el('button', { class: 'icon-btn', 'aria-label': '更多', onclick: () => storyMenu() }, '⋯')
     ),
     playModeSwitch('story', story.id), documentTools, scroller, composer, documentFooter.bar
@@ -192,13 +263,13 @@ export async function render(root, { id }) {
 
   async function openAnnotations() {
     const clicked = await menu('批注', [
-      { key: 'danmu', label: chipDanmu.textContent },
-      { key: 'style', label: chipStyle.textContent },
+      { key: 'danmu', label: story.danmu !== false ? '弹幕：开' : '弹幕：关' },
+      { key: 'style', label: activeStyles().length ? '文风预设：开' : '文风预设：关' },
       !chipOoc.hidden && !chipOoc.disabled ? { key: 'ooc', label: st.ooc ? '回到正文' : '场外讨论' } : null,
       { key: 'director', label: '导演指令' },
     ]);
-    if (clicked === 'danmu') chipDanmu.click();
-    if (clicked === 'style') chipStyle.click();
+    if (clicked === 'danmu') toggleDanmu();
+    if (clicked === 'style') openStyle();
     if (clicked === 'ooc') chipOoc.click();
     if (clicked === 'director') editDirector();
   }
@@ -212,10 +283,7 @@ export async function render(root, { id }) {
   }
 
   function updateComposer() {
-    chipDanmu.textContent = story.danmu !== false ? '弹幕：开' : '弹幕：关';
-    chipDanmu.setAttribute('aria-checked', String(story.danmu !== false));
-    const styleOn = styleModules().some(m => story.modules?.[m.id]);
-    chipStyle.textContent = `文风预设：${styleOn ? '开' : '关'}`;
+    tools.sync(story.danmu !== false, activeStyles());
     const started = headPath().length > 0;
     const busy = !!st.streaming;
     composerTitle.disabled = busy || st.ooc;
@@ -255,7 +323,6 @@ export async function render(root, { id }) {
         el('button', { class: 'lbl', onclick: () => openRule(m), text: `情境：${m.name}（每轮都会带上，直到关掉）` }),
         el('button', { 'aria-label': '关掉情境', onclick: () => { story.manualOn[m.id] = false; saveStory(); updateComposer(); } }, '✕'))),
     ].filter(Boolean));
-    composerTools.classList.toggle('document-no-continue', !started || st.ooc);
     chipCont.style.display = started && !st.ooc ? '' : 'none';
     chipCont.disabled = busy;
     chipCont.style.opacity = busy ? .45 : 1;
@@ -308,6 +375,11 @@ export async function render(root, { id }) {
     return [...st.modules, ...(story.localModules || [])].filter(m => packs.has(m.pack));
   }
 
+  function activeStyles(modules = styleModules()) {
+    const active = new Set(modules.filter(m => story.modules?.[m.id]).map(m => m.pack));
+    return stylePacks().filter(p => active.has(p.id));
+  }
+
   function styleSnapshot(ids) {
     const sent = styleModules().filter(m => ids.includes(m.id));
     const packs = stylePacks().filter(p => p.id === story.stylePreset || sent.some(m => m.pack === p.id));
@@ -319,7 +391,7 @@ export async function render(root, { id }) {
     updateComposer();
     const all = styleModules();
     const packs = stylePacks().filter(p => all.some(m => m.pack === p.id));
-    const active = packs.filter(p => all.some(m => m.pack === p.id && story.modules?.[m.id]));
+    const active = activeStyles(all);
     const keep = '__keep_story_styles';
     const select = el('select', { 'aria-label': '主文风' },
       el('option', { value: '' }, '关闭文风预设'),
@@ -1589,6 +1661,7 @@ export async function render(root, { id }) {
   void resumePending(false);
   const destroy = () => {
     destroyed = true;
+    tools.close();
     lineNumbers.disconnect();
     clearInterval(archTimer);
     window.removeEventListener('moyu:checkpoint', onCheckpoint);
@@ -1605,6 +1678,7 @@ export async function render(root, { id }) {
   destroy.onIdle = (fn) => { idleCbs.add(fn); return () => idleCbs.delete(fn); };
   // 转发任务切页时只脱离前台订阅，服务器继续生成；回来后按已保存编号接回。
   destroy.background = () => {
+    tools.close();
     const node = st.streaming && nodes.get(st.streaming.id);
     if (node?.relayJob && !st.streaming.ctrl.signal.aborted) st.streaming.ctrl.abort('leave');
   };

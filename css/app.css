@@ -419,25 +419,79 @@ a { color: var(--accent); }
 .settings-section > summary { cursor: pointer; font-weight: 600; color: var(--text); }
 .settings-section[open] > summary { margin-bottom: 12px; }
 .settings-section .card { margin: 8px 0; }
+/* 游玩快捷菜单。面板跟随输入栏，正文滚动不会带走锚点。 */
+.document-play .composer .bar { overflow: visible; align-items: center; gap: 8px; margin-bottom: 5px; }
+.document-play .bar > .chip { position: relative; padding: 7px 15px; min-height: 36px; font-size: 14px; }
+.document-play .bar > .chip::before { content: ""; position: absolute; inset: -5px 0; }
+.play-tools { position: relative; flex: none; }
+.play-tools-trigger {
+  position: relative; display: grid; place-items: center; width: 44px; height: 44px;
+  margin: -3px -3px -3px 0; border: 0; background: none; cursor: pointer; color: var(--text);
+}
+.play-tools-trigger::before {
+  content: ""; position: absolute; inset: 3px; border-radius: 50%;
+  background: var(--card); border: 1px solid var(--line);
+}
+.play-tool-icon { display: grid; place-items: center; flex: none; }
+.play-tools-trigger .play-tool-icon { position: relative; }
+.play-tools-trigger[aria-expanded="true"] { z-index: 21; color: var(--card); }
+.play-tools-trigger[aria-expanded="true"]::before { background: var(--accent); border-color: var(--accent); }
+.play-tools-trigger[aria-expanded="true"] .play-tool-icon { transform: rotate(90deg); }
+.play-tools-shield { position: fixed; inset: 0; z-index: 20; touch-action: none; cursor: default; }
+body:has(.play-tools-trigger[aria-expanded="true"]) #toast {
+  top: calc(var(--vv-top, 0px) + env(safe-area-inset-top) + 12px); bottom: auto;
+}
+.play-tools-panel {
+  position: absolute; z-index: 21; bottom: calc(100% + 10px); left: 3px;
+  width: min(240px, 100vw - 32px); padding: 6px; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--card); border: 1px solid var(--line); border-radius: 19px;
+  box-shadow: 0 10px 32px rgb(40 28 12 / 14%), 0 2px 6px rgb(40 28 12 / 7%);
+  transform-origin: 18px bottom;
+}
+.play-tools-panel button {
+  display: flex; width: 100%; min-height: 50px; align-items: center; gap: 10px;
+  padding: 7px 11px 7px 7px; background: transparent; border: 0; border-radius: 13px;
+  font-size: 15px; text-align: left; white-space: nowrap; cursor: pointer;
+}
+.play-tools-panel .play-tool-icon {
+  width: 32px; height: 32px; border-radius: 50%; background: var(--accent-soft); color: var(--dialogue);
+}
+.play-tools-panel .play-tool-icon svg { width: 18px; height: 18px; }
+.play-tools-value {
+  font-size: 13px; color: var(--text2); margin-left: auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.play-tools-chevron {
+  flex: none; width: 7px; height: 7px; margin-right: 3px; margin-left: auto;
+  border: solid var(--text3); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
+}
+.play-tools-value + .play-tools-chevron { margin-left: 0; }
+.play-tools-divider { height: 1px; background: var(--line); margin: 3px 10px 3px 49px; }
+.play-tools-switch { flex: none; margin-left: auto; width: 38px; height: 23px; border-radius: 20px; background: var(--line); padding: 3px; }
+.play-tools-switch::after {
+  content: ""; display: block; width: 17px; height: 17px; border-radius: 50%;
+  background: white; box-shadow: 0 1px 3px rgb(0 0 0 / 18%);
+}
+.play-tools-panel [aria-checked="true"] .play-tools-switch { background: var(--accent); }
+.play-tools-panel [aria-checked="true"] .play-tools-switch::after { transform: translateX(15px); }
+.play-tools-panel button:active { background: var(--accent-soft); }
+.play-tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) {
+  .play-tools-panel button:hover { background: var(--accent-soft); }
+  .play-tools-trigger:hover::before { border-color: var(--accent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .play-tools-trigger .play-tool-icon, .play-tools-switch::after { transition: transform .16s ease; }
+  .play-tools-panel { animation: play-tools-open .16s ease-out; }
+}
+@keyframes play-tools-open {
+  from { opacity: 0; transform: translateY(5px) scale(.97); }
+}
+
 /* 故事设定与规则 */
-.story-shortcuts { display: flex; flex: none; align-items: center; position: relative; }
-.story-shortcuts::before {
-  content: ""; position: absolute; inset: 5px 0; pointer-events: none;
-  border-radius: 9px; background: var(--accent-soft);
-}
-.story-shortcuts button {
-  position: relative; min-width: 44px; min-height: 44px; padding: 0 8px;
-  border: 0; background: transparent; color: var(--text); font-size: 13px; cursor: pointer;
-}
-.story-shortcuts button + button::before {
-  content: ""; position: absolute; left: 0; inset-block: 14px; border-left: 1px solid var(--accent);
-}
-.story-shortcuts button:active { color: var(--accent); }
-.document-play .topbar .model-chip { max-width: min(23vw, 175px); }
 .document-play .topbar .icon-btn, .story-settings .topbar .icon-btn { width: 44px; height: 44px; }
 @media (max-width: 420px) {
   .document-play .topbar { padding-inline: 3px; gap: 3px; }
-  .document-play .topbar .model-chip { max-width: 18vw; padding-inline: 7px; }
 }
 .story-navigation.wrap { flex: none; width: 100%; padding-block: 10px; }
 .story-tabs { display: flex; }
@@ -502,7 +556,7 @@ a { color: var(--accent); }
 .switch-row .rule-content small { color: var(--text2); font-size: 12.5px; }
 .rule-content:active, .rule-pack > summary:active { background: var(--accent-soft); }
 @media (hover: hover) {
-  .rule-content:hover, .rule-pack > summary:hover, .story-shortcuts button:hover { color: var(--accent); }
+  .rule-content:hover, .rule-pack > summary:hover { color: var(--accent); }
 }
 .rule-link { cursor: pointer; padding: 5px; border: 0; color: var(--accent); background: transparent; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
 .rule-source { padding-bottom: 14px; font-size: 13px; color: var(--text2); }
