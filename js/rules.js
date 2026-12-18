@@ -97,6 +97,7 @@ export async function groupModules(ids, name) {
   const selected = new Set(ids), mods = await getModules();
   const found = mods.filter(m => selected.has(m.id));
   if (!found.length) return;
+  if (found.some(row => !canEditRule(row))) throw new Error('所选规则中有只读条目。');
   const pack = { id: uid(), name: name.trim() || '我的预设', kind: 'preset', count: found.length, importedAt: Date.now() };
   for (const m of found) m.pack = pack.id;
   await saveModules(mods);
@@ -108,21 +109,75 @@ export async function deleteModules(ids) {
   const selected = new Set(ids), mods = await getModules();
   const removed = mods.filter(m => selected.has(m.id));
   if (!removed.length) return 0;
+  if (removed.some(row => !canEditRule(row))) throw new Error('所选规则中有只读条目。');
   const packs = (await db.kvGet('packs', null)) || [];
   const remaining = mods.filter(m => !selected.has(m.id));
   const removedPacks = packs.filter(p => removed.some(m => m.pack === p.id) && !remaining.some(m => m.pack === p.id));
-  await db.kvSet('modules.undo', { mods: removed, packs: removedPacks, at: Date.now() });
+  await db.kvSet('modules.undo', { mods: removed, packs: removedPacks, order: mods.map(row => row.id), at: Date.now() });
   await saveModules(remaining);
   await db.kvSet('packs', packs.filter(p => !removedPacks.some(x => x.id === p.id)));
   return removed.length;
+}
+
+export function restoreRuleOrder(modules, undo) {
+  const rows = new Map(modules.map(row => [row.id, row]));
+  for (const row of undo.mods) if (!rows.has(row.id)) rows.set(row.id, row);
+  const order = [...new Set([...(undo.order || []), ...rows.keys()])];
+  return order.map(id => rows.get(id)).filter(Boolean);
 }
 
 export async function undoModuleDelete() {
   const undo = await db.kvGet('modules.undo', null);
   if (!undo) return 0;
   const mods = await getModules(), packs = (await db.kvGet('packs', null)) || [];
-  await saveModules([...mods, ...undo.mods.filter(m => !mods.some(x => x.id === m.id))]);
+  await saveModules(restoreRuleOrder(mods, undo));
   await db.kvSet('packs', [...packs, ...undo.packs.filter(p => !packs.some(x => x.id === p.id))]);
   await db.del('kv', 'modules.undo');
   return undo.mods.length;
+}
+
+export const canEditRule = rule => rule?.readOnly !== true && rule?.readonly !== true && rule?.editable !== false;
+
+// 只把用户改过的字段写回最新记录。来源由调用者手中的集合决定，不能按包名推断。
+export async function saveRule(existing, changes, storyId) {
+  const update = list => {
+    if (!existing) return [...list, changes];
+    const index = list.findIndex(row => row.id === existing.id);
+    if (index < 0) throw new Error('这条规则已经删除，请重新打开列表。');
+    if (!canEditRule(list[index])) throw new Error('这条规则只可查看。');
+    const next = list.slice();
+    next[index] = { ...list[index], ...changes };
+    return next;
+  };
+  if (storyId) {
+    const saved = await db.updateStory(storyId, current => {
+      if (!current) throw new Error('故事已经删除。');
+      return { ...current, localModules: update(current.localModules || []), updatedAt: Date.now() };
+    });
+    return saved.localModules.find(row => row.id === existing.id);
+  }
+  return db.kvUpdate(['modules'], values => {
+    const modules = update(values.modules || []);
+    return { values: { modules }, result: modules.find(row => row.id === (existing || changes).id) };
+  });
+}
+
+export async function deleteStoryRules(storyId, ids) {
+  const selected = new Set(ids);
+  return db.updateStory(storyId, current => {
+    if (!current) throw new Error('故事已经删除。');
+    const list = current.localModules || [];
+    const mods = list.filter(row => selected.has(row.id));
+    if (!mods.length) throw new Error('找不到要删除的规则。');
+    if (mods.some(row => !canEditRule(row))) throw new Error('所选规则中有只读条目。');
+    const modules = { ...current.modules };
+    const enabled = {};
+    for (const { id } of mods) {
+      if (Object.hasOwn(modules, id)) enabled[id] = modules[id];
+      delete modules[id];
+    }
+    return { ...current, updatedAt: Date.now(), modules,
+      localModules: list.filter(row => !selected.has(row.id)),
+      moduleDeleteUndo: { mods, enabled, order: list.map(row => row.id) } };
+  });
 }

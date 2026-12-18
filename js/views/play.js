@@ -13,6 +13,7 @@ import { storyGuestContext } from '../story-guest-recall.js';
 import { pendingChapters, runArchivist, archivingNow } from '../memory.js';
 import { DEFAULT_EVERY } from './memory.js';
 import { getPacks } from '../tavern.js';
+import { editStoryRule } from './rules-ui.js';
 import { parseReply, paragraphs, optionsForReply, replyForContext } from '../parse.js';
 import { recoverableOutput, stripReasoning } from '../reasoning.js';
 import { CHOICE_LABELS, expandOptionInput, choiceInput, toggleChoice } from '../personal.js';
@@ -156,7 +157,11 @@ export async function render(root, { id }) {
   root.append(el('div', { class: 'view document-play' },
     el('div', { class: 'topbar' },
       el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: () => go('') }, '‹'),
-      titleEl, chip,
+      titleEl,
+      el('nav', { class: 'story-shortcuts', 'aria-label': '世界设定与规则' },
+        el('button', { 'aria-label': '世界设定', onclick: () => go('story/' + encodeURIComponent(id)) }, '设定'),
+        el('button', { onclick: () => go('story/' + encodeURIComponent(id) + '/rules') }, '规则')),
+      chip,
       el('button', { class: 'icon-btn', 'aria-label': '更多', onclick: () => storyMenu() }, '⋯')
     ),
     playModeSwitch('story', story.id), documentTools, scroller, composer, documentFooter.bar
@@ -247,7 +252,7 @@ export async function render(root, { id }) {
         el('span', { class: 'lbl', onclick: () => autoArchive(true), text: '整理前情失败：' + st.archiveError + '（点这里重试）' }),
         el('button', { 'aria-label': '关掉', onclick: () => { st.archiveError = null; updateComposer(); } }, '✕')) : null,
       ...manualMods().filter((m) => story.manualOn[m.id]).map((m) => el('div', { class: 'status' },
-        el('span', { class: 'lbl', text: `情境：${m.name}（每轮都会带上，直到关掉）` }),
+        el('button', { class: 'lbl', onclick: () => openRule(m), text: `情境：${m.name}（每轮都会带上，直到关掉）` }),
         el('button', { 'aria-label': '关掉情境', onclick: () => { story.manualOn[m.id] = false; saveStory(); updateComposer(); } }, '✕'))),
     ].filter(Boolean));
     composerTools.classList.toggle('document-no-continue', !started || st.ooc);
@@ -1328,14 +1333,43 @@ export async function render(root, { id }) {
     toast('之后的回复用「' + connLabel(st.conn) + '」');
   }
 
+  function openRule(rule, refresh) {
+    editStoryRule(story, rule, async () => {
+      st.modules = await getModules();
+      updateComposer();
+      refresh?.();
+    });
+  }
+
+  function manualRules() {
+    const panel = sheet({ title: '情境规则' });
+    const draw = () => {
+      panel.body.replaceChildren(...manualMods().map(rule => {
+        const input = el('input', { type: 'checkbox', checked: !!story.manualOn[rule.id],
+          'aria-label': '打开情境 ' + rule.name, onchange: () => {
+            story.manualOn[rule.id] = input.checked;
+            void saveStory();
+            updateComposer();
+          } });
+        return el('div', { class: 'switch-row rule-row' },
+          el('button', { class: 'lbl rule-content', onclick: () => openRule(rule, draw) }, rule.name,
+            el('small', {}, (rule.text?.length || 0) + ' 字')),
+          el('label', { class: 'switch' }, input, el('span')));
+      }));
+      if (!panel.body.childElementCount) panel.close();
+    };
+    draw();
+    panel.foot.append(el('button', { class: 'btn primary', onclick: panel.close }, '完成'));
+  }
+
   async function storyMenu() {
     const leaves = branchList().length;
     const started = headPath().length > 0;
     const k = await menu(story.title || '故事', [
       started ? { key: 'ooc', label: st.ooc ? '退出出戏' : '出戏', hint: '问设定、商量走向，不推进剧情' } : null,
       { key: 'dir', label: st.director.trim() ? '修改导演指令' : '导演指令', hint: '只对下一轮生效的要求，不写进规则' },
-      ...manualMods().map((m) => ({ key: 'mod:' + m.id, label: `情境：${m.name}${story.manualOn[m.id] ? '  ✓ 开着' : '（关着）'}`, hint: story.manualOn[m.id] ? '点一下关掉' : '点一下打开，之后每轮都带上这个模块' })),
-      { key: 'edit', label: '世界设定与规则', hint: '世界设定、开场、弹幕/选项开关、规则和模块；角色在底部“角色”里' },
+      { key: 'edit', label: '世界设定与规则', hint: '世界设定、开场、规则包、弹幕与选项' },
+      manualMods().length ? { key: 'manual', label: '情境规则', hint: '打开后每轮发送，直到手动关闭' } : null,
       { key: 'memory', label: '记忆（前情档案）', hint: (() => { const pc = pendingChapters(headPath()); return pc.cp ? `整理到第 ${pc.upTo} 章${pc.pending.length ? `，还有 ${pc.pending.length} 章没整理` : ''}` : '还没整理过；也在这里设每几章整理一次'; })() },
       { key: 'branch', label: `分支${leaves > 1 ? `（${leaves} 条）` : ''}`, hint: '重写或回退后留下的其他走向' },
       { key: 'cost', label: '花费', hint: '这个故事和本月花了多少' },
@@ -1345,13 +1379,8 @@ export async function render(root, { id }) {
       { key: 'refresh', label: '检查更新并刷新' },
     ]);
     if (!k) return;
-    if (k.startsWith('mod:')) {
-      const mid = k.slice(4);
-      story.manualOn[mid] = !story.manualOn[mid];
-      await saveStory();
-      updateComposer();
-      toast(story.manualOn[mid] ? '已打开，下一轮起带上' : '已关掉');
-    } else if (k === 'ooc') setOoc(!st.ooc);
+    if (k === 'manual') manualRules();
+    else if (k === 'ooc') setOoc(!st.ooc);
     else if (k === 'dir') editDirector();
     else if (k === 'edit') go(`story/${encodeURIComponent(story.id)}`);
     else if (k === 'memory') go(`memory/${encodeURIComponent(story.id)}`);
@@ -1501,7 +1530,11 @@ export async function render(root, { id }) {
       el('div', { class: 'card', style: { fontSize: '14px', lineHeight: 1.7 } },
         el('div', {}, '角色卡：', i.cards?.length ? i.cards.join('、') : '无'),
         el('div', {}, '在场（会提醒禁止清单）：', i.present?.length ? i.present.join('、') : '无'),
-        el('div', {}, '规则模块：', i.modules?.length ? i.modules.join('、') : '无')),
+        el('div', {}, '规则模块：', i.modules?.length ? i.modules.map((name, index) => {
+          const rule = [...st.modules, ...(story.localModules || [])].find(row => row.id === i.moduleIds?.[index]);
+          return rule ? el('button', { class: 'rule-link', onclick: () => { s.close(); openRule(rule); } }, name)
+            : el('span', {}, (index ? '、' : '') + name);
+        }) : '无')),
       ...(i.parts || []).map((p) => block(`${p.label} · ${p.chars.toLocaleString()} 字`, p.text)),
       block(`剧情对话 · ${i.historyChars.toLocaleString()} 字`, ctx.messages.map((m) => `【${m.role === 'user' ? '玩家' : 'GM'}】\n${m.content}`).join('\n\n')),
       i.tail ? block('末尾提醒（贴在最后一条玩家消息里）', i.tail.trim(), true) : null,

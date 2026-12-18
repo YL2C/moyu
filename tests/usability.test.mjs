@@ -1849,3 +1849,108 @@ test('番外新建和重写重检，续写复用已保存证据，真实写作�
     assert.match(root.textContent, /这是一篇番外/);
   } finally { dispose(); }
 });
+
+test('共用和故事规则使用同一详情，保存双向同步，选择、开关、来源和顺序独立', async () => {
+  const { setCurrentStory } = await import('../js/state.js');
+  const { story } = await seedStory();
+  const shared = { id:'g', pack:'gp', name:'核心', text:'正文\r\n第二行', mode:'always', note:' 原注 ', order:32 };
+  const local = { id:'l', pack:'lp', name:'住址', text:'小巷', keywords:'街道', mode:'keyword', defaultOn:false, order:12 };
+  const globalList = [shared, {...shared,id:'g2',name:'节奏',readOnly:true}];
+  await saveModules(globalList);
+  await db.kvSet('packs',[{id:'gp',name:'金鱼灯',kind:'preset'}]);
+  Object.assign(story, { modules:{g:true,l:false,l2:true}, packs:[{id:'lp',name:'世界书',kind:'world'}],
+    localModules:[local,{...local,id:'l2',name:'人物',defaultOn:true}] });
+  await db.put('stories',story);
+  const sentIds = (source, modules) => buildContext(source, [{role:'user',text:'街道'}], {modules}).info.moduleIds;
+  assert.deepEqual(sentIds(story, globalList), ['g','l2']);
+  const other = {...story,id:'other'};
+  await db.put('stories',other);
+  setCurrentStory(story.id);
+  const row = id => root.querySelector('[data-rule-id="'+id+'"]');
+  const dialog = () => document.querySelector('.rule-editor');
+  const save = async () => {
+    button('保存',dialog()).click();
+    await wait(()=>!dialog());
+  };
+  let dispose = await storyView.render(root,{ id:story.id,tab:'rules' });
+  try {
+    const group = row('g').closest('details');
+    group.open = true;
+    const check = row('g').querySelector('.rule-select input'), toggle = row('g').querySelector('.switch input');
+    check.click();
+    assert.ok(check.checked && toggle.checked && !dialog());
+    toggle.click();
+    assert.ok(check.checked && !toggle.checked && !dialog());
+    toggle.click();
+    assert.equal(button('编辑',row('g')),undefined);
+    row('g').querySelector('.rule-content span').click();
+    assert.ok(check.checked && toggle.checked);
+    const name = dialog().querySelector('[aria-label="名字"]');
+    name.value='   ';
+    button('保存',dialog()).click();
+    await wait(()=>document.querySelector('#toast').textContent==='起个名字');
+    name.value='新核心';
+    await save();
+    assert.ok(group.open && check.checked && toggle.checked);
+    assert.match(row('g').textContent,/新核心/);
+    assert.deepEqual(await getModules(),[{...shared,name:'新核心'},globalList[1]]);
+    row('g2').querySelector('.rule-content').click();
+    assert.ok(dialog().querySelector('textarea').readOnly);
+    assert.equal(button('保存',dialog()),undefined);
+    assert.equal(button('删除',dialog()),undefined);
+    button('关闭',dialog()).click();
+
+    row('l').closest('details').open=true;
+    row('l').querySelector('.rule-content small').click();
+    dialog().querySelector('[aria-label="关键词"]').value='河边';
+    dialog().querySelector('textarea').value='河边的小巷';
+    await save();
+    assert.match(row('l').textContent,/河边 · 5 字/);
+    assert.equal(row('l').querySelector('.switch input').checked,false);
+    dispose(); root.replaceChildren();
+    dispose = await settings.render(root,{section:'modules'});
+    assert.match(row('g').textContent,/新核心/);
+    button('编辑',row('l')).click();
+    assert.equal(dialog().querySelector('textarea').value,'河边的小巷');
+    dialog().querySelector('[aria-label="名字"]').value='新住址';
+    await save();
+    row('g').querySelector('.rule-content').click();
+    dialog().querySelector('textarea').value='修改正文';
+    await save();
+    dispose(); root.replaceChildren();
+    dispose = await storyView.render(root,{id:story.id,tab:'rules'});
+    assert.match(row('g').textContent,/4 字/);
+    assert.match(row('l').textContent,/新住址/);
+    const current = await db.get('stories',story.id);
+    assert.deepEqual(current.localModules,[{...local,text:'河边的小巷',keywords:'河边',name:'新住址'},story.localModules[1]]);
+    assert.deepEqual(current.packs,story.packs);
+    assert.deepEqual(sentIds(current, await getModules()), ['g','l2']);
+    assert.deepEqual(current.modules,story.modules);
+    assert.deepEqual(await getModules(),[{...shared,name:'新核心',text:'修改正文'},globalList[1]]);
+    assert.deepEqual(await db.get('stories','other'),other);
+  } finally { dispose(); setCurrentStory(null); }
+});
+
+test('故事规则删除和撤销保留原位置及启用状态，整包开关按默认值恢复', async () => {
+  const {story} = await seedStory();
+  story.packs = [{id:'pack',name:'设定包',kind:'world'}];
+  story.localModules = ['a','b','c'].map(id=>({id,pack:'pack',name:id,text:id,mode:'always',defaultOn:id!=='b'}));
+  story.modules = { a:true, b:false, c:true };
+  await db.put('stories',story);
+  const dispose = await storyView.render(root,{id:story.id,tab:'rules'});
+  try {
+    const master = root.querySelector('.rule-pack-with-master > .switch input');
+    master.click();
+    assert.ok([...root.querySelectorAll('.rule-row .switch input')].every(input=>!input.checked));
+    master.click();
+    root.querySelector('[data-rule-id="a"] .rule-content').click();
+    button('删除',document.querySelector('.rule-editor')).click();
+    await wait(()=>!document.querySelector('.rule-editor'));
+    assert.deepEqual((await db.get('stories',story.id)).localModules,story.localModules.slice(1));
+    button('撤销上次删除',root).click();
+    await wait(()=>root.querySelector('[data-rule-id="a"]'));
+    const saved = await db.get('stories',story.id);
+    assert.deepEqual(saved.localModules,story.localModules);
+    assert.deepEqual(saved.modules,story.modules);
+  } finally { dispose(); }
+});

@@ -4,7 +4,7 @@ import { db, exportAll, importData, storageInfo } from '../db.js';
 import { isMigrationFile } from '../migration.js';
 import { el, uid, toast, sheet, saveFile, pickFile, pickRawFile, APP_VERSION, promptText } from '../util.js';
 import { readPwaStatus } from '../pwa-update.js';
-import { getConnections, getDefaultConnId, setDefaultConnId, getMemoryConnId, setMemoryConnId, canUseMemoryConnection, getDefaultRules, getPrefs, setPrefs, connLabel, go, getModules, saveModules, modulesFromMarkdown, modulesToMarkdown, isReadingColor, DEFAULT_PREFS, READING_THEMES, READING_DIMENSIONS, readingTheme, readingDimension } from '../state.js';
+import { getConnections, getDefaultConnId, setDefaultConnId, getMemoryConnId, setMemoryConnId, canUseMemoryConnection, getDefaultRules, getPrefs, setPrefs, connLabel, go, getModules, getCurrentStory, modulesFromMarkdown, modulesToMarkdown, isReadingColor, DEFAULT_PREFS, READING_THEMES, READING_DIMENSIONS, readingTheme, readingDimension } from '../state.js';
 import { listReadingFonts, importReadingFont, deleteReadingFont } from '../reading-fonts.js';
 import { FORMAT_LABEL, normalizeUrl, guessFormat, testConnection, listModels } from '../api.js';
 import { canCheckFlexTools, checkFlexTools } from '../flex-tool-check.js';
@@ -14,13 +14,13 @@ import { getRelay, saveRelay, testRelay } from '../relay.js';
 import { DEFAULT_RULES } from '../prompt.js';
 import { getMonthSpend, getBudget, setBudget, fmtTokens, CUR, priceLabel } from '../cost.js';
 import { getTemplates, saveTemplates, getBase, saveBase, DEFAULT_BASE, builtinTemplates, newTemplate, SCOPES } from '../fanwai.js';
-import { detectKind, getPacks, deleteGlobalPack, KIND_LABEL, readTavernFile } from '../tavern.js';
+import { detectKind, getPacks, readTavernFile } from '../tavern.js';
 import { importFlow, importTavernResult } from './packs-ui.js';
 import { openWordImport } from './word-import.js';
 import { migrationControls, openMigrationDialog } from './migration.js';
 import { cloudBackupControls } from './cloud-backup.js';
 import { rulePanel, collapseSettings, editRuleModule } from './rules-ui.js';
-import { importMarkdownPack, importRuleJsonPack, ruleJsonEntries, groupModules, deleteModules, undoModuleDelete, undoWordImport, WORD_IMPORT_UNDO } from '../rules.js';
+import { importMarkdownPack, importRuleJsonPack, ruleJsonEntries, groupModules, deleteModules, deleteStoryRules, undoModuleDelete, undoWordImport, WORD_IMPORT_UNDO } from '../rules.js';
 
 async function importRuleFile(onImported) {
   const file = await pickRawFile('.docx,.md,.markdown,.txt,.json,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain,application/json');
@@ -141,7 +141,8 @@ export async function render(root, { section }) {
     appearanceLinks, el('div', { class: 'scroll' }, wrap)
   ));
 
-  let backupView;
+  let backupView, ruleEditor;
+  const onOpen = editor => { ruleEditor = editor; };
   async function draw() {
     backupView?.abort();
     const backup = backupView = new AbortController();
@@ -243,11 +244,11 @@ export async function render(root, { section }) {
     const allMods = await getModules();
     const mods = allMods.filter((m) => !m.pack);
     const packs = (await getPacks()).filter((p) => allMods.some((m) => m.pack === p.id));
-    const modTitle = el('div', { class: 'section-title', id: 'sec-modules', text: '规则模块（所有故事共用，每个故事自己选启用哪些）' });
+    const modTitle = el('div', { class: 'section-title', id: 'sec-modules', text: '规则管理' });
     wrap.append(modTitle);
-    const modCard = el('div', { class: 'card' });
+    const modCard = el('div', { class: 'card' }, el('strong', {}, '共用规则模块'));
     if (!mods.length && !packs.length) modCard.append(el('div', { class: 'hint', style: { marginTop: 0, marginBottom: '10px' } }, '模块是可以在多个故事之间复用的规则块，比如“文风”和“弹幕写法”。支持导入 Word、Markdown、TXT 和 JSON。'));
-    modCard.append(rulePanel({ mods: allMods, packs, onEdit: editModule,
+    modCard.append(rulePanel({ mods: allMods, packs, onOpen, onDeleted: draw,
       onGroup: async (ids) => {
         const name = await promptText({ title: '归为同一份预设', placeholder: '填写预设名称', multiline: false });
         if (!name?.trim()) return;
@@ -262,7 +263,7 @@ export async function render(root, { section }) {
       onUndo: async () => { const n = await undoModuleDelete(); await draw(); toast(n ? `已恢复 ${n} 条规则` : '没有可以撤销的删除'); },
     }));
     modCard.append(el('div', { class: 'row', style: { marginTop: '10px' } },
-      el('button', { class: 'btn small primary', onclick: () => editModule(null) }, '＋ 新模块'),
+      el('button', { class: 'btn small primary', onclick: () => onOpen(editRuleModule(null, { onSaved: draw })) }, '＋ 新模块'),
       el('button', { class: 'btn small', onclick: async () => { if (await importFlow(null)) draw(); } }, '导入酒馆文件'),
       el('button', { class: 'btn small', onclick: () => importRuleFile(draw) }, '导入文件'),
       (await db.kvGet(WORD_IMPORT_UNDO, null)) ? el('button', { class: 'btn small ghost', onclick: async () => {
@@ -270,6 +271,18 @@ export async function render(root, { section }) {
       } }, '撤销上次 Word 导入') : null,
       mods.length ? el('button', { class: 'btn small ghost', onclick: async () => { await saveFile('墨游_规则模块.md', modulesToMarkdown(await getModules()), 'text/markdown'); } }, '导出') : null));
     wrap.append(modCard);
+    const currentId = getCurrentStory();
+    const current = currentId && await db.get('stories', currentId);
+    if (current?.localModules?.length) {
+      wrap.append(el('div', { class: 'card' },
+        el('strong', {}, '仅限当前故事 · ' + current.title),
+        rulePanel({ storyId: currentId, mods: current.localModules, packs: current.packs, onOpen, onDeleted: draw,
+          onDelete: async ids => {
+            if (!confirm(`删除本故事所选 ${ids.length} 条局部规则？角色卡保留。`)) return;
+            await deleteStoryRules(currentId, ids);
+            await draw();
+          } })));
+    }
 
     // ── 番外 ──
     const tpls = await getTemplates();
@@ -811,44 +824,6 @@ export async function render(root, { section }) {
     ].filter(Boolean));
   }
 
-  // ───── 酒馆导入的包：看条目 / 删除 ─────
-  function showPack(p, pm) {
-    const s = sheet({ title: '📦 ' + p.name });
-    s.body.append(el('div', { class: 'hint', style: { marginTop: 0 } }, `${KIND_LABEL[p.kind] || '导入'} · ${pm.length} 条 · 来自 ${p.file || '导入的文件'}。点一条可以修改；每个故事在“世界设定与规则 → 规则”里整包或逐条开关。`));
-    const list = el('div', { class: 'card' });
-    for (const m of pm) {
-      list.append(el('div', { class: 'switch-row', style: { cursor: 'pointer' }, onclick: () => { s.close(); editModule(m); } },
-        el('div', { class: 'lbl' }, m.name, el('small', { text: `${MODULE_MODES[m.mode] || ''}${m.mode === 'keyword' && m.keywords ? '：' + m.keywords.slice(0, 40) : ''} · ${m.text.length} 字${m.defaultOn === false ? ' · 原本关着' : ''}` })),
-        el('span', { class: 'muted', text: '›' })));
-    }
-    s.body.append(list);
-    s.foot.append(
-      el('button', { class: 'btn danger', style: { marginRight: 'auto' }, onclick: async () => {
-        if (!confirm(`删除「${p.name}」的全部 ${pm.length} 条？已经在用它的故事也会一起去掉。`)) return;
-        await deleteGlobalPack(p.id);
-        s.close(); toast('已删除'); draw();
-      } }, '删除整包'),
-      el('button', { class: 'btn primary', onclick: () => s.close() }, '关闭'));
-  }
-
-  function editModule(existing) {
-    editRuleModule(existing, {
-      onSave: async m => {
-        const list = await getModules();
-        const i = list.findIndex(x => x.id === m.id);
-        if (i >= 0) list[i] = m; else list.push(m);
-        await saveModules(list);
-        toast(existing ? '模块已保存' : '模块已添加。记得在故事的“规则”里启用它');
-        await draw();
-      },
-      onDelete: existing && (async m => {
-        await deleteModules([m.id]);
-        toast('已删除');
-        await draw();
-      }),
-    });
-  }
-
   // ───── 番外模板编辑 ─────
   async function editTemplate(existing) {
     const isNew = !existing;
@@ -907,5 +882,5 @@ export async function render(root, { section }) {
   if (section === 'connections') requestAnimationFrame(() => document.getElementById('sec-connections')?.scrollIntoView({ block: 'start' }));
   if (section === 'fanwai') requestAnimationFrame(() => document.getElementById('sec-fanwai')?.scrollIntoView({ block: 'start' }));
   if (section === 'modules') requestAnimationFrame(() => document.getElementById('sec-modules')?.scrollIntoView({ block: 'start' }));
-  return () => backupView?.abort();
+  return () => { ruleEditor?.close(); backupView?.abort(); };
 }

@@ -5,10 +5,10 @@ import { el, sheet, toast, uid } from '../util.js';
 import { getConnections, connLabel, getModules, go, setCurrentStory, watchStory, PLAY_KEYS } from '../state.js';
 import { DEFAULT_RULES, worldEntries, worldEntryTriggers } from '../prompt.js';
 import { getPacks, deleteStoryPack, KIND_LABEL } from '../tavern.js';
-import { packToggle, importFlow } from './packs-ui.js';
-import { rulePanel, editRuleModule } from './rules-ui.js';
+import { importFlow } from './packs-ui.js';
+import { rulePanel } from './rules-ui.js';
 import { openWordImport } from './word-import.js';
-import { undoWordImport } from '../rules.js';
+import { deleteStoryRules, restoreRuleOrder, undoWordImport } from '../rules.js';
 import { readStoryIndex, saveStoryIndexNotes, STORY_INDEX_LIMIT, STORY_INDEX_FIELDS, STORY_INDEX_FIELD_LIMIT } from '../deeptalk-story-index.js';
 
 function sw(checked, onchange) {
@@ -26,49 +26,71 @@ export async function render(root, { id, tab = 'setting' }) {
   let saveTimer = 0;
   let entryEditor;
   const savedHint = el('span', { class: 'muted', style: { fontSize: '12px' } });
-  const saveNow = async () => {
-    story.updatedAt = Date.now();
-    try {
-      await db.updateStory(id, current => {
-        if (!current) throw new Error('故事已删除');
-        return { ...story, ...Object.fromEntries(PLAY_KEYS.filter(key => key !== 'updatedAt' && Object.hasOwn(current, key))
-          .map(key => [key, current[key]])), worldEntries: current.worldEntries };
-      });
-      savedHint.textContent = '已保存';
-      setTimeout(() => { savedHint.textContent = ''; }, 1500);
-    } catch {}
+  // 详情编辑器单独提交规则。自动保存只写本页实际改过的字段，避免旧快照覆盖新正文。
+  const dirty = new Set();
+  let saving = Promise.resolve(true);
+  const saveNow = (...keys) => {
+    clearTimeout(saveTimer);
+    keys.forEach(key => dirty.add(key));
+    if (!dirty.size) return saving;
+    const fields = [...dirty];
+    dirty.clear();
+    const patch = structuredClone(Object.fromEntries(fields.map(key => [key, story[key]])));
+    saving = saving.then(async () => {
+      try {
+        await db.updateStory(id, current => {
+          if (!current) throw new Error('故事已删除');
+          const next = { ...current, ...patch, updatedAt: Date.now() };
+          if ('moduleDeleteUndo' in patch && !patch.moduleDeleteUndo) delete next.moduleDeleteUndo;
+          return next;
+        });
+        savedHint.textContent = '已保存';
+        setTimeout(() => { savedHint.textContent = ''; }, 1500);
+        return true;
+      } catch (error) {
+        fields.forEach(key => dirty.add(key));
+        toast(error.message || '保存失败，请重试');
+        return false;
+      }
+    });
+    return saving;
   };
-  const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 500); };
+  const saveSoon = key => {
+    dirty.add(key);
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveNow(), 500);
+  };
+  const navigate = async path => { if (await saveNow()) go(path); };
 
   const body = el('div', { class: 'wrap' });
-  const tabs = el('div', { class: 'seg', style: { display: 'flex', margin: '4px 0 14px' } });
+  const tabs = el('nav', { class: 'seg story-tabs', 'aria-label': '故事设定分页' });
   const TABS = [['setting', '世界设定'], ['rules', '规则']];
   for (const [k, label] of TABS) {
-    tabs.append(el('button', { class: k === tab ? 'on' : '', style: { flex: 1 }, onclick: () => go(`story/${encodeURIComponent(id)}/${k}`) }, label));
+    tabs.append(el('button', { class: k === tab ? 'on' : '', 'aria-current': k === tab ? 'page' : null, onclick: () => navigate(`story/${encodeURIComponent(id)}/${k}`) }, label));
   }
 
-  root.append(el('div', { class: 'view' },
+  root.append(el('div', { class: 'view story-settings' },
     el('div', { class: 'topbar' },
-      el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: async () => { clearTimeout(saveTimer); await saveNow(); go('play/' + encodeURIComponent(id)); } }, '‹'),
+      el('button', { class: 'icon-btn', 'aria-label': '返回', onclick: () => navigate('play/' + encodeURIComponent(id)) }, '‹'),
       el('div', { class: 'title' }, '故事设定', el('div', { class: 'sub', text: story.title || '未命名故事' })),
       savedHint
     ),
-    el('div', { class: 'scroll' }, el('div', { class: 'wrap', style: { paddingBottom: 0 } }, tabs), body)
+    el('div', { class: 'wrap story-navigation' }, tabs), el('div', { class: 'scroll' }, body)
   ));
 
   // ───── 设定 ─────
   async function drawSetting() {
     const conns = await getConnections();
-    const title = el('input', { type: 'text', oninput: () => { story.title = title.value.trim() || '未命名故事'; saveSoon(); } });
+    const title = el('input', { type: 'text', oninput: () => { story.title = title.value.trim() || '未命名故事'; saveSoon('title'); } });
     title.value = story.title || '';
-    const connSel = el('select', { onchange: () => { story.connectionId = connSel.value || null; saveSoon(); } });
+    const connSel = el('select', { onchange: () => { story.connectionId = connSel.value || null; saveSoon('connectionId'); } });
     connSel.append(el('option', { value: '' }, '跟随默认连接'));
     for (const c of conns) connSel.append(el('option', { value: c.id }, `${connLabel(c)}（${c.model || '未填模型'}）`));
     connSel.value = story.connectionId || '';
-    const world = el('textarea', { class: 'tall', placeholder: '世界观、主角是谁、开局处境……角色的详细人设建议写进底部“角色”里的角色卡。', oninput: () => { story.world = world.value; saveSoon(); } });
+    const world = el('textarea', { class: 'tall', placeholder: '世界观、主角是谁、开局处境……角色的详细人设建议写进底部“角色”里的角色卡。', oninput: () => { story.world = world.value; saveSoon('world'); } });
     world.value = story.world || '';
     world.style.minHeight = '40vh';
-    const opening = el('textarea', { placeholder: '可以不填。描述开场的时间、地点和正在发生的事。', oninput: () => { story.opening = opening.value; saveSoon(); } });
+    const opening = el('textarea', { placeholder: '可以不填。描述开场的时间、地点和正在发生的事。', oninput: () => { story.opening = opening.value; saveSoon('opening'); } });
     opening.value = story.opening || '';
     body.append(
       el('div', { class: 'field' }, el('label', { text: '故事名' }), title),
@@ -83,8 +105,8 @@ export async function render(root, { id, tab = 'setting' }) {
       } }, '查看聊天检索索引')),
       el('div', { class: 'field' }, el('label', { text: '开场（可选）' }), opening),
       el('div', { class: 'card' },
-        el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '弹幕', el('small', { text: '读者实况评论，显示在正文下面' })), sw(story.danmu !== false, (v) => { story.danmu = v; saveSoon(); })),
-        el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '参考选项', el('small', { text: '每轮给 A/B/C/D 四个方向不同的行动建议' })), sw(story.options !== false, (v) => { story.options = v; saveSoon(); }))),
+        el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '弹幕', el('small', { text: '读者实况评论，显示在正文下面' })), sw(story.danmu !== false, (v) => { story.danmu = v; saveSoon('danmu'); })),
+        el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '参考选项', el('small', { text: '每轮给 A/B/C/D 四个方向不同的行动建议' })), sw(story.options !== false, (v) => { story.options = v; saveSoon('options'); }))),
       el('div', { class: 'hint', text: '改动会自动保存，下一轮生效。' })
     );
   }
@@ -146,7 +168,7 @@ export async function render(root, { id, tab = 'setting' }) {
       list.replaceChildren(...worldEntries(story).map(entry => {
         const label = entry.name || '未命名设定';
         return el('div', { class: 'switch-row' },
-          el('div', { class: 'lbl', style: { minWidth: 0, overflowWrap: 'anywhere' } }, label,
+          el('button', { type: 'button', class: 'lbl rule-content', onclick: () => edit(entry) }, label,
             el('small', {}, entry.enabled === false ? '已停用' : worldEntryTriggers(entry).join('、'))),
           el('button', { type: 'button', class: 'btn small', 'aria-label': '编辑 ' + label, onclick: () => edit(entry) }, '编辑'));
       }));
@@ -204,81 +226,105 @@ export async function render(root, { id, tab = 'setting' }) {
 
   // ───── 规则 ─────
   async function drawRules() {
-    const rules = el('textarea', { class: 'tall', oninput: () => { story.rules = rules.value; saveSoon(); } });
+    const [all, globalPacks] = await Promise.all([getModules(), getPacks()]);
+    story.localModules ||= [];
+    story.packs ||= [];
+    const rules = el('textarea', { class: 'tall', 'aria-label': '这个故事自己的规则', oninput: () => {
+      story.rules = rules.value;
+      length.textContent = rules.value.length + ' 字';
+      saveSoon('rules');
+    } });
     rules.value = story.rules ?? '';
-    rules.style.minHeight = '36vh';
-    body.append(
-      el('div', { class: 'field' }, el('label', { text: '这个故事自己的规则' }), rules,
-        el('div', { class: 'hint' }, '只对这个故事生效。',
-          el('a', { href: 'javascript:void 0', onclick: () => { if (confirm('用内置的通用规则替换当前内容？')) { rules.value = DEFAULT_RULES; story.rules = DEFAULT_RULES; saveSoon(); } } }, '恢复内置规则'))),
-    );
-    const all = await getModules();
-    const globalPacks = (await getPacks()).filter((p) => all.some((m) => m.pack === p.id));
-    story.localModules = story.localModules || [];
-    story.packs = story.packs || [];
-    body.append(el('div', { class: 'section-title', text: '启用的规则模块' }));
-    const globalBox = rulePanel({ mods: all, packs: globalPacks, enabled: story.modules, onChange: saveSoon });
-    body.append(globalBox,
-      el('div', { class: 'hint', text: '开关只对当前故事生效。情境模块仍需在游玩页菜单中打开。' }),
-      el('button', { class: 'btn small', onclick: () => go('settings/modules') }, '管理分组和批量删除'));
-
-    // 只给这个故事导入的（酒馆预设、世界书、角色卡）
-    body.append(el('div', { class: 'section-title', text: '这个故事自己导入的' }));
-    const own = el('div', { class: 'card' });
-    if (!story.packs.length) own.append(el('div', { class: 'hint', style: { marginTop: 0 } }, '可以导入酒馆的预设、世界书、角色卡（JSON、PNG 角色卡，或者打包的 ZIP），只对这个故事生效。'));
-    for (const p of story.packs.filter(p => !/\.docx$/i.test(p.file || ''))) {
-      const pm = story.localModules.filter((m) => m.pack === p.id);
-      const del = () => {
-        const cards = (p.cardIds || []).map((cid) => story.cards.find((c) => c.id === cid)?.name).filter(Boolean);
-        if (!confirm(`删除「${p.name}」？会删掉它带来的 ${pm.length} 条规则${cards.length ? '和角色卡：' + cards.join('、') : ''}。`)) return;
-        deleteStoryPack(story, p.id);
-        saveNow().then(() => { body.replaceChildren(); drawRules(); });
-        toast('已删除');
-      };
-      if (pm.length) own.append(packToggle(p, pm, story.modules, saveSoon, del));
-      else own.append(el('div', { class: 'switch-row' },
-        el('div', { class: 'lbl' }, '📦 ' + p.name, el('small', { text: `${KIND_LABEL[p.kind] || '导入'}${p.cardIds?.length ? ' · 加了角色卡' : ''}` })),
-        el('button', { class: 'btn small ghost danger-text', onclick: del }, '删除')));
-    }
-    const removeLocal = async ids => {
-      story.moduleDeleteUndo = { mods: story.localModules.filter(m => ids.includes(m.id)), enabled: Object.fromEntries(ids.map(id => [id, story.modules[id]])) };
-      story.localModules = story.localModules.filter(m => !ids.includes(m.id));
-      ids.forEach(id => delete story.modules[id]); await saveNow(); redraw();
+    const length = el('small', { text: rules.value.length + ' 字' });
+    const custom = el('details', { class: 'rule-pack story-custom-rules', open: !all.length && !story.localModules.length },
+      el('summary', {}, el('span', { class: 'rule-pack-name' }, '这个故事自己的规则', length)),
+      el('div', { class: 'field' }, rules),
+      el('div', { class: 'row' }, el('span', { class: 'hint' }, '只对这个故事生效，自动保存。'),
+        el('button', { class: 'btn small ghost', onclick: () => {
+          if (!confirm('用内置的通用规则替换当前内容？')) return;
+          rules.value = DEFAULT_RULES;
+          rules.dispatchEvent(new Event('input'));
+        } }, '恢复内置规则')));
+    const common = {
+      enabled: story.modules, onChange: () => saveSoon('modules'), onOpen: editor => { entryEditor = editor; },
     };
-    own.append(el('div', { class: 'row', style: { marginTop: '8px' } },
-      el('button', { class: 'btn small primary', onclick: async () => { if (await importFlow(story)) { await saveNow(); redraw(); } } }, '导入酒馆文件'),
-      el('button', { class: 'btn small', onclick: () => openWordImport({ story, onImported: redraw }) }, '导入 Word（.docx）'),
-      story.wordImportUndo ? el('button', { class: 'btn small ghost', onclick: async () => {
-        if (await undoWordImport(story)) { redraw(); toast('已撤销上次 Word 导入'); }
-      } }, '撤销上次 Word 导入') : null));
-    body.append(own);
-    if (story.localModules.length) body.append(rulePanel({ mods: story.localModules, packs: story.packs, enabled: story.modules, onChange: saveSoon,
-      onEdit: mod => editRuleModule(mod, {
-        onSave: async updated => {
-          const next = { ...story, localModules: story.localModules.map(m => m.id === updated.id ? updated : m), updatedAt: Date.now() };
-          await db.put('stories', next);
-          Object.assign(story, next);
-          redraw(); toast('模块已保存');
-        },
-        onDelete: () => removeLocal([mod.id]),
-      }),
+    const shared = rulePanel({ ...common, mods: all, packs: globalPacks, onDeleted: redraw });
+    body.append(custom,
+      el('div', { class: 'story-rule-heading' }, el('h2', {}, '预设规则组'),
+        el('button', { class: 'btn small ghost', onclick: async () => {
+          if (await saveNow()) go('settings/modules');
+        } }, '管理分组和批量删除')),
+      el('p', { class: 'hint' }, '点规则文字查看或编辑。开关只影响当前故事，情境规则还需在游玩页打开。'),
+      shared);
+
+    const removePack = async (pack, members) => {
+      const cards = (pack.cardIds || []).map(cid => story.cards.find(c => c.id === cid)?.name).filter(Boolean);
+      if (!confirm(`删除「${pack.name}」？会删掉它带来的 ${members.length} 条规则${cards.length ? '和角色卡：' + cards.join('、') : ''}。`)) return;
+      if (!await saveNow()) return;
+      try {
+        const next = await db.updateStory(id, current => {
+          if (!current) throw new Error('故事已经删除。');
+          deleteStoryPack(current, pack.id);
+          return { ...current, updatedAt: Date.now() };
+        });
+        Object.assign(story, next);
+        await redraw();
+        toast('已删除');
+      } catch (error) { toast(error.message); }
+    };
+    const imported = el('section', { class: 'story-imports' },
+      el('div', { class: 'story-rule-heading' }, el('h2', {}, '这个故事自己导入的')));
+    if (!story.packs.length) imported.append(el('div', { class: 'hint' }, '导入预设、世界书或角色卡，仅用于这个故事。'));
+    imported.append(el('div', { class: 'row story-import-actions' },
+      el('button', { class: 'btn small primary', onclick: async () => {
+        if (await importFlow(story)) {
+          if (await saveNow('cards', 'modules', 'localModules', 'packs')) await redraw();
+        }
+      } }, '导入酒馆文件'),
+      el('button', { class: 'btn small', onclick: async () => {
+        if (await saveNow()) openWordImport({ story, onImported: redraw });
+      } }, '导入 Word（.docx）'),
+      story.wordImportUndo && el('button', { class: 'btn small ghost', onclick: async () => {
+        if (await saveNow() && await undoWordImport(story)) { await redraw(); toast('已撤销上次 Word 导入'); }
+      } }, '撤销上次 Word 导入')));
+    for (const pack of story.packs) {
+      if (story.localModules.some(m => m.pack === pack.id) || /\.docx$/i.test(pack.file || '')) continue;
+      imported.append(el('div', { class: 'switch-row' },
+        el('div', { class: 'lbl' }, pack.name, el('small', { text: `${KIND_LABEL[pack.kind] || '导入'}${pack.cardIds?.length ? ' · 加了角色卡' : ''}` })),
+        el('button', { class: 'btn small ghost danger-text', onclick: () => removePack(pack, []) }, '删除')));
+    }
+    const beforeDelete = async () => {
+      if (!await saveNow()) throw new Error('请先保存故事改动。');
+    };
+    const afterDelete = async saved => {
+      Object.assign(story, saved);
+      await redraw();
+    };
+    if (story.localModules.length || story.moduleDeleteUndo?.mods.length) imported.append(rulePanel({
+      ...common, storyId: id, mods: story.localModules, packs: story.packs,
+      onDeletePack: removePack, beforeDelete, onDeleted: afterDelete,
       onDelete: async ids => {
-        if (confirm(`删除本故事所选 ${ids.length} 条局部规则？角色卡保留。`)) await removeLocal(ids);
+        if (!confirm(`删除本故事所选 ${ids.length} 条局部规则？角色卡保留。`)) return;
+        await beforeDelete();
+        await afterDelete(await deleteStoryRules(id, ids));
       },
       onUndo: async () => {
-        const undo = story.moduleDeleteUndo; if (!undo?.mods.length) { toast('没有可以撤销的删除'); return; }
-        story.localModules.push(...undo.mods.filter(m => !story.localModules.some(x => x.id === m.id)));
-        Object.assign(story.modules, undo.enabled); delete story.moduleDeleteUndo; await saveNow(); redraw();
+        const undo = story.moduleDeleteUndo;
+        if (!undo?.mods.length) { toast('没有可以撤销的删除'); return; }
+        story.localModules = restoreRuleOrder(story.localModules, undo);
+        Object.assign(story.modules, undo.enabled);
+        delete story.moduleDeleteUndo;
+        if (await saveNow('localModules', 'modules', 'moduleDeleteUndo')) await redraw();
       },
     }));
+    body.append(imported);
   }
 
   function redraw() {
     body.replaceChildren();
-    if (tab === 'rules') drawRules();
-    else drawSetting();
+    return tab === 'rules' ? drawRules() : drawSetting();
   }
-  redraw();
+  await redraw();
   const unwatch = watchStory(story, null, PLAY_KEYS);
-  return () => { entryEditor?.close(); unwatch(); clearTimeout(saveTimer); saveNow(); };
+  return () => { entryEditor?.close(); unwatch(); void saveNow(); };
 }

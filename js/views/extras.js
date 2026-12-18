@@ -1,6 +1,7 @@
 // 墨游 · 番外册：列表、新建、阅读与重写
 
 import { db } from '../db.js';
+import { editStoryRule } from './rules-ui.js';
 import { el, uid, toast, menu, sheet, promptText, ago, approxTokens } from '../util.js';
 import { getConnections, connLabel, getModules, resolveMemoryConnection, canUseMemoryConnection, go, setCurrentStory, watchStory, PLAY_KEYS, getPrefs, usesPatentTheme } from '../state.js';
 import { inlineText } from '../inline.js';
@@ -106,8 +107,6 @@ async function newExtra(story, nodes) {
   if(!fresh){toast('找不到这个故事');return;}
   story = fresh; nodes = new Map((await db.byStory(story.id)).map(n=>[n.id,n]));
   const templates = await getTemplates();
-  const modules = [...(await getModules()), ...(story.localModules || [])];
-  const enabledAlways = modules.filter((m) => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]);
   const chapters = chaptersOf(pathTo(nodes, story.headId), { verifyExtra: true }).filter(c => c.eligible);
   const s = sheet({ title: usesPatentTheme() ? '新建附录' : '写一篇番外' });
   s.panel.classList.add('document-extra-form');
@@ -151,6 +150,20 @@ async function newExtra(story, nodes) {
     if (n >= 200) { length = Math.min(n, 20000); clearLen(); }
   });
   const withMods = sw(true);
+  const ruleNames = el('div');
+  const ruleOptions = el('div', { class: 'switch-row' }, el('div', { class: 'lbl' },
+    '带上这个故事的规则模块', el('small', {}, '不带正文的游玩规则'), ruleNames), withMods.el);
+  async function showRules() {
+    const modules = [...(await getModules()), ...(story.localModules || [])];
+    const active = modules.filter(m => m.mode !== 'manual' && m.mode !== 'keyword' && story.modules?.[m.id]);
+    ruleNames.replaceChildren(...active.map(rule => el('button', { class: 'rule-link', onclick: () =>
+      editStoryRule(story, rule, async () => {
+        story = await db.get('stories', story.id);
+        await showRules();
+      }) }, rule.name)));
+    ruleOptions.hidden = !active.length;
+  }
+  await showRules();
   const tplHint = el('div', { class: 'hint' });
   const syncTpl = () => {
     const t = templates.find((x) => x.id === tplSel.value);
@@ -193,7 +206,7 @@ async function newExtra(story, nodes) {
     chapters.length ? el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer' }, text: '额外指定章节作素材（可选）' }), pinBox) : null,
     el('div', { class: 'field', style: { marginTop: '12px' } }, el('label', { text: '知情范围' }), scopeSel),
     el('div', { class: 'field' }, el('label', { text: '篇幅' }), lenSeg, lenCustom, el('div', { class: 'hint', text: '很长的番外模型可能一次写不完，写完后点“接着写”可以续上。' })),
-    enabledAlways.length ? el('div', { class: 'switch-row' }, el('div', { class: 'lbl' }, '带上这个故事的规则模块', el('small', { text: enabledAlways.map((m) => m.name).join('、') + '（不带正文的游玩规则）' })), withMods.el) : null,
+    ruleOptions,
   ].filter(Boolean));
   s.foot.append(
     el('button', { class: 'btn ghost', onclick: () => s.close() }, '取消'),
@@ -222,7 +235,7 @@ async function newExtra(story, nodes) {
           recentN: Math.max(0, Math.min(20, Number(recent.value) || 0)),
           autoRecall: autoRecall.checked,
           pinned: pinChecks.filter((c) => c.checked).map((c) => Number(c.value)),
-          length, withModules: enabledAlways.length ? withMods.input.checked : false,
+          length, withModules: !ruleOptions.hidden && withMods.input.checked,
           versions: [], cur: 0, pending: true,
         };
         x.scopeUsed = x.scope !== 'follow' ? x.scope : x.tplScope;
