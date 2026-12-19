@@ -7,7 +7,7 @@ import { streamWithRetry, ApiError, holdStoryJob, releaseStoryJob } from '../api
 import { retryStatus, slotName } from '../vertex-routes.js';
 import { cancelRelayJob } from '../relay.js';
 import { buildContext, CONTINUE_MSG, rewriteMsg, directorBlock, splitNames, latestCheckpoint } from '../prompt.js';
-import { runStoryRecall } from '../story-recall.js';
+import { messageText, runStoryRecall, withStoryRecall } from '../story-recall.js';
 import { guestPackages } from '../story-guests.js';
 import { storyGuestContext } from '../story-guest-recall.js';
 import { pendingChapters, runArchivist, archivingNow } from '../memory.js';
@@ -889,7 +889,10 @@ export async function render(root, { id }) {
     const ctx = buildContext(story, ctxPath, { modules: st.modules, extra: extraDirector || '', globalMemo: st.globalMemo });
     if (extraDirector?.trim()) {
       const last = ctx.messages[ctx.messages.length - 1];
-      if (last && last.role === 'user') last.content += directorBlock(extraDirector);
+      if (last?.role === 'user') {
+        const tail = directorBlock(extraDirector);
+        last.content = Array.isArray(last.content) ? [...last.content, { type: 'text', text: tail }] : last.content + tail;
+      }
     }
     if (continuation && base.trim()) {
       ctx.messages.push({ role: 'assistant', content: base }, { role: 'user', content: rewriteNote != null ? rewriteMsg(rewriteNote) : CONTINUE_MSG });
@@ -927,21 +930,21 @@ export async function render(root, { id }) {
     const onHide = () => { if (document.visibilityState === 'hidden') persist(); };
     document.addEventListener('visibilitychange', onHide);
     try {
-      if (story.recallEnabled === true && story.recallConnectionId && conn?.model && !isOoc(a) &&
-          !resumeJob && !reuse && !continueNode && story.recallConnectionId !== conn.id) {
-        const recallId = story.recallConnectionId;
-        const excerpt = await (async () => {
-          const recallConn = (await getConnections()).find(item => item.id === recallId);
-          if (!canUseMemoryConnection(recallConn)) return '';
-          return runStoryRecall({ story, path: ctxPath, context: ctx, extra: extraDirector, conn: recallConn, signal: ctrl.signal });
-        })().catch(() => '');
-        if (excerpt && !ctrl.signal.aborted && story.recallEnabled === true && story.recallConnectionId === recallId && story.headId === a.id) {
-          ctx.system += '\n\n' + excerpt;
-          ctx.info.systemChars += excerpt.length + 2;
-          ctx.info.totalChars += excerpt.length + 2;
-          ctx.info.parts.push({ label: '旧剧情摘录', chars: excerpt.length, text: excerpt, kind: 'recall' });
-        }
-      }
+      const recallId = story.recallConnectionId;
+      const current = () => !ctrl.signal.aborted && st.streaming?.ctrl === ctrl &&
+        story.id === a.storyId && story.headId === a.id && story.recallEnabled === true && story.recallConnectionId === recallId;
+      let recall;
+      if (story.recallEnabled !== true) recall = { status: '检索功能关闭' };
+      else if (!conn?.model || isOoc(a) || resumeJob || reuse || continueNode) recall = { status: '未触发' };
+      else if (!recallId) recall = { status: '未设置检索连接' };
+      else if (recallId === conn.id) recall = { status: '与主模型同连接跳过' };
+      else recall = await runStoryRecall({
+        story, path: ctxPath, context: ctx, extra: extraDirector, signal: ctrl.signal, stillCurrent: current,
+        getConnection: async () => {
+          const helper = (await getConnections()).find(item => item.id === recallId);
+          return canUseMemoryConnection(helper) ? helper : null;
+        },
+      });
       if (!resumeJob && !isOoc(a) && guestPackages(story).some(guest => guest.enabled)) {
         const guestRecallId = story.recallConnectionId;
         const guestConn = guestRecallId && guestRecallId !== conn?.id
@@ -957,8 +960,15 @@ export async function render(root, { id }) {
           ctx.info.parts.push({ label: '客串资料', chars: guestText.length, text: guestText, kind: 'guest' });
         }
       }
+      // 客串检索也可能等待网络，发出前再次确认本次生成仍是原来的分支与连接。
+      if (recall.text && !current()) recall = { status: '已取消' };
+      const messages = withStoryRecall(ctx.messages, recall.text);
+      const excerpt = recall.text || '';
+      ctx.info.parts.push({ kind: 'recall', label: '旧剧情摘录', status: recall.status,
+        candidates: recall.candidates, text: excerpt, chars: excerpt.length });
+      if (excerpt) ctx.info.totalChars += excerpt.length + 2;
       const r = await streamWithRetry(conn, {
-        system: ctx.system, messages: ctx.messages, signal: ctrl.signal,
+        system: ctx.system, messages, signal: ctrl.signal,
         cachePrefix: ctx.cachePrefix,
         cacheScope: JSON.stringify([story.id, ctxPath[0]?.id, latestCheckpoint(ctxPath)?.node.id]),
         resumeJob, relayServer: saved?.server || '', routeSnapshot: saved?.routes,
@@ -1599,6 +1609,7 @@ export async function render(root, { id }) {
     const ctx = st.lastCtx || buildContext(story, headPath(), { modules: st.modules, globalMemo: st.globalMemo });
     const s = sheet({ title: st.lastCtx ? '上一轮发给模型的内容' : '下一轮会发给模型的内容' });
     const i = ctx.info;
+    const recall = i.parts.find(p => p.kind === 'recall');
     const block = (label, text, open = false) => {
       const d = el('details', { class: 'card', style: { padding: '10px 12px' } }, el('summary', { style: { cursor: 'pointer', fontSize: '14px' }, text: label }), el('pre', { class: 'raw', text }));
       if (open) d.open = true;
@@ -1616,12 +1627,17 @@ export async function render(root, { id }) {
           return rule ? el('button', { class: 'rule-link', onclick: () => { s.close(); openRule(rule); } }, name)
             : el('span', {}, (index ? '、' : '') + name);
         }) : '无')),
-      ...(i.parts || []).map((p) => block(`${p.label} · ${p.chars.toLocaleString()} 字`, p.text)),
-      block(`剧情对话 · ${i.historyChars.toLocaleString()} 字`, ctx.messages.map((m) => `【${m.role === 'user' ? '玩家' : 'GM'}】\n${m.content}`).join('\n\n')),
+      ...i.parts.map(p => {
+        if (p.kind !== 'recall') return block(`${p.label} · ${p.chars.toLocaleString()} 字`, p.text);
+        const label = `${p.label} · ${p.status}` + (p.candidates ? ` · 候选 ${p.candidates} 段` : '');
+        return p.text ? block(label, '本轮临时上下文 · 注入于最新用户输入之前\n\n' + p.text)
+          : el('div', { class: 'hint', text: label });
+      }),
+      block(`剧情对话 · ${i.historyChars.toLocaleString()} 字`, ctx.messages.map((m) => `【${m.role === 'user' ? '玩家' : 'GM'}】\n${messageText(m.content)}`).join('\n\n')),
       i.tail ? block('末尾提醒（贴在最后一条玩家消息里）', i.tail.trim(), true) : null,
     ].filter(Boolean));
     s.foot.append(el('button', {
-      class: 'btn', onclick: () => navigator.clipboard?.writeText(`${ctx.system}\n\n${ctx.messages.map((m) => `【${m.role}】\n${m.content}`).join('\n\n')}`).then(() => toast('已复制'), () => toast('复制失败')),
+      class: 'btn', onclick: () => navigator.clipboard?.writeText(`${ctx.system}\n\n${withStoryRecall(ctx.messages, recall?.text).map(m => `【${m.role}】\n${messageText(m.content)}`).join('\n\n')}`).then(() => toast('已复制'), () => toast('复制失败')),
     }, '复制全部'), el('button', { class: 'btn primary', onclick: () => s.close() }, '关闭'));
   }
 

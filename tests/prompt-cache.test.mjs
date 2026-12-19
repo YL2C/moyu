@@ -152,3 +152,56 @@ test('经转发的 Vertex 只登记正文任务，接回从同一任务读取而
   assert.equal(subscriptions.filter(url=>url.includes('fixture-cache')).length, 1);
   assert.equal(subscriptions.filter(url=>url.includes('fixture-generation')).length, 2);
 });
+
+test('旧剧情仅在当轮用户输入前：稳定历史和导演、在场、格式尾巴逐字不变，Claude/Vertex 断点无引文', async t => {
+  const { selectStoryExcerpts, withStoryRecall } = await import('../js/story-recall.js');
+  const story = { world: fixed, rules: '遵守剧情设定', cards: [{ name: '林舟', core: true, forbid: '不泄露密信' }] };
+  const history = [{ id:'start', role:'user', kind:'start', text:'来到城门' },
+    { id:'chapter', role:'assistant', kind:'play', text:'雨停了。' }];
+  const wires = [], caches = [];
+  mock(t, async (url, init) => {
+    if (url.endsWith('/token')) return json({access_token:'fixture', expires_in:3600});
+    const body = JSON.parse(init.body);
+    if (url.endsWith('/cachedContents')) { caches.push(body); return json(cacheResponse()); }
+    wires.push(init.body);
+    const text = '[MOYU_FINAL]\n正文。\n[/MOYU_FINAL]';
+    return json(body.system ? {content:[{type:'text',text}],stop_reason:'end_turn'} :
+      {choices:[{message:{content:text},finish_reason:'stop'}]});
+  });
+  const connections = [
+    { format:'openai', baseUrl:'https://model.example.test/v1', model:'test', apiKey:'test', stream:false },
+    { format:'anthropic', model:'claude-sonnet-4-6', apiKey:'test', promptCache:true, stream:false },
+    vertex('recall-prefix'),
+  ];
+  for (const conn of connections) {
+    const prefixes = [], stableSystems = [];
+    for (const [i, quote] of ['冬至约在白鹭渡口相见。','车票交给了茶铺老板保管。'].entries()) {
+      const user = { role:'user', kind:'play', text:'林舟，记得当时的约定吗？' + i, director:'保留悬念' };
+      const ctx = buildContext(story, [...history, user]);
+      const original = structuredClone(ctx);
+      const block = selectStoryExcerpts(JSON.stringify([{ id:1, quote }]), {choices:[{id:1,text:quote,chapter:1}],visible:[]});
+      const messages = withStoryRecall(ctx.messages, block);
+      assert.deepEqual(ctx, original);
+      assert.doesNotMatch(ctx.system + ctx.cachePrefix, /旧剧情摘录|白鹭渡口|茶铺老板/);
+      assert.match(messages.at(-1).content, /旧剧情参考结束】\n\n林舟.*导演指令.*在场角色提醒.*格式提醒/s);
+      await streamChat(conn, { ...ctx, messages, outputBoundary:true, cacheScope:'recall-prefix' });
+      const wire = wires.at(-1);
+      const body = JSON.parse(wire);
+      const pos = wire.indexOf('【旧剧情摘录');
+      assert.ok(pos > 0);
+      prefixes.push(Buffer.from(wire.slice(0,pos)));
+      // Anthropic 的 system 可能序列化在 messages 之后，单独检验完整断点。
+      stableSystems.push(JSON.stringify(body.system || body.messages.find(m=>m.role==='system') || body.extra_body.google.cached_content));
+      assert.equal(body.messages.at(-1).content, block + '\n\n' + original.messages.at(-1).content);
+      assert.deepEqual(body.messages.filter(m=>m.role!=='system').map(m=>m.role), ['user','assistant','user']);
+      assert.equal(wire.split(quote).length, 2);
+      if (conn.format === 'anthropic') assert.equal(body.system[0].cache_control.type, 'ephemeral');
+      if (conn.format === 'vertex') assert.equal(body.extra_body.google.cached_content, cacheName);
+    }
+    assert.deepEqual(prefixes[0], prefixes[1]);
+    assert.equal(stableSystems[0], stableSystems[1]);
+    t.diagnostic(conn.format + ' stable serialized prefix: ' + prefixes[0].length + ' bytes');
+  }
+  assert.equal(caches.length,1);
+  assert.doesNotMatch(JSON.stringify(caches), /旧剧情摘录|白鹭渡口|茶铺老板/);
+});
