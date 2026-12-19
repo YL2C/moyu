@@ -341,7 +341,12 @@ a { color: var(--accent); }
   background-repeat: no-repeat;
 }
 .play-status-preview, .play-status-wait { font-size: 13px; color: var(--text2); }
-.play-status-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.play-status-preview:not(.journal-intro) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.journal-intro { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; }
+.journal-intro > span { display: inline-block; max-width: 100%; vertical-align: top; }
+@media (max-width: 380px) {
+  .play-status > summary:has(.journal-intro) { gap: 6px; padding-inline: 10px; }
+}
 .play-status-body { padding: 0 14px 4px; }
 .play-status-body > * { border-top: 1px solid var(--line); padding: 10px 0; }
 .play-status-field { display: grid; grid-template-columns: minmax(0, 25%) minmax(0, 1fr); gap: 12px; }

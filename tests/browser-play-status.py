@@ -41,7 +41,13 @@ def audit(page, width):
     cards = page.locator('.gm .play-status')
     expect(cards).to_have_count(2)
     expect(cards.first.locator('.play-status-body')).not_to_be_visible()
-    cards.first.locator("summary").click()
+    preview = cards.first.locator('.play-status-preview')
+    expect(preview).to_contain_text('晴热 / 花园角街619号出租屋客厅')
+    for opened in (False, True):
+        if opened:
+            preview.click()
+        assert preview.evaluate('''el => el.scrollWidth <= el.clientWidth + 1 &&
+            el.scrollHeight <= el.clientHeight + 1 && el.closest("summary").scrollWidth <= el.closest("summary").clientWidth + 1'''), (width, opened)
     expect(cards.first.locator('.play-status-field')).to_have_count(7)
     expect(cards.first.get_by_role('progressbar', name='在意值')).to_have_attribute('value', '72')
     expect(cards.first.get_by_role('progressbar', name='真心值')).to_have_attribute('value', '41.25')

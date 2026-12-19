@@ -214,10 +214,19 @@ export function statusViews({ blocks, pending, rawTail }, expanded) {
     const brief = first.values?.slice(0, 2) || first.records?.[0]?.slice(0, 2) || [first.text];
     if (first.label && brief.length === 1) brief.unshift(first.label);
     const preview = brief.filter(Boolean).join(' · ');
+    const summary = el('span', { class: 'play-status-preview' });
+    if (journal && first.label?.toLowerCase() === 'intro' && first.values?.length === 2 && brief.every(Boolean)) {
+      // 颜文字保持完整，日期、天气、地点优先按分隔符换行。
+      summary.classList.add('journal-intro');
+      summary.append(el('span', { text: brief[0] + ' ·' }), ' ');
+      for (const [, space, text] of brief[1].matchAll(/(\s*)([^/／]*[/／]|[^/／]+$)/g)) {
+        summary.append(space, el('span', { text }));
+      }
+    } else summary.textContent = preview;
     const title = (journal ? '手账' : '状态栏') + (blocks.length > 1 ? ' ' + (index + 1) : '');
     const card = el('details', { class: 'play-status', open: expanded.has(index) },
       el('summary', {}, el('span', { class: 'play-status-icon', 'aria-hidden': 'true' }),
-        el('strong', { text: title }), el('span', { class: 'play-status-preview', text: preview })),
+        el('strong', { text: title }), summary),
       el('div', { class: 'play-status-body' }, ...rows.map(row => {
         if (!row.label) return el('div', { class: 'play-status-note', text: row.text });
         if (journal) {
