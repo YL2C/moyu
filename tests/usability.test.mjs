@@ -1960,3 +1960,79 @@ test('故事规则删除和撤销保留原位置及启用状态，整包开关�
     assert.deepEqual(saved.modules,story.modules);
   } finally { dispose(); }
 });
+
+test('状态栏只改变跑团阅读视图，编辑、备份、Vault、继续、重写及失败重试仍使用原始协议', async () => {
+  const {chapter} = await import('./play-status-fixture.js');
+  const {exportStory} = await import('../js/db.js');
+  const {buildTranscript} = await import('../js/exporter.js');
+  const {captureVaultRecords} = await import('../js/vault-data.js');
+  const {story,nodes} = await seedStory();
+  const raw = chapter+'\n<status>\n[Book|书名|摘要|感想]\n地点：卧室\n</status>';
+  const original = {...nodes[1],text:raw};
+  await db.put('nodes',original);
+  let dispose = await play.render(root,{id:story.id});
+  const checkRequest = () => {
+    const history = requests.at(-1).body.messages.filter(m=>m.role==='assistant');
+    assert.equal(history[0]?.content,raw);
+  };
+  try {
+    const gm = root.querySelector('.gm');
+    const cards = gm.querySelectorAll('details.play-status');
+    assert.equal(cards.length,2);
+    assert.ok([...cards].every(card=>!card.open));
+    assert.equal(gm.querySelector('h2').textContent,'灯下');
+    assert.equal(gm.querySelector('.text-highlight').textContent,'上次读过的那页');
+    assert.doesNotMatch(gm.textContent,/<\/?cat>|\{\{|\}\}|#|\|/i);
+    cards[0].querySelector('summary').click();
+    assert.ok(cards[0].open && !cards[1].open);
+    assert.equal(cards[0].querySelectorAll('.play-status-field').length,6);
+    assert.equal(cards[0].querySelectorAll('li').length,3);
+    gm.querySelector('.more').click();
+    await wait(()=>document.querySelector('.menu-list'));
+    const edit = [...document.querySelectorAll('.menu-list button')].find(b=>b.textContent.startsWith('修改这一章'));
+    edit.click();
+    await wait(()=>document.querySelector('.sheet textarea'));
+    assert.equal(document.querySelector('.sheet textarea').value,raw);
+    button('取消',document.querySelector('.sheet')).click();
+    assert.deepEqual(await db.get('nodes',original.id),original);
+    assert.equal((await exportStory(story.id)).nodes.find(n=>n.id===original.id).text,raw);
+    assert.equal((await buildTranscript(story.id)).chapters[0].text,raw.slice('# 灯下\n\n'.length));
+    const vault = (await captureVaultRecords()).find(row=>row.store==='nodes' && row.key===original.id);
+    assert.equal(JSON.parse(new TextDecoder().decode(vault.bytes)).value.text,raw);
+    button('继续',root).click();
+    await wait(()=>requests.length===1 && !dispose.busy());
+    checkRequest();
+    button('重写这轮',root).click();
+    await wait(()=>requests.length===2 && !dispose.busy());
+    checkRequest();
+    dispose(); root.replaceChildren();
+    const latest = await db.get('stories',story.id);
+    const failed = await db.get('nodes',latest.headId);
+    await db.put('nodes',{...failed,text:'',status:'error',error:{kind:'network',message:'断线'}});
+    dispose = await play.render(root,{id:story.id});
+    button('重试',root).click();
+    await wait(()=>requests.length===3 && !dispose.busy());
+    checkRequest();
+    assert.deepEqual(await db.get('nodes',original.id),original);
+  } finally { dispose(); }
+});
+
+test('状态栏绝不运行角色卡代码，不泄露思考内容，不挤入选项，未闭合尾段仍可读', async () => {
+  const {story,nodes} = await seedStory();
+  const attack = '<script>window.bad=1</script><img src=x onerror="bad()"><style>body{display:none}</style>';
+  const broken = '<cat>\n[Intro]{{测试}}\n【选项】\n未闭合';
+  const text = '<think><cat>私密草稿</cat></think>\n# 日落\n\n正文。'+options+
+    '\n<cat>\n[X]{{'+attack+'}}\n普通文字。\n</cat>\n'+broken;
+  await db.put('nodes',{...nodes[1],text});
+  const dispose = await play.render(root,{id:story.id});
+  try {
+    const gm = root.querySelector('.gm');
+    assert.equal(gm.querySelectorAll('details.play-status').length,1);
+    assert.equal(gm.querySelectorAll('script, img, style, cat').length,0);
+    assert.equal(gm.querySelector('.play-status-values').textContent,attack);
+    assert.doesNotMatch(gm.textContent,/私密草稿|状态栏生成中/);
+    assert.equal(gm.querySelector(':scope > .play-status-note').textContent,broken);
+    assert.equal(gm.querySelectorAll('[data-choice]').length,4);
+    assert.doesNotMatch(gm.querySelector('.options').textContent,/cat|Intro/);
+  } finally { dispose(); }
+});

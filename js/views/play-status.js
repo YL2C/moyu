@@ -1,0 +1,197 @@
+// 跑团阅读视图专用。只从字符串生成临时展示数据，不写入章节或请求。
+import { el } from '../util.js';
+
+const known = new Set('cat status panel diary notebook stat stats hud journal memo tracker state card info'.split(' '));
+const voidTags = new Set('area base br col embed hr img input link meta param source track wbr basefont bgsound command frame keygen spacer'.split(' '));
+const reserved = new Set(`
+  think thinking reasoning analysis details summary
+  html head title body style script noscript template slot main header footer section nav article aside search address
+  h1 h2 h3 h4 h5 h6 hgroup blockquote div p pre ol ul menu li dl dt dd figure figcaption
+  a abbr b bdi bdo cite code data dfn em i kbd mark q rp rt ruby s samp small span strong sub sup time u var
+  audio canvas iframe map object picture video svg math del ins table caption colgroup thead tbody tfoot tr th td
+  button datalist fieldset form label legend meter optgroup option output progress select selectedcontent textarea dialog
+  acronym applet big blink center content dir font frameset image isindex listing marquee menuitem multicol nextid
+  nobr noembed noframes plaintext rb rtc shadow strike tt xmp portal fencedframe
+`.trim().split(/\s+/));
+
+// 只遮掉代码区域的尖括号。长度和换行保持不变，切片始终取自原字符串。
+function maskCode(source) {
+  let fence = '', ticks = 0;
+  const mask = text => text.replace(/</g, ' ');
+  return source.split('\n').map(line => {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
+      return mask(line);
+    }
+    if (marker) { fence = marker[1]; ticks = 0; return mask(line); }
+    if (!line.trim()) ticks = 0;
+    let start = 0, result = '';
+    for (const match of line.matchAll(/`+/g)) {
+      if (!ticks && line[match.index - 1] === '\\') continue;
+      if (ticks && ticks !== match[0].length) continue;
+      const part = line.slice(start, match.index);
+      result += (ticks ? mask(part) : part) + match[0];
+      ticks = ticks ? 0 : match[0].length;
+      start = match.index + match[0].length;
+    }
+    return result + (ticks ? mask(line.slice(start)) : line.slice(start));
+  }).join('\n');
+}
+
+// 分隔符只在双花括号之外有意义。整行必须匹配，避免吃掉半截字段或尾注。
+function mustache(text, records) {
+  const token = records ? /#\s*\{\{([\s\S]*?)\}\}\s*/y : /\{\{([\s\S]*?)\}\}\s*/y;
+  const values = [];
+  while (token.lastIndex < text.length) {
+    const match = token.exec(text);
+    if (!match || match[1].includes('{{')) return null;
+    values.push(match[1].trim());
+  }
+  return values.length ? values : null;
+}
+
+const parts = text => text.split(/[|｜]/).map(value => value.trim());
+function field(line) {
+  const template = line.match(/^\[([^\]|｜]+)\]\s*([\s\S]*)$/);
+  if (template) {
+    const label = template[1].trim();
+    const multi = template[2].startsWith('#');
+    const values = mustache(template[2], multi);
+    if (!label || !values) return null;
+    return multi ? { label, records: values.map(parts) } : { label, values };
+  }
+  const pipe = line.match(/^\[([^\]|｜]+)[|｜](.*)\]$/);
+  if (pipe) {
+    const label = pipe[1].trim(), content = pipe[2].trim();
+    if (!label || !content) return null;
+    if (/^#\d+\s*[|｜]/.test(content)) {
+      return { label, records: content.slice(1).split(/#(?=\d+\s*[|｜])/).map(parts), numbered: true };
+    }
+    return { label, values: parts(content) };
+  }
+  const pair = line.match(/^【([^】]+)】\s*(.+)$/)
+    || line.match(/^(?:-\s*)?([^:：<>{}\[\]]{1,60})[：:]\s*(.+)$/);
+  if (!pair || !pair[1].trim() || /^\d+$/.test(pair[1]) || pair[2].startsWith('//')) return null;
+  return { label: pair[1].trim(), values: [pair[2].trim()] };
+}
+
+function rowsFor(content) {
+  const rows = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const start = i;
+    let line = lines[i].trim();
+    if (!line) continue;
+    const last = rows.at(-1);
+    const continuation = last?.records && !last.numbered && /^#\s*\{\{/.test(line);
+    // 值偶尔跨行。遇到下一字段即停止尝试，不让缺失的右括号吞掉后续行。
+    if (continuation || /^\[[^\]]+\]\s*#?\s*\{\{/.test(line)) {
+      if (line.lastIndexOf('{{') > line.lastIndexOf('}}')) {
+        let end = i + 1;
+        while (end < lines.length && !/^\s*(?:\[|【|#?\s*\{\{)/.test(lines[end])) {
+          if (lines[end].includes('}}')) {
+            line = lines.slice(start, end + 1).join('\n').trim();
+            i = end;
+            break;
+          }
+          end++;
+        }
+      }
+    }
+    if (continuation) {
+      const more = mustache(line, true);
+      if (more) { last.records.push(...more.map(parts)); continue; }
+    }
+    rows.push(field(line) || { text: lines.slice(start, i + 1).join('\n') });
+  }
+  return rows;
+}
+
+export function projectPlayStatus(source, streaming = false) {
+  const blocks = [];
+  if (!source.includes('<')) return { mainText: source, blocks };
+  try {
+    const masked = maskCode(source);
+    const tags = /<!--[\s\S]*?(?:-->|$)|<[ \t]*(\/?)[ \t]*([a-z][a-z\d-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
+    const protectedTags = [];
+    let active = null, offset = 0, mainText = '';
+    for (const token of masked.matchAll(tags)) {
+      if (!token[2] || masked[token.index - 1] === '\\') continue;
+      const name = token[2].toLowerCase(), closing = !!token[1];
+      // 未知、未配对的标记不能截走后面真正的状态栏。
+      if (active && !known.has(active.name) && !closing && known.has(name) && !token[3].trim()) active = null;
+      if (active) {
+        if (!closing || name !== active.name || token[3].trim()) continue;
+        const rows = rowsFor(source.slice(active.start, token.index));
+        if (rows.length && (known.has(name) || rows.some(row => row.label))) {
+          mainText += source.slice(offset, active.index);
+          blocks.push({ name, rows });
+          offset = token.index + token[0].length;
+        }
+        active = null;
+        continue;
+      }
+      if (reserved.has(name)) {
+        if (closing) {
+          const index = protectedTags.lastIndexOf(name);
+          if (index >= 0) protectedTags.length = index;
+        } else if (!/\/\s*$/.test(token[3])) protectedTags.push(name);
+        continue;
+      }
+      if (protectedTags.length || voidTags.has(name) || token[3].trim() || !/^[a-z]+$/.test(name)) continue;
+      if (!closing) active = { name, index: token.index, start: token.index + token[0].length };
+    }
+    if (active && (known.has(active.name) || rowsFor(source.slice(active.start)).some(row => row.label))) {
+      mainText += source.slice(offset, active.index);
+      // 未闭合的尾段可能在【选项】之后。单独按纯文本还原，避免被选项数量上限截断。
+      return streaming ? { mainText, blocks, pending: true } : { mainText, blocks, rawTail: source.slice(active.index) };
+    }
+    if (streaming && !protectedTags.length) {
+      const partial = masked.match(/<[ \t]*([a-z]*)[ \t]*$/i);
+      if (partial && [...known].some(name => name.startsWith(partial[1].toLowerCase()))) {
+        return { mainText: mainText + source.slice(offset, partial.index), blocks };
+      }
+    }
+    return { mainText: mainText + source.slice(offset), blocks };
+  } catch {
+    return { mainText: '', blocks: [], rawTail: source };
+  }
+}
+
+function valuesView(values) {
+  const box = el('div', { class: 'play-status-values' });
+  for (const text of values) {
+    const numeric = values.length > 1 && /^[+−-]?[0-9.,]+%?$/.test(text);
+    box.append(el('span', { class: numeric ? 'play-status-number' : null, text }));
+  }
+  return box;
+}
+
+export function statusViews({ blocks, pending, rawTail }, expanded) {
+  const views = blocks.map(({ rows }, index) => {
+    const first = rows[0];
+    const brief = first.values?.slice(0, 2) || first.records?.[0]?.slice(0, 2) || [first.text];
+    if (first.label && brief.length === 1) brief.unshift(first.label);
+    const preview = brief.filter(Boolean).join(' · ');
+    const title = blocks.length > 1 ? '状态栏 ' + (index + 1) : '状态栏';
+    const card = el('details', { class: 'play-status', open: expanded.has(index) },
+      el('summary', {}, el('span', { class: 'play-status-icon', 'aria-hidden': 'true' }),
+        el('strong', { text: title }), el('span', { class: 'play-status-preview', text: preview })),
+      el('div', { class: 'play-status-body' }, ...rows.map(row => {
+        if (!row.label) return el('div', { class: 'play-status-note', text: row.text });
+        const value = row.records
+          ? el('ol', { class: row.numbered ? 'numbered' : null },
+            ...row.records.map(parts => el('li', {}, valuesView(parts))))
+          : valuesView(row.values);
+        return el('div', { class: 'play-status-field' }, el('div', { class: 'play-status-label', text: row.label }), value);
+      })));
+    card.addEventListener('toggle', () => {
+      if (card.isConnected) card.open ? expanded.add(index) : expanded.delete(index);
+    });
+    return card;
+  });
+  if (pending) views.push(el('div', { class: 'play-status-wait', role: 'status', text: '状态栏生成中…' }));
+  if (rawTail) views.push(el('div', { class: 'play-status-note', text: rawTail }));
+  return views;
+}

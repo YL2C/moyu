@@ -20,6 +20,7 @@ import { CHOICE_LABELS, expandOptionInput, choiceInput, toggleChoice } from '../
 import { inlineText } from '../inline.js';
 import { openExportDialog } from '../exporter.js';
 import { documentLines, documentStatus } from './document-reader.js';
+import { projectPlayStatus, statusViews } from './play-status.js';
 import { playModeSwitch } from './deeptalk.js';
 import { normalizeUsage, computeCost, fmtMoney, fmtTokens, recordUsage, getMonthSpend, getBudget, hasPrice, priceMode, CUR, getUsageLog, getRequestLog } from '../cost.js';
 
@@ -504,6 +505,8 @@ export async function render(root, { id }) {
     return box;
   }
 
+  // 折叠状态只跟随当前页面的章节对象，不随重绘丢失，也不写入节点。
+  const expandedStatus = new WeakMap();
   function renderAssistant(n, { isLast, chapter }) {
     const live = st.streaming?.id === n.id;
     const picking = st.pick === n.id;
@@ -517,7 +520,9 @@ export async function render(root, { id }) {
       wrap.append(box);
     } else {
       const g = el('div', { class: 'gm' + (picking ? ' picking' : '') });
-      const p = parseReply(n.text || '');
+      // 选段重写沿用原文段号，普通阅读先分离协议，再识别正文、弹幕和选项。
+      const view = picking ? null : projectPlayStatus(stripReasoning(n.text || '', { streaming: live }), live);
+      const p = parseReply(view?.mainText ?? n.text ?? '');
       if (n.text?.trim() || live) {
         wrap.dataset.documentChapter = chapter;
         g.append(el('div', { class: 'chapter-row' },
@@ -539,6 +544,10 @@ export async function render(root, { id }) {
         onclick: picking ? () => rewriteFrom(n, i) : null,
       }, inlineText(t, getPrefs().emphasis !== false, getPrefs().dialogueColor !== false))));
       if (live && !n.text) g.append(el('div', { class: 'thinking', text: n.thinking ? '模型思考中' : '正在构思' }));
+      if (view && (view.blocks.length || view.pending || view.rawTail)) {
+        if (!expandedStatus.has(n)) expandedStatus.set(n, new Set());
+        g.append(...statusViews(view, expandedStatus.get(n)));
+      }
       if (story.danmu !== false && p.danmu.length && !picking) {
         const label = usesPatentTheme() ? '批注' : '弹幕';
         const d = el('details', { class: 'danmu' }, el('summary', { text: `${label} · ${p.danmu.length}` }));

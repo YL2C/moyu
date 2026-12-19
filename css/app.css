@@ -311,6 +311,56 @@ a { color: var(--accent); }
 }
 
 /* 弹幕 */
+/* 跑团正文附带的状态栏 */
+.play-status, .play-status-wait {
+  margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--card); font: 14px/1.65 var(--ui-font); color: var(--text);
+  text-indent: 0; overflow-wrap: anywhere; min-width: 0;
+}
+.play-status > summary, .play-status-wait {
+  display: flex; align-items: center; min-height: 48px; padding: 9px 14px; gap: 10px;
+}
+.play-status > summary { list-style: none; cursor: pointer; border-radius: inherit; }
+.play-status > summary::-webkit-details-marker { display: none; }
+.play-status > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.play-status > summary:active { background: var(--accent-soft); }
+.play-status > summary::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin: 0 4px 0 auto;
+  border: solid var(--text2); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
+}
+.play-status[open] > summary::after { transform: rotate(135deg); }
+.play-status > summary strong { flex: none; color: var(--text); font-weight: 600; }
+.play-status-icon {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px;
+  color: var(--dialogue); background: var(--accent-soft); border-radius: 9px;
+}
+.play-status-icon::before {
+  content: ""; width: 14px; height: 14px;
+  background: linear-gradient(currentColor 0 0) left bottom / 2px 55%,
+    linear-gradient(currentColor 0 0) center bottom / 2px 100%,
+    linear-gradient(currentColor 0 0) right bottom / 2px 75%;
+  background-repeat: no-repeat;
+}
+.play-status-preview, .play-status-wait { font-size: 13px; color: var(--text2); }
+.play-status-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.play-status-body { padding: 0 14px 4px; }
+.play-status-body > * { border-top: 1px solid var(--line); padding: 10px 0; }
+.play-status-field { display: grid; grid-template-columns: minmax(0, 25%) minmax(0, 1fr); gap: 12px; }
+.play-status-label { font-weight: 600; color: var(--dialogue); font-size: 13px; }
+.play-status-note, .play-status-values span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.play-status-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; min-width: 0; }
+.play-status-values span { min-width: 0; max-width: 100%; }
+.play-status-number { background: var(--accent-soft); padding: 0 7px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.play-status-field ol { margin: 0; padding-left: 1.6em; }
+.play-status-field ol.numbered { list-style: none; padding-left: 0; }
+.play-status-field li::marker, .play-status-field .numbered span:first-child {
+  color: var(--dialogue); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.play-status-field li + li { border-top: 1px dashed var(--line); padding-top: 7px; margin-top: 7px; }
+@media (max-width: 420px) {
+  .play-status-field { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+}
+
 .danmu { font-family: var(--ui-font); margin: 14px 0 4px; padding: 10px 0 2px; border-top: 1px dashed var(--line); }
 .danmu summary { list-style: none; cursor: pointer; font-size: 12px; color: var(--text3); margin-bottom: 6px; }
 .danmu summary::-webkit-details-marker { display: none; }

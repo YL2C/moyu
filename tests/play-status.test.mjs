@@ -1,0 +1,112 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { projectPlayStatus as project } from '../js/views/play-status.js';
+import { cat, chunks } from './play-status-fixture.js';
+
+test('季淮北手账本按实际模板顺序展示六个字段和三条存档', () => {
+  const view = project('正文内容。\n' + cat);
+  assert.equal(view.mainText, '正文内容。\n');
+  assert.deepEqual(view.blocks[0].rows, [
+    { label: 'Intro', values: ['(｡•́︿•̀｡)', '晚上十一点，季家卧室'] },
+    { label: 'Appearance', values: ['黑色家居服', '靠在床头'] },
+    { label: 'Bars', values: ['72', '41'] },
+    { label: 'Thoughts', values: ['她今天是不是不开心', '还是不要问太紧'] },
+    { label: 'Money', values: ['3200', '860', '120000', '今天买了两本书'] },
+    { label: 'Saves', records: [['第一次一起吃夜宵'], ['她第一次主动留下来'], ['今天吵架后和好']] },
+  ]);
+});
+
+test('连续存档可换行，保留值内 # 和模型未填的占位词', () => {
+  const { blocks } = project(`< Cat >
+[Intro]{{颜文字}}{{环境}}
+[事件1]#{{第一次见面｜咖啡厅｜他替我拿走了冰美式}}
+#{{周五晚上｜季家｜#留宿}}
+#{{生日｜海边｜他说以后每年都陪我}}
+[位置]{{房间#2}}{{跨行
+文字}}
+</CAT >`);
+  assert.deepEqual(blocks[0].rows, [
+    { label:'Intro', values:['颜文字','环境'] },
+    { label:'事件1', records:[['第一次见面','咖啡厅','他替我拿走了冰美式'],['周五晚上','季家','#留宿'],['生日','海边','他说以后每年都陪我']] },
+    { label:'位置', values:['房间#2','跨行\n文字'] },
+  ]);
+});
+
+test('竖线记录、键值与普通文字混排，多卡片按出现顺序分离', () => {
+  const view = project(`第一段。
+<cat>
+[Intro|笑脸|室内]
+[Bars|在意|真心]
+[Money|收入|支出|资产|吐槽]
+[Saves|#01|时间|地点|标题|房间#3#02|周五|海边|月光|安静]
+[Book|书名|摘要|感想]
+</cat>
+第二段。
+<status>
+【好感度】80
+地点：码头
+Time: 20:30
+- 天气：晴
+没有字段的文字。
+</status><diary>今天很好。</diary>`);
+  assert.equal(view.mainText, '第一段。\n\n第二段。\n');
+  assert.deepEqual(view.blocks.map(b => b.name), ['cat','status','diary']);
+  assert.deepEqual(view.blocks[0].rows, [
+    { label:'Intro', values:['笑脸','室内'] },
+    { label:'Bars', values:['在意','真心'] },
+    { label:'Money', values:['收入','支出','资产','吐槽'] },
+    { label:'Saves', numbered:true, records:[['01','时间','地点','标题','房间#3'],['02','周五','海边','月光','安静']] },
+    { label:'Book', values:['书名','摘要','感想'] },
+  ]);
+  assert.deepEqual(view.blocks[1].rows, [
+    { label:'好感度', values:['80'] }, { label:'地点', values:['码头'] },
+    { label:'Time', values:['20:30'] }, { label:'天气', values:['晴'] }, { text:'没有字段的文字。' },
+  ]);
+});
+
+test('自定义标签须有结构，HTML、思考、代码示例和普通文本不参与解析', () => {
+  for (const tag of 'cat status panel diary notebook stat stats hud journal memo tracker state card info'.split(' ')) {
+    assert.equal(project('<'+tag+'>文字</'+tag+'>').blocks.length, 1);
+  }
+  for (const tag of 'think thinking analysis reasoning details summary div span p br a img pre code table blockquote ul ol li h1 h6 script style section html b i kbd textarea'.split(' ')) {
+    const raw = '<'+tag+'>地点：室内</'+tag+'>';
+    assert.equal(project(raw).mainText, raw);
+  }
+  const code = ['示例', '```text',cat,'```','~~~',cat,'~~~','`<cat>[X|1]</cat>`',
+    '``<cat>[X|2]</cat>``','<pre>'+cat+'</pre>', '<think>'+cat+'</think>', '<!--'+cat+'-->',
+    '<xxx>普通文字</xxx>', '<abc>https://a.example</abc>', '<x-y>地点：这里</x-y>'].join('\n');
+  const view = project(code+'<xxx>地点：海边</xxx>');
+  assert.equal(view.mainText, code);
+  assert.deepEqual(view.blocks, [{name:'xxx',rows:[{label:'地点',values:['海边']}]}]);
+});
+
+test('流式拆分标签、双花括号和闭合标签均不泄漏半行，停止后恢复残缺原文', () => {
+  let source = '正文。';
+  for (const chunk of chunks.slice(0,-1)) {
+    source += chunk;
+    const view = project(source,true);
+    assert.equal(view.mainText, '正文。');
+    assert.equal(view.blocks.length,0);
+    if (source.includes('>')) assert.ok(view.pending);
+  }
+  const complete = project(source+chunks.at(-1),true);
+  assert.equal(complete.blocks.length,1);
+  assert.deepEqual(complete.blocks[0].rows[0].values,['(｡•́︿•̀｡)','晚上']);
+  for (let i=1; i<cat.length; i++) assert.equal(project('正文'+cat.slice(0,i),true).mainText,'正文');
+  const raw = '<cat>\n[Intro]{{测试}}';
+  const stopped = project('正文'+raw);
+  assert.equal(stopped.mainText+stopped.rawTail,'正文'+raw);
+  assert.ok(!stopped.pending);
+  const broken = ['[Intro]{{只有左括号','[Intro]{内容}','[Intro]{{内容','[Intro]普通内容'];
+  assert.deepEqual(project('<cat>'+broken.join('\n')+'\n[末行]{{正常}}</cat>').blocks[0].rows,
+    [...broken.map(text => ({text})),{label:'末行',values:['正常']}]);
+});
+
+test('无关的开标签和单行残缺模板不吞掉后续卡片或键值行', () => {
+  const raw = '<other>未结束\n<cat>\n[Intro]{{中断\n地点：钟楼\n  原始行  \n</cat>';
+  const view = project(raw);
+  assert.equal(view.mainText, '<other>未结束\n');
+  assert.deepEqual(view.blocks[0].rows, [
+    {text:'[Intro]{{中断'}, {label:'地点',values:['钟楼']}, {text:'  原始行  '},
+  ]);
+});
