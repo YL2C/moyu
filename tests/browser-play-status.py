@@ -9,8 +9,9 @@ def audit(page, width):
       const { db } = await import('/js/db.js');
       const { journal, chunks } = await import('/tests/play-status-fixture.js');
       const attack = '<img src="x" onerror="window.injected=true"><style>body{display:none}</style>';
-      const text = '他把书翻到上次读过的那页。\n'+journal+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>';
-      await db.put('stories',{id:'s',title:'季淮北',headId:'a',modules:{},cards:[],memEvery:0,options:false,connectionId:'test'});
+      const liveJournal = journal.replace('(｡•́︿•̀｡)', '(´﹏`; )');
+      const text = '他把书翻到上次读过的那页。\n'+liveJournal+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>\n【弹幕】\n溪水｜来啦！\n星光｜出发吧。\n【选项】\nA. 回家\nB. 吃饭\nC. 阅读\nD. 休息';
+      await db.put('stories',{id:'s',title:'季淮北',headId:'a',modules:{},cards:[],memEvery:0,options:true,danmu:true,connectionId:'test'});
       await db.putMany('nodes',[
         {id:'u',storyId:'s',parentId:null,role:'user',kind:'start',text:'开始',createdAt:1},
         {id:'a',storyId:'s',parentId:'u',role:'assistant',kind:'play',status:'done',createdAt:2,text}]);
@@ -40,6 +41,13 @@ def audit(page, width):
     }""")
     cards = page.locator('.gm .play-status')
     expect(cards).to_have_count(2)
+    expect(page.locator('.gm .danmu .dm')).to_have_count(2)
+    expect(page.locator('.gm [data-choice]')).to_have_count(4)
+    expect(page.locator('.gm .no-opts')).to_have_count(0)
+    expect(page.locator('.gm .play-status-preview').first).to_contain_text('(´﹏`; )')
+    page.locator('[data-choice="C"]').click()
+    expect(page.get_by_placeholder('自由输入…')).to_have_value('C')
+    page.locator('[data-choice="C"]').click()
     expect(cards.first.locator('.play-status-body')).not_to_be_visible()
     preview = cards.first.locator('.play-status-preview')
     expect(preview).to_contain_text('晴热 / 花园角街619号出租屋客厅')

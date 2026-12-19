@@ -1,5 +1,6 @@
 // 跑团阅读视图专用。只从字符串生成临时展示数据，不写入章节或请求。
 import { el } from '../util.js';
+import { parseReply } from '../parse.js';
 import { isJournal, journalField } from './play-journal.js';
 
 const known = new Set('cat status panel diary notebook stat stats hud journal memo tracker state card info'.split(' '));
@@ -17,27 +18,45 @@ const reserved = new Set(`
 
 // 只遮掉代码区域的尖括号。长度和换行保持不变，切片始终取自原字符串。
 function maskCode(source) {
-  let fence = '', ticks = 0;
+  if (!source.includes('`') && !source.includes('~~~')) return source;
+  let fence = '';
   const mask = text => text.replace(/</g, ' ');
-  return source.split('\n').map(line => {
+  const result = [];
+  let paragraph = [];
+  // 颜文字里常有单个反引号。只有同一段内成对、等长的反引号才能遮住标签。
+  function flush() {
+    if (!paragraph.length) return;
+    const text = paragraph.join('\n');
+    const ticks = [...text.matchAll(/`+/g)];
+    const next = new Map();
+    for (let i = ticks.length - 1; i >= 0; i--) {
+      const tick = ticks[i];
+      tick.end = next.get(tick[0].length);
+      next.set(tick[0].length, i);
+    }
+    let start = 0;
+    for (let i = 0; i < ticks.length; i++) {
+      const tick = ticks[i];
+      if (tick.end == null || text[tick.index - 1] === '\\') continue;
+      const closing = ticks[tick.end];
+      result.push(text.slice(start, tick.index), mask(text.slice(tick.index, closing.index)));
+      start = closing.index;
+      i = tick.end;
+    }
+    result.push(text.slice(start), '\n');
+    paragraph = [];
+  }
+  for (const line of source.split('\n')) {
     const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!fence && !marker && line.trim()) { paragraph.push(line); continue; }
+    flush();
     if (fence) {
       if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
-      return mask(line);
-    }
-    if (marker) { fence = marker[1]; ticks = 0; return mask(line); }
-    if (!line.trim()) ticks = 0;
-    let start = 0, result = '';
-    for (const match of line.matchAll(/`+/g)) {
-      if (!ticks && line[match.index - 1] === '\\') continue;
-      if (ticks && ticks !== match[0].length) continue;
-      const part = line.slice(start, match.index);
-      result += (ticks ? mask(part) : part) + match[0];
-      ticks = ticks ? 0 : match[0].length;
-      start = match.index + match[0].length;
-    }
-    return result + (ticks ? mask(line.slice(start)) : line.slice(start));
-  }).join('\n');
+    } else if (marker) fence = marker[1];
+    result.push(mask(line), '\n');
+  }
+  flush();
+  return result.join('').slice(0, -1);
 }
 
 // 分隔符只在双花括号之外有意义。整行必须匹配，避免吃掉半截字段或尾注。
@@ -183,6 +202,20 @@ export function projectPlayStatus(source, streaming = false) {
     }
     if (active && (known.has(active.name) || rowsFor(source.slice(active.start)).some(row => row.label))) {
       mainText += source.slice(offset, active.index);
+      // 手账漏掉结束标签时，只有独立标题和可验证的弹幕/选项才构成明确边界。
+      if (active.name === 'cat') {
+        const tail = source.slice(active.start);
+        const marker = /^[ \t]*(?:\*\*)?[【\[](?:弹幕|选项)[】\]](?:\*\*)?[：:]?[ \t]*\r?$/m.exec(tail);
+        if (marker) {
+          const rest = tail.slice(marker.index);
+          const { danmu, options } = parseReply(rest);
+          const rows = rowsFor(tail.slice(0, marker.index));
+          if (isJournal('cat', rows) && (options.length >= 2 || danmu.some(d => d.name))) {
+            blocks.push({ name: 'cat', rows });
+            return { mainText: mainText + '\n' + rest, blocks };
+          }
+        }
+      }
       // 未闭合的尾段可能在【选项】之后。单独按纯文本还原，避免被选项数量上限截断。
       return streaming ? { mainText, blocks, pending: true } : { mainText, blocks, rawTail: source.slice(active.index) };
     }

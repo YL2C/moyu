@@ -125,3 +125,33 @@ test('手账混合语法保留列内明细、记录中的井号和跨行摘录',
     { label: 'Book', values: ['书名','第一行\n第二行','短评'] }, { text: '[Bad|{{坏值]' },
   ]);
 });
+
+test('颜文字的孤立反引号不隐藏手账结束标签，漏写结束标签时也能分出后续的弹幕与选项', async () => {
+  const { parseReply } = await import('../js/parse.js');
+  const face = '(´﹏`; )';
+  const open = '<cat>\n[Intro|'+face+'|5月13日 / 17:16 / 晴热 / 花园]\n[Appearance|白衬衫|坐着]\n[Bars|51|12]\n';
+  const comments = '\n【弹幕】\n溪水｜来啦！\n星光｜出发吧。';
+  const actions = '\n【选项】\nA. 回家\nB. 吃饭\nC. 阅读\nD. 休息';
+  for (const end of ['</cat>', '']) {
+    for (const extras of [comments, actions, comments + actions]) {
+      const source = '正文。\n' + open + end + extras;
+      for (const live of [true, false]) {
+        const view = project(source,live);
+        assert.equal(view.blocks.length,1);
+        assert.equal(view.rawTail,undefined);
+        assert.equal(view.blocks[0].rows[0].values[0],face);
+        assert.equal(view.blocks[0].rows.length,3);
+        const parsed = parseReply(view.mainText);
+        assert.equal(parsed.body,'正文。');
+        assert.deepEqual(parsed.danmu.map(d=>d.name),extras===actions ? [] : ['溪水','星光']);
+        assert.deepEqual(parsed.options,extras===comments ? [] : ['回家','吃饭','阅读','休息']);
+      }
+    }
+  }
+  assert.ok(project(open,true).pending);
+  assert.equal(project(open,false).rawTail,open);
+  assert.equal(project(open+'【弹幕】\n未写完').rawTail,open+'【弹幕】\n未写完');
+  const code = '看这个例子：``\n<cat>\n[Bars|2|3]\n</cat>\n``';
+  assert.equal(project(code).mainText,code);
+  assert.equal(project('孤立` 后接 ``<cat>[X|例子]</cat>``').blocks.length,0);
+});
