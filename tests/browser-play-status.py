@@ -7,9 +7,9 @@ def audit(page, width):
     page.goto("http://127.0.0.1:8976/index.html")
     page.evaluate(r"""async () => {
       const { db } = await import('/js/db.js');
-      const { chapter, chunks } = await import('/tests/play-status-fixture.js');
+      const { journal, chunks } = await import('/tests/play-status-fixture.js');
       const attack = '<img src="x" onerror="window.injected=true"><style>body{display:none}</style>';
-      const text = chapter+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>';
+      const text = '他把书翻到上次读过的那页。\n'+journal+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>';
       await db.put('stories',{id:'s',title:'季淮北',headId:'a',modules:{},cards:[],memEvery:0,options:false,connectionId:'test'});
       await db.putMany('nodes',[
         {id:'u',storyId:'s',parentId:null,role:'user',kind:'start',text:'开始',createdAt:1},
@@ -42,7 +42,11 @@ def audit(page, width):
     expect(cards).to_have_count(2)
     expect(cards.first.locator('.play-status-body')).not_to_be_visible()
     cards.first.locator("summary").click()
-    expect(cards.first.locator('.play-status-field')).to_have_count(6)
+    expect(cards.first.locator('.play-status-field')).to_have_count(7)
+    expect(cards.first.get_by_role('progressbar', name='在意值')).to_have_attribute('value', '72')
+    expect(cards.first.get_by_role('progressbar', name='真心值')).to_have_attribute('value', '41.25')
+    expect(cards.first.locator('.journal-balance')).to_contain_text('¥19,108')
+    expect(cards.first.locator('.journal-excerpt')).to_contain_text('雨落在檐上')
     expect(cards.first.locator('li')).to_have_count(3)
     expect(cards.last.locator('.play-status-body')).not_to_be_visible()
     cards.last.locator("summary").click()
@@ -52,7 +56,7 @@ def audit(page, width):
     assert page.evaluate("""() => [...document.querySelectorAll('.play-status, .play-status-body, .document-play .scroll')]
       .every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth)""")
     cards.last.locator("summary").click()
-    cards.first.locator("summary").click()
+    cards.first.locator("summary").press("Enter")
     expect(cards.first.locator('.play-status-body')).not_to_be_visible()
     if width != 390:
         return

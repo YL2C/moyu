@@ -1,5 +1,6 @@
 // 跑团阅读视图专用。只从字符串生成临时展示数据，不写入章节或请求。
 import { el } from '../util.js';
+import { isJournal, journalField } from './play-journal.js';
 
 const known = new Set('cat status panel diary notebook stat stats hud journal memo tracker state card info'.split(' '));
 const voidTags = new Set('area base br col embed hr img input link meta param source track wbr basefont bgsound command frame keygen spacer'.split(' '));
@@ -52,6 +53,35 @@ function mustache(text, records) {
 }
 
 const parts = text => text.split(/[|｜]/).map(value => value.trim());
+// 字段外的竖线切列，双花括号内的竖线属于字段值（例如同一天的多笔收入）。
+function pipeField(label, content) {
+  if (/^#\s*\{\{/.test(content)) {
+    const records = mustache(content, true);
+    return records ? { label, records: records.map(parts) } : null;
+  }
+  const numbered = /^#\d+\s*[|｜]/.test(content);
+  const records = [];
+  let start = 0, values = [];
+  function push(end) {
+    const raw = content.slice(start, end).trim();
+    const wrapped = raw.match(/^\{\{([\s\S]*?)\}\}$/);
+    values.push(wrapped ? wrapped[1].trim() : raw);
+  }
+  for (const token of content.matchAll(/\{\{[\s\S]*?\}\}|\{\{|\}\}|#(?=\d+\s*[|｜])|[|｜]/g)) {
+    if (token[0] === '{{' || token[0] === '}}') return null;
+    if (token[0].startsWith('{{')) continue;
+    if (token[0] === '#') {
+      if (!numbered) continue;
+      if (token.index) { push(token.index); records.push(values); values = []; }
+    } else push(token.index);
+    start = token.index + 1;
+  }
+  push(content.length);
+  if (!numbered) return { label, values };
+  records.push(values);
+  return { label, records, numbered: true };
+}
+
 function field(line) {
   const template = line.match(/^\[([^\]|｜]+)\]\s*([\s\S]*)$/);
   if (template) {
@@ -61,14 +91,11 @@ function field(line) {
     if (!label || !values) return null;
     return multi ? { label, records: values.map(parts) } : { label, values };
   }
-  const pipe = line.match(/^\[([^\]|｜]+)[|｜](.*)\]$/);
+  const pipe = line.match(/^\[([^\]|｜]+)[|｜]([\s\S]*)\]$/);
   if (pipe) {
     const label = pipe[1].trim(), content = pipe[2].trim();
     if (!label || !content) return null;
-    if (/^#\d+\s*[|｜]/.test(content)) {
-      return { label, records: content.slice(1).split(/#(?=\d+\s*[|｜])/).map(parts), numbered: true };
-    }
-    return { label, values: parts(content) };
+    return pipeField(label, content);
   }
   const pair = line.match(/^【([^】]+)】\s*(.+)$/)
     || line.match(/^(?:-\s*)?([^:：<>{}\[\]]{1,60})[：:]\s*(.+)$/);
@@ -78,11 +105,23 @@ function field(line) {
 
 function rowsFor(content) {
   const rows = [];
-  const lines = content.split(/\r?\n/);
+  // 允许相邻字段写在同一行，保留值里的方括号。
+  const lines = content.replace(/\{\{[\s\S]*?\}\}|\][ \t]*(?=\[[^\]\n|｜]+[|｜])/g,
+    match => match.startsWith(']') ? ']\n' : match).split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const start = i;
     let line = lines[i].trim();
     if (!line) continue;
+    // 存档条目和摘录允许在方括号内换行，缺失右括号时不吞掉下一字段。
+    if (/^\[[^\]|｜]+[|｜]/.test(line) && !line.endsWith(']')) {
+      for (let end = i + 1; end < lines.length && !/^\s*\[/.test(lines[end]); end++) {
+        if (lines[end].trimEnd().endsWith(']')) {
+          line = lines.slice(i, end + 1).join('\n').trim();
+          i = end;
+          break;
+        }
+      }
+    }
     const last = rows.at(-1);
     const continuation = last?.records && !last.numbered && /^#\s*\{\{/.test(line);
     // 值偶尔跨行。遇到下一字段即停止尝试，不让缺失的右括号吞掉后续行。
@@ -169,25 +208,35 @@ function valuesView(values) {
 }
 
 export function statusViews({ blocks, pending, rawTail }, expanded) {
-  const views = blocks.map(({ rows }, index) => {
+  const views = blocks.map(({ name, rows }, index) => {
+    const journal = isJournal(name, rows);
     const first = rows[0];
     const brief = first.values?.slice(0, 2) || first.records?.[0]?.slice(0, 2) || [first.text];
     if (first.label && brief.length === 1) brief.unshift(first.label);
     const preview = brief.filter(Boolean).join(' · ');
-    const title = blocks.length > 1 ? '状态栏 ' + (index + 1) : '状态栏';
+    const title = (journal ? '手账' : '状态栏') + (blocks.length > 1 ? ' ' + (index + 1) : '');
     const card = el('details', { class: 'play-status', open: expanded.has(index) },
       el('summary', {}, el('span', { class: 'play-status-icon', 'aria-hidden': 'true' }),
         el('strong', { text: title }), el('span', { class: 'play-status-preview', text: preview })),
       el('div', { class: 'play-status-body' }, ...rows.map(row => {
         if (!row.label) return el('div', { class: 'play-status-note', text: row.text });
+        if (journal) {
+          const entry = journalField(row);
+          if (entry) return entry;
+        }
         const value = row.records
           ? el('ol', { class: row.numbered ? 'numbered' : null },
             ...row.records.map(parts => el('li', {}, valuesView(parts))))
           : valuesView(row.values);
         return el('div', { class: 'play-status-field' }, el('div', { class: 'play-status-label', text: row.label }), value);
       })));
-    card.addEventListener('toggle', () => {
-      if (card.isConnected) card.open ? expanded.add(index) : expanded.delete(index);
+    // 原生 toggle 事件异步触发，下一段流式文本可能先替换掉整张卡。
+    // 在本次点击中同步记录状态，键盘激活 summary 同样走这里。
+    card.querySelector('summary').addEventListener('click', event => {
+      event.preventDefault();
+      card.open = !card.open;
+      if (card.open) expanded.add(index);
+      else expanded.delete(index);
     });
     return card;
   });

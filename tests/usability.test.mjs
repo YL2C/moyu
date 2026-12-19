@@ -2036,3 +2036,46 @@ test('状态栏绝不运行角色卡代码，不泄露思考内容，不挤入�
     assert.doesNotMatch(gm.querySelector('.options').textContent,/cat|Intro/);
   } finally { dispose(); }
 });
+
+test('状态栏手账按字段显示刻度、收支和存档，歧义数据不推算，其他卡仍用通用布局', async () => {
+  const { projectPlayStatus, statusViews } = await import('../js/views/play-status.js');
+  const { journal, cat } = await import('./play-status-fixture.js');
+  const expanded = new Set();
+  const show = raw => root.replaceChildren(...statusViews(projectPlayStatus(raw), expanded));
+  const read = selector => root.querySelector(selector)?.textContent;
+  const balance = () => read('.journal-balance');
+  show(journal);
+  for (const open of [true, false]) {
+    root.querySelector('summary').click();
+    show(journal);
+    assert.equal(root.querySelector('details').open, open);
+  }
+  assert.deepEqual([...root.querySelectorAll('progress')].map(el => [el.getAttribute('aria-label'), el.value, el.max]),
+    [['在意值', 72, 100], ['真心值', 41.25, 100]]);
+  assert.match(read('.journal-ledger'), /今日收入\+¥3,700工资\+¥3,200稿费\+¥500今日支出−¥12矿泉水2瓶−¥6冰棍2根−¥6初始资产¥15,420/);
+  assert.equal(balance(), '当前总资产（推算）¥19,108');
+  assert.match(read('.journal-saves li'), /01初次碰面周三傍晚 · 书店两个人/);
+  assert.match(read('.journal-excerpt'), /信还摊在桌边/);
+  assert.doesNotMatch(root.textContent, /\{\{|\}\}|#|\||<cat>/);
+  show(cat);
+  assert.equal(balance(), '当前总资产（推算）¥122,340');
+  const simple = money => '<cat>\n[Bars|105|未填]\n[Money|' + money + ']\n[Saves|#01|周末|街边|相遇|小雨#02|周一|公园|重逢|晴]\n</cat>';
+  show(simple('0|矿泉水2瓶;-6 冰棍2根;-6|15420|备注'));
+  assert.equal(balance(), '当前总资产（推算）¥15,408');
+  assert.equal(root.querySelectorAll('progress').length, 0);
+  assert.match(read('.journal-bars'), /105真心值未填/);
+  assert.equal(read('.journal-saves li:last-child strong'), '重逢');
+  show(simple('工资;+100|稿费;+0.20|茶;-0.10|水;-3|1,000|备注'));
+  assert.equal(balance(), '当前总资产（推算）¥1,097.10');
+  for (const money of ['0|水;-6 还有别的|200|备注','0||200|备注','0|水;+8|200|备注','0|1|2|3|备注','0|0|未知|<img src=x>']) {
+    show(simple(money));
+    assert.equal(balance(), undefined);
+    assert.ok(root.textContent.includes(money.split('|').at(-1)));
+    assert.equal(root.querySelector('img'), null);
+  }
+  for (const raw of ['<cat>[Bars|10|20]\n[HP|30]</cat>', '<status>[Bars|10|20]\n[Money|2|3|4|5]</status>']) {
+    show(raw);
+    assert.equal(root.querySelector('.journal-section'), null);
+    assert.equal(read('.play-status-label'), 'Bars');
+  }
+});

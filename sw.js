@@ -134,6 +134,7 @@ const OPTIONAL_ASSETS = [
   './js/views/packs-ui.js',
   './js/views/play.js',
   './js/views/play-status.js',
+  './js/views/play-journal.js',
   './js/views/settings.js',
   './js/views/migration.js',
   './icons/apple-touch-icon.png',

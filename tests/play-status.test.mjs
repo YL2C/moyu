@@ -110,3 +110,18 @@ test('无关的开标签和单行残缺模板不吞掉后续卡片或键值行',
     {text:'[Intro]{{中断'}, {label:'地点',values:['钟楼']}, {text:'  原始行  '},
   ]);
 });
+
+test('手账混合语法保留列内明细、记录中的井号和跨行摘录', async () => {
+  const { journal } = await import('./play-status-fixture.js');
+  const { rows } = project(journal.replace('幸好带了伞。', '房间#2|门口')).blocks[0];
+  assert.deepEqual(rows.map(row => row.label), ['Intro', 'Appearance', 'Bars', 'Thoughts', 'Money', 'Saves', 'Book']);
+  assert.deepEqual(rows[2].values, ['72', '41.25']);
+  assert.deepEqual(rows[4].values, ['工资;+3200|稿费;+500', '矿泉水2瓶;-6 冰棍2根;-6', '15420', '冰棍买了两根，一根留给她。']);
+  assert.equal(rows[5].records.length, 3);
+  assert.deepEqual(rows[5].records[2], ['03', '周五晚上', '街角', '一起躲雨', '房间#2', '门口']);
+  const raw = '<cat>\n[Bars|72|41][Money|0|0|80|备注]\n[Book|书名|{{第一行\n第二行}}|短评]\n[Bad|{{坏值]\n</cat>';
+  assert.deepEqual(project(raw).blocks[0].rows, [
+    { label: 'Bars', values: ['72','41'] }, { label: 'Money', values: ['0','0','80','备注'] },
+    { label: 'Book', values: ['书名','第一行\n第二行','短评'] }, { text: '[Bad|{{坏值]' },
+  ]);
+});
