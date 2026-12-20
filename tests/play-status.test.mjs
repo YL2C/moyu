@@ -155,3 +155,23 @@ test('颜文字的孤立反引号不隐藏手账结束标签，漏写结束标�
   assert.equal(project(code).mainText,code);
   assert.equal(project('孤立` 后接 ``<cat>[X|例子]</cat>``').blocks.length,0);
 });
+
+test('线上消息只在正文原位置转成文字，不把时间、动态、校验段误作手账', () => {
+  const raw = ['<cot>检查：草稿\n<cat>[Bars|1|2]</cat></cot>', '# 街角', '他点亮了手机。',
+    '<bgm>月光 - 风</bgm>', '<XT>20:17</XT>', '<L_TXT>小雨|a.png|你到哪了？</L_TXT>',
+    '<R_TXT>{{我}}|{{b.png}}|{{在楼下}}</R_TXT>', '<L_VC>小雨|a.png|5s|马上就来。</L_VC>',
+    '<R_IMG>我|b.png|一张街景</R_IMG>', '<L_EMJ>小雨|a.png|https://example.test/p.gif</L_EMJ>',
+    '<L_ORE>小雨|a.png|书店|100米</L_ORE>', '<R_ZZ>我|b.png|车费|12</R_ZZ>',
+    '<L_HB>小雨|a.png|谢谢</L_HB>', '<Tap>小雨拍了拍你</Tap>', '<T>晚安|20:35|8|3|2|4|1</T>',
+    '他放下手机。',cat,'【弹幕】','风铃｜看到了','【选项】','A. 等待','B. 离开'].join('\n');
+  const { mainText, blocks } = project(raw);
+  assert.equal(blocks.length,1);
+  assert.doesNotMatch(mainText,/草稿|<\/?\w+>|\.png|https:|\{\{|\|/);
+  assert.match(mainText,/点亮了手机.*月光 - 风.*20:17.*小雨〕你到哪了？.*我〕在楼下.*语音 5s.*马上就来。.*一张街景.*表情包.*书店.*100米.*转账 12.*车费.*红包.*谢谢.*拍了拍你.*晚安.*查看 8.*放下手机/s);
+  assert.equal(project('正文\n<cot>检查：草稿',true).mainText, '正文\n');
+  assert.equal(project('正文\n<L_TXT>小雨|a.png|未完',true).mainText,'正文\n');
+  for (const sample of ['<L_TXT>格式不全</L_TXT>', '`<XT>20:17</XT>`', '<pre><L_TXT>我|a.png|晚安</L_TXT></pre>',
+    '```text\n<cot>这是示例</cot>\n<R_TXT>我|a.png|示例</R_TXT>\n```']) {
+    assert.equal(project(sample).mainText, sample);
+  }
+});

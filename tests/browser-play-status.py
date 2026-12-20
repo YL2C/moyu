@@ -10,7 +10,7 @@ def audit(page, width):
       const { journal, chunks } = await import('/tests/play-status-fixture.js');
       const attack = '<img src="x" onerror="window.injected=true"><style>body{display:none}</style>';
       const liveJournal = journal.replace('(｡•́︿•̀｡)', '(´﹏`; )');
-      const text = '他把书翻到上次读过的那页。\n'+liveJournal+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>\n【弹幕】\n溪水｜来啦！\n星光｜出发吧。\n【选项】\nA. 回家\nB. 吃饭\nC. 阅读\nD. 休息';
+      const text = '<cot>校验：不在阅读页展示</cot>\n他把书翻到上次读过的那页。\n<XT>20:17</XT>\n<L_TXT>小雨|https://example.test/avatar.jpg|书找到了吗？</L_TXT>\n<R_TXT>我|b.png|找到了。</R_TXT>\n'+liveJournal+'\n<status>\n【好感度】80\n地点：季家卧室\n长字段：'+'W'.repeat(500)+'\n'+attack+'\n</status>\n【弹幕】\n溪水｜来啦！\n哈哈哈他怎么又猜错了！！｜小雨内心：差点露馅。\n再放大一点就能看清照片了快别把这张照片发到群聊里去啊！！｜来不及了！\n星光│出发吧。\n【选项】\nA. 回家\nB. 吃饭\nC. 阅读\nD. 休息';
       await db.put('stories',{id:'s',title:'季淮北',headId:'a',modules:{},cards:[],memEvery:0,options:true,danmu:true,connectionId:'test'});
       await db.putMany('nodes',[
         {id:'u',storyId:'s',parentId:null,role:'user',kind:'start',text:'开始',createdAt:1},
@@ -41,7 +41,21 @@ def audit(page, width):
     }""")
     cards = page.locator('.gm .play-status')
     expect(cards).to_have_count(2)
-    expect(page.locator('.gm .danmu .dm')).to_have_count(2)
+    comments = page.locator('.gm .danmu .dm')
+    expect(comments).to_have_count(4)
+    expect(comments.locator('b')).to_have_text(['溪水:', '星光:'])
+    expect(comments.nth(1)).to_have_attribute('data-viewer', '观众 02')
+    expect(comments.nth(2)).to_have_attribute('data-viewer', '观众 03')
+    expect(comments.nth(1)).to_have_text('哈哈哈他怎么又猜错了！！ 小雨内心：差点露馅。')
+    expect(comments.nth(2)).to_contain_text('来不及了！')
+    assert '｜' not in comments.nth(2).text_content()
+    expect(page.locator('.gm')).to_contain_text('〔小雨〕书找到了吗？')
+    expect(page.locator('.gm')).not_to_contain_text('avatar.jpg')
+    expect(page.locator('.gm')).not_to_contain_text('校验：')
+    assert not page.locator('.gm img').count()
+    page.locator('.gm .danmu').evaluate('d => d.open = true')
+    assert comments.nth(1).evaluate('el => getComputedStyle(el, "::before").content.includes("观众 02")')
+    assert comments.evaluate_all('rows => rows.every(el => el.scrollWidth <= el.clientWidth + 1)')
     expect(page.locator('.gm [data-choice]')).to_have_count(4)
     expect(page.locator('.gm .no-opts')).to_have_count(0)
     expect(page.locator('.gm .play-status-preview').first).to_contain_text('(´﹏`; )')

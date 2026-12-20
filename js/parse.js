@@ -44,15 +44,39 @@ function stripOptionPrefix(s) {
     .trim();
 }
 
+// 竖线左侧偶尔是一整句吐槽。只识别可信的网名，不把句内冒号当第二个分隔符。
+const viewerDivider = /[｜|︱│∣]/u;
+function viewerName(value) {
+  const name = value.trim();
+  const size = [...name].length;
+  if (!size || size > 24 || /[：:]/u.test(name)) return '';
+  if (size > 8 && /[，。！？!?；;…]/u.test(name)) return '';
+  if (size >= 10 && /(?:了|吗|吧|啊|呢|呀|啦)$/u.test(name)) return '';
+  return name;
+}
+
 function parseDanmuLine(s) {
   const t = s.replace(/^\s*[-*•·]\s*/, '').replace(/\*\*|__/g, '').trim();
   if (!t) return null;
-  const marked = t.match(/^【([^】]{1,24})】\s*[：:｜|]\s*(.+)$/)
-    || t.match(/^([^：:｜|]{1,24})[｜|]\s*(.+)$/);
-  if (marked && marked[1].trim()) return { name: marked[1].trim(), text: marked[2].trim() };
+  const bracket = t.match(/^(?:【([^】]+)】|\[([^\]]+)\])\s*[:：｜|︱│∣]\s*(.+)$/u);
+  if (bracket) {
+    const name = viewerName(bracket[1] || bracket[2]);
+    if (name) return { name, text: bracket[3].trim() };
+  }
+  const index = t.search(viewerDivider);
+  if (index >= 0) {
+    const name = viewerName(t.slice(0, index));
+    const text = t.slice(index + 1).trim();
+    return name && text ? { name, text } : { name: '', text: t };
+  }
   const m = t.match(/^([^：:\n]{1,16})[：:]\s*(.+)$/);
-  if (m) return { name: m[1].trim(), text: m[2].trim(), legacy: t };
+  if (m && viewerName(m[1])) return { name: m[1].trim(), text: m[2].trim(), legacy: t };
   return { name: '', text: t };
+}
+
+// 仅阅读页处理缺失的网名。保留两侧原话，复制、导出和发送历史不附加观众编号。
+export function danmuDisplayText({ name, text }) {
+  return name ? text : text.replace(/\s*[｜|︱│∣]\s*/u, ' ').trim();
 }
 
 export function parseReply(raw) {

@@ -163,3 +163,21 @@ test('在线取文件必须重新核验服务器，离线可回退，第三方 A
   handlers.fetch({ request: { method: 'GET', url: 'https://api.example/v1/models' }, respondWith: () => assert.fail('不能拦截第三方 API') });
   assert.equal(fetched.length, 1);
 });
+
+test('长句误填网名时逐条保留两侧评论，原话中的人物冒号不充当观众名', async () => {
+  const { danmuDisplayText } = await import('../js/parse.js');
+  const raw = ['【弹幕】', '哈哈哈哈精准背刺！！他差点当场出局！！｜小林内心：还好赶上了。',
+    '再放大一点就能看清楚是谁了快别把照片发到群聊里去！！｜来不及了',
+    '隔壁选手又跑来送分了｜接得漂亮', '短网名｜小林：没想到吧！', '【桥头风】│今天见', '[星星]:还有一场',
+    '海风︱这次赶得上吗？', '没有署名的一句话。', '【选项】', 'A. 回家', 'B. 出门'].join('\n');
+  const {danmu,options} = parseReply(raw);
+  assert.deepEqual(danmu.map(x=>x.name), ['', '', '', '短网名','桥头风','星星','海风','']);
+  assert.deepEqual(danmu.slice(0,3).map(danmuDisplayText),raw.split('\n').slice(1,4).map(line=>line.replace('｜',' ')));
+  assert.equal(danmu[3].text,'小林：没想到吧！');
+  assert.deepEqual(options,['回家','出门']);
+  assert.equal(replyForContext({text:raw}),raw);
+  const context = buildContext({}, [{role:'assistant', text:raw}, {role:'user',text:'出门'}]);
+  assert.doesNotMatch(context.system + context.cachePrefix, /2到8字短网名|观众 01/);
+  assert.match(context.messages.at(-1).content,/2到8字短网名/);
+  assert.doesNotMatch(buildContext({danmu:false},[{role:'user',text:'出门'}]).messages.at(-1).content,/短网名/);
+});

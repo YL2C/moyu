@@ -14,7 +14,7 @@ import { pendingChapters, runArchivist, archivingNow } from '../memory.js';
 import { DEFAULT_EVERY } from './memory.js';
 import { getPacks } from '../tavern.js';
 import { editStoryRule } from './rules-ui.js';
-import { parseReply, paragraphs, optionsForReply, replyForContext } from '../parse.js';
+import { danmuDisplayText, parseReply, paragraphs, optionsForReply, replyForContext } from '../parse.js';
 import { recoverableOutput, stripReasoning } from '../reasoning.js';
 import { CHOICE_LABELS, expandOptionInput, choiceInput, toggleChoice } from '../personal.js';
 import { inlineText } from '../inline.js';
@@ -552,7 +552,11 @@ export async function render(root, { id }) {
         const label = usesPatentTheme() ? '批注' : '弹幕';
         const d = el('details', { class: 'danmu' }, el('summary', { text: `${label} · ${p.danmu.length}` }));
         if (prefs.danmuOpen) d.open = true;
-        for (const m of p.danmu) d.append(el('div', { class: 'dm' }, m.name ? el('b', { text: m.name + ':' }) : null, m.text));
+        p.danmu.forEach((m, index) => {
+          const viewer = m.name ? null : '观众 ' + String(index + 1).padStart(2, '0');
+          d.append(el('div', { class: 'dm', 'data-viewer': viewer, title: viewer ? '此条未识别到网名，按本章顺序编号' : null },
+            m.name ? el('b', { text: m.name + ':' }) : null, danmuDisplayText(m)));
+        });
         g.append(d);
       }
       if (isLast && !live && !picking && story.options !== false && p.options.length) {

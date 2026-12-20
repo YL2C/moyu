@@ -166,22 +166,60 @@ function rowsFor(content) {
   return rows;
 }
 
+// 酒馆卡嵌在正文中的短消息。只做就地文字排版，不取头像、表情文件或执行卡片脚本。
+const onlineTag = /^(?:[lr]_(?:txt|vc|img|emj|hb|zz|ore)|xt|tap|bgm|t)$/;
+function onlineText(name, raw) {
+  if (!raw.trim() || /[\r\n]/.test(raw)) return '';
+  const clean = value => value.trim().replace(/^\{\{(.*)\}\}$/, '$1').trim();
+  if (name === 'xt' || name === 'tap') return '〔提示〕' + clean(raw);
+  if (name === 'bgm') return '♫ ' + clean(raw);
+  const fields = raw.split(/[|｜]/).map(clean);
+  if (name === 't') {
+    if (fields.length !== 7) return '';
+    const [post, time, views, shares, quotes, likes, saves] = fields;
+    return `〔动态〕${post}\n\n${time} · 查看 ${views} · 转发 ${shares} · 引用 ${quotes} · 喜欢 ${likes} · 收藏 ${saves}`;
+  }
+  const type = name.slice(2);
+  const [sender, , detail, extra] = fields;
+  if (!sender || fields.length !== (['vc', 'zz', 'ore'].includes(type) ? 4 : 3)) return '';
+  const prefix = '〔' + sender + '〕';
+  switch (type) {
+    case 'txt': return detail ? prefix + detail : '';
+    case 'img': return prefix + '图片描述 · ' + detail;
+    case 'emj': return prefix + (/^(?:https?:|data:)|\.(?:png|gif|jpe?g|webp|svg|bmp|ico|tiff?)(?:[?#].*)?$/i.test(detail) ? '［表情包］' : '表情 · ' + detail);
+    case 'vc': return prefix + '语音 ' + detail + ' · ' + extra;
+    case 'hb': return prefix + '红包 · ' + detail;
+    case 'zz': return prefix + '转账 ' + extra + ' · ' + detail;
+    case 'ore': return prefix + '位置 · ' + detail + ' · ' + extra;
+  }
+}
+
 export function projectPlayStatus(source, streaming = false) {
   const blocks = [];
   if (!source.includes('<')) return { mainText: source, blocks };
   try {
     const masked = maskCode(source);
-    const tags = /<!--[\s\S]*?(?:-->|$)|<[ \t]*(\/?)[ \t]*([a-z][a-z\d-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
+    const tags = /<!--[\s\S]*?(?:-->|$)|<[ \t]*(\/?)[ \t]*([a-z][a-z\d_-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
     const protectedTags = [];
     let active = null, offset = 0, mainText = '';
     for (const token of masked.matchAll(tags)) {
       if (!token[2] || masked[token.index - 1] === '\\') continue;
       const name = token[2].toLowerCase(), closing = !!token[1];
       // 未知、未配对的标记不能截走后面真正的状态栏。
-      if (active && !known.has(active.name) && !closing && known.has(name) && !token[3].trim()) active = null;
+      if (active && active.name !== 'cot' && !known.has(active.name) && !closing && known.has(name) && !token[3].trim()) active = null;
       if (active) {
         if (!closing || name !== active.name || token[3].trim()) continue;
-        const rows = rowsFor(source.slice(active.start, token.index));
+        const value = source.slice(active.start, token.index);
+        if (name === 'cot' || onlineTag.test(name)) {
+          const display = name === 'cot' ? '' : onlineText(name, value);
+          if (display || name === 'cot') {
+            mainText += source.slice(offset, active.index) + (display ? '\n\n' + display + '\n\n' : '');
+            offset = token.index + token[0].length;
+          }
+          active = null;
+          continue;
+        }
+        const rows = rowsFor(value);
         if (rows.length && (known.has(name) || rows.some(row => row.label))) {
           mainText += source.slice(offset, active.index);
           blocks.push({ name, rows });
@@ -197,8 +235,11 @@ export function projectPlayStatus(source, streaming = false) {
         } else if (!/\/\s*$/.test(token[3])) protectedTags.push(name);
         continue;
       }
-      if (protectedTags.length || voidTags.has(name) || token[3].trim() || !/^[a-z]+$/.test(name)) continue;
+      if (protectedTags.length || voidTags.has(name) || token[3].trim() || (!/^[a-z]+$/.test(name) && !onlineTag.test(name))) continue;
       if (!closing) active = { name, index: token.index, start: token.index + token[0].length };
+    }
+    if (active && (active.name === 'cot' || onlineTag.test(active.name))) {
+      return { mainText: mainText + source.slice(offset, streaming ? active.index : undefined), blocks };
     }
     if (active && (known.has(active.name) || rowsFor(source.slice(active.start)).some(row => row.label))) {
       mainText += source.slice(offset, active.index);
@@ -210,7 +251,7 @@ export function projectPlayStatus(source, streaming = false) {
           const rest = tail.slice(marker.index);
           const { danmu, options } = parseReply(rest);
           const rows = rowsFor(tail.slice(0, marker.index));
-          if (isJournal('cat', rows) && (options.length >= 2 || danmu.some(d => d.name))) {
+          if (isJournal('cat', rows) && (options.length >= 2 || danmu.some(d => d.name || /[｜|]/.test(d.text)))) {
             blocks.push({ name: 'cat', rows });
             return { mainText: mainText + '\n' + rest, blocks };
           }
@@ -220,8 +261,9 @@ export function projectPlayStatus(source, streaming = false) {
       return streaming ? { mainText, blocks, pending: true } : { mainText, blocks, rawTail: source.slice(active.index) };
     }
     if (streaming && !protectedTags.length) {
-      const partial = masked.match(/<[ \t]*([a-z]*)[ \t]*$/i);
-      if (partial && [...known].some(name => name.startsWith(partial[1].toLowerCase()))) {
+      const partial = masked.match(/<[ \t]*([a-z_]*)[ \t]*$/i);
+      if (partial && ([...known, 'cot', 'xt', 'tap', 'bgm'].some(name => name.startsWith(partial[1].toLowerCase())) ||
+          /^[lr](?:_[a-z]*)?$/i.test(partial[1]))) {
         return { mainText: mainText + source.slice(offset, partial.index), blocks };
       }
     }

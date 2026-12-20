@@ -158,7 +158,7 @@ export function selectExtras(story, path, modules = [], extra = '') {
 /** 末尾提醒：在场角色的禁止清单，放在最后一条玩家消息里（离模型“下笔”最近） */
 /** 每轮最后一句的格式提醒：规则很长时模型容易忘了写弹幕和选项 */
 export function formatTail(story) {
-  const want = [story.danmu !== false ? '【弹幕】（每条都写成“网名｜弹幕内容”）' : '', story.options !== false ? '【选项】（A/B/C/D 四行）' : ''].filter(Boolean);
+  const want = [story.danmu !== false ? '【弹幕】（每条都写成“网名｜弹幕内容”，一行一条。左边只写不同的2到8字短网名，整句吐槽放右边。例：桥头听雨｜这也太巧了！）' : '', story.options !== false ? '【选项】（A/B/C/D 四行）' : ''].filter(Boolean);
   if (!want.length) return '';
   return `\n\n（格式提醒：正文写完后依次写${want.join('和')}，不要省略。）`;
 }
