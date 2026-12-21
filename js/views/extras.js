@@ -17,6 +17,7 @@ import { cancelRelayJob } from '../relay.js';
 import { normalizeUsage, computeCost, fmtMoney, fmtTokens, recordUsage } from '../cost.js';
 import { getTemplates, getBase, buildExtraContext, chaptersOf, fixedExtraChapters, extraBlocks, SCOPES, LENGTHS, lengthOf } from '../fanwai.js';
 
+import { journalBookReminder } from '../prompt.js';
 import { extraChapterBoundary, runExtraRecall } from '../extra-recall.js';
 
 const SCOPE_SHORT = { all: '全知', public: '只知道公开的事', char: '视角角色所知' };
@@ -581,7 +582,10 @@ async function renderReader(root, story, nodes, extraId) {
     const messages = [...ctx.messages];
     if (continuation) {
       if (!resuming) base = stripReasoning(v.text,{streaming:true});
-      messages.push({ role: 'assistant', content: base }, { role: 'user', content: '（接着当前版本末尾往下写。已写内容保留，不重复，不另起标题；即使上一段已有收束，也按新进展继续。）' + (note ? '\n【本次续写要求】\n' + note : '') });
+      // 早先保存的番外上下文没有摘录提醒，续写时仅补在本次请求的尾部。
+      const reminder = journalBookReminder((ctx.info?.parts || [])
+        .filter(p => /^(番外通用要求|形式 · |规则模块 · |世界设定)/.test(p.label)).map(p => p.text));
+      messages.push({ role: 'assistant', content: base }, { role: 'user', content: '（接着当前版本末尾往下写。已写内容保留，不重复，不另起标题；即使上一段已有收束，也按新进展继续。）' + (note ? '\n【本次续写要求】\n' + note : '') + (reminder && !ctx.messages[0]?.content?.includes(reminder) ? reminder : '') });
     } else if (!resuming) {
       v = { id: uid(), text: '', createdAt: Date.now(), request: x.request, context: ctx, layout:ctx.info.layout || '', layoutVersion:1, variant:x.variant || '', cast:x.cast, connectionId:conn.id };
       st.raw = null;

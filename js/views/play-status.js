@@ -74,7 +74,21 @@ function mustache(text, records) {
 const parts = text => text.split(/[|｜]/).map(value => value.trim());
 // 字段外的竖线切列，双花括号内的竖线属于字段值（例如同一天的多笔收入）。
 function pipeField(label, content) {
-  const metrics = label.toLowerCase() === 'bars' && content.startsWith('#');
+  const bars = label.toLowerCase() === 'bars';
+  if (bars || label.toLowerCase() === 'saves') {
+    // 有些模型把井号一起包在指标名里，或在记录之间多输出一根竖线。
+    // 仅规范指标边界，不拆文案里被 {{...}} 保护的 # 和 |。
+    content = content.replace(/[\u200b\ufeff]/g, '').trim()
+      .replace(/\{\{([\s\S]*?)\}\}|[＃﹟]/gu, (token, inner, offset, source) => {
+        if (inner == null) return '#';
+        if (!bars || !/^\s*[#＃﹟]/u.test(inner)) return token;
+        const next = source.slice(offset + token.length);
+        if (!/^[^|｜]+[|｜]\s*\d+\s*[|｜]/.test(inner) && !/^\s*[|｜]\s*(?:\{\{\s*)?\d+/.test(next)) return token;
+        return inner.trim().replace(/^[＃﹟]/u, '#');
+      });
+    if (bars && /^[^#|｜]+[|｜]\s*\d+\s*[|｜][\s\S]*#[^#|｜]+[|｜]\s*\d+\s*[|｜]/.test(content)) content = '#' + content;
+  }
+  const metrics = bars && content.startsWith('#');
   if (/^#\s*\{\{/.test(content)) {
     const records = mustache(content, true);
     if (records) return { label, records: records.map(parts) };
@@ -94,7 +108,11 @@ function pipeField(label, content) {
     if (token[0] === '#') {
       // 命名指标按 # 分条，普通编号存档仍只在 #01| 这类边界分条。
       if (!metrics && !(numbered && /^\d+\s*[|｜]/.test(content.slice(token.index + 1)))) continue;
-      if (token.index) { push(token.index); records.push(values); values = []; }
+      if (token.index) {
+        if (!metrics || values.length !== 3 || content.slice(start, token.index).trim()) push(token.index);
+        records.push(values);
+        values = [];
+      }
     } else push(token.index);
     start = token.index + 1;
   }
@@ -108,6 +126,8 @@ function field(line) {
   const template = line.match(/^\[([^\]|｜]+)\]\s*([\s\S]*)$/);
   if (template) {
     const label = template[1].trim();
+    if (label.toLowerCase() === 'bars' && /^[#＃﹟]/u.test(template[2]) && /[|｜]/.test(template[2]))
+      return pipeField(label, template[2]);
     const multi = template[2].startsWith('#');
     const values = mustache(template[2], multi);
     if (!label || !values) return null;

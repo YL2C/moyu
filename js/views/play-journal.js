@@ -1,9 +1,27 @@
 // 仅按一组字段的组合识别手账，不依赖角色名、故事名或卡片携带的脚本。
 import { el } from '../util.js';
 
+// 兼容旧解析器和 [Bars]{{#好感度}}{{38}}{{文案#掌控欲}}… 这类扁平字段。
+// 只有下一列确实是数值才把文案末尾的 #名称 当成新指标，失败就保留原行。
+function flatMetrics(values) {
+  if (!values || values.length < 5 || values.length % 2 !== 1) return null;
+  const records = [];
+  let name = values[0].replace(/^[#＃﹟]\s*/u, '');
+  for (let i = 1; i < values.length; i += 2) {
+    if (!name || !/^\d+$/.test(values[i])) return null;
+    let words = values[i + 1];
+    const next = i + 2 < values.length && words.match(/[#＃﹟]([^#＃﹟|｜\n]+)$/u);
+    if (i + 2 < values.length && !next) return null;
+    if (next) words = words.slice(0, next.index).trimEnd();
+    records.push([name, values[i], words]);
+    if (next) name = next[1].trim();
+  }
+  return records;
+}
+
 export function isJournal(name, rows) {
   if (name !== 'cat') return false;
-  if (rows.some(row => row.label?.toLowerCase() === 'bars' && row.records?.some(parts => parts.length === 3))) return true;
+  if (rows.some(row => row.label?.toLowerCase() === 'bars' && (row.records?.some(parts => parts.length === 3) || flatMetrics(row.values)))) return true;
   const keys = new Set(rows.map(row => row.label?.toLowerCase()));
   const anchors = ['bars', 'money'].filter(key => keys.has(key)).length;
   const others = ['intro', 'appearance', 'thoughts', 'saves', 'book'].filter(key => keys.has(key)).length;
@@ -131,12 +149,20 @@ function saves(records, numbered) {
 export function journalField({ label, values, records, numbered }) {
   const key = label.toLowerCase();
   if (key === 'saves' && records) return saves(records, numbered);
-  if (key === 'bars' && records) return metrics(records);
+  if (key === 'bars') {
+    const groups = records || flatMetrics(values);
+    if (groups) return metrics(groups);
+  }
   if (!values) return null;
   if (key === 'money') return ledger(values);
   if (key === 'book' && values.length === 3) {
-    return block('读书笔记', el('strong', { text: values[0] }),
-      el('div', { class: 'journal-excerpt', text: values[1] }), line('读后感', values[2]));
+    const [title, excerpt, comment] = values;
+    // 旧手账明确标出的意译或简介仍可阅读，但不再按引文排版。
+    const summary = /^(?:[（(【\[]\s*)?(?:意译|大意|概述|内容简介|书籍介绍|书籍简介|书籍摘要|简介|摘要)\s*[）)】\]：:]/u.test(excerpt);
+    return block('读书笔记', el('strong', { text: title }),
+      excerpt === '原文待核实' ? el('div', { class: 'journal-meta', text: excerpt })
+        : summary ? line('非原文', excerpt) : el('div', { class: 'journal-excerpt', text: excerpt }),
+      line('读后感', comment));
   }
   if (values.length !== 2) return null;
   switch (key) {

@@ -181,3 +181,25 @@ test('长句误填网名时逐条保留两侧评论，原话中的人物冒号�
   assert.match(context.messages.at(-1).content,/2到8字短网名/);
   assert.doesNotMatch(buildContext({danmu:false},[{role:'user',text:'出门'}]).messages.at(-1).content,/短网名/);
 });
+
+test('仅在启用手账的正文和番外请求末尾要求逐字摘录，不改历史、规则或缓存前缀', async () => {
+  const { buildExtraContext } = await import('../js/fanwai.js');
+  const old = '<cat>\n[Bars|#好感度|数值|文案]\n[Book|{{书名}}|{{书籍摘要}}|{{读书感想}}]\n</cat>\n无法确认时写明“意译”并概括书意。';
+  const modules = [{id:'j',name:'手账',mode:'always',text:old}];
+  const story = {modules:{j:true},danmu:false,options:false};
+  const path = [{id:'u',role:'user',text:'去食堂'}, {id:'a',role:'assistant',text:'<cat>[Book|书|意译：旧内容|短评]</cat>'}, {role:'user',text:'继续'}];
+  const check = ctx => {
+    assert.match(ctx.messages.at(-1).content,/逐字摘录.*禁止简介.*原文待核实/);
+    assert.ok(ctx.system.includes(old));
+    assert.doesNotMatch(ctx.system + (ctx.cachePrefix || ''),/逐字摘录/);
+  };
+  const ctx = buildContext(story,path,{modules});
+  check(ctx);
+  assert.equal(ctx.messages[0].content,'去食堂');
+  assert.equal(ctx.messages[1].content,path[1].text);
+  assert.equal(path[2].text,'继续');
+  assert.equal(modules[0].text,old);
+  check(buildExtraContext(story,{chapters:[],anchorNo:0,modules}));
+  assert.equal(buildContext({...story,modules:{}},path,{modules}).messages.at(-1).content,'继续');
+  assert.doesNotMatch(buildContext(story,[{role:'user',kind:'ooc',text:'讨论'}],{modules}).messages[0].content,/逐字摘录/);
+});

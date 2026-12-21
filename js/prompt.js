@@ -155,6 +155,13 @@ export function selectExtras(story, path, modules = [], extra = '') {
   return { sentCards, present, sentModules, sentWorldEntries };
 }
 
+// 只在实际带入手账模板时补充摘录要求，不改写已导入规则、历史或缓存前缀。
+export function journalBookReminder(texts) {
+  const enabled = texts.some(text => text && /<cat\s*>/i.test(text) && /\[Book\s*[|｜]/i.test(text) &&
+    /\[Bars\s*[|｜]/i.test(text) && /书籍摘要|书中原文|原文摘录/.test(text));
+  return enabled ? '\n\n（手账 [Book] 第二栏只逐字摘录所选书正文中的一句原话，禁止简介、概括、意译或编造。先确认原句再选书，拿不准就换一本能准确引用的相关书。若指定书目无法确认，填“原文待核实”。）' : '';
+}
+
 /** 末尾提醒：在场角色的禁止清单，放在最后一条玩家消息里（离模型“下笔”最近） */
 /** 每轮最后一句的格式提醒：规则很长时模型容易忘了写弹幕和选项 */
 export function formatTail(story) {
@@ -262,7 +269,9 @@ export function buildContext(story, path, { budgetChars = 60000, keepRawLast = 2
   const lastUserIdx = kept.map((n) => n.role).lastIndexOf('user');
   let messages = [];
   const tail = tailReminder(present);
-  const fmtTail = formatTail(story);
+  const fmtTail = formatTail(story) + journalBookReminder([
+    story.rules, story.world, ...sentModules.map(m => m.text), ...sentWorldEntries.map(entry => entry.text),
+  ]);
   kept.forEach((n, i) => {
     if (n.role === 'user') {
       const isLastUser = i === lastUserIdx;

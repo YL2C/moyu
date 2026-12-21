@@ -169,17 +169,18 @@ def audit_extra(page, width):
     expect(reader.locator('.gm')).to_contain_text('<cat>\n[Intro]{{未写完}}')
 
 
-def audit_metrics(page):
-    page.evaluate(r"""async () => {
+def audit_metrics(page, canteen=False):
+    page.evaluate(r"""async canteen => {
       const { db } = await import('/js/db.js');
-      const { dynamicJournal } = await import('/tests/play-status-fixture.js');
+      const { dynamicJournal, canteenJournal } = await import('/tests/play-status-fixture.js');
+      const text = canteen ? canteenJournal : dynamicJournal;
       const a = await db.get('nodes', 'a');
-      await db.put('nodes', {...a, text:dynamicJournal});
+      await db.put('nodes', {...a, text});
       const story = await db.get('stories', 's');
       await db.put('stories', {...story,headId:'a'});
       await db.put('extras',{id:'metrics',storyId:'s',cur:0,
-        versions:[{text:dynamicJournal,status:'done',layoutVersion:1}]});
-    }""")
+        versions:[{text,status:'done',layoutVersion:1}]});
+    }""", canteen)
     for route, scope in [('#/play/s','.document-play'), ('#/extra/s/metrics','.document-extra')]:
         page.evaluate('route => location.hash=route', route)
         card = page.locator(scope + ' .play-status').filter(has=page.locator('.journal-metrics'))
@@ -189,7 +190,12 @@ def audit_metrics(page):
         expect(card.locator('.journal-words')).to_have_count(3)
         expect(card.locator('.journal-ledger')).to_have_count(0)
         expect(card.locator('li')).to_have_count(3)
-        for name, value in [('好感度', '35'), ('逗弄欲', '70'), ('期待感', '60')]:
+        expected = [('好感度', '38'), ('掌控欲', '76'), ('口是心非', '85')] if canteen else [
+            ('好感度', '35'), ('逗弄欲', '70'), ('期待感', '60')]
+        if canteen:
+            expect(card.locator('.journal-excerpt')).to_have_text('一日不见，如三月兮。')
+            expect(card.locator('.journal-metrics')).not_to_contain_text('#')
+        for name, value in expected:
             expect(card.get_by_role('progressbar', name=name)).to_have_attribute('value', value)
         assert card.evaluate('el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth')
 
@@ -204,5 +210,6 @@ with sync_playwright() as pw:
             audit(tab, width)
             audit_extra(tab, width)
             audit_metrics(tab)
+            audit_metrics(tab, canteen=True)
             print(width, "px play and extra status cards OK", flush=True)
     browser.close()

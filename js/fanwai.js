@@ -4,7 +4,7 @@
 import { db } from './db.js';
 import { uid } from './util.js';
 import { forContext, parseReply } from './parse.js';
-import { cardText, splitNames, protagonistText } from './prompt.js';
+import { cardText, splitNames, protagonistText, journalBookReminder } from './prompt.js';
 import { EMPHASIS_GUIDE } from './inline.js';
 import { stripReasoning, FINAL_OUTPUT_GUIDE } from './reasoning.js';
 import { castNames, castText } from './extra-options.js';
@@ -171,7 +171,8 @@ export function buildExtraContext(story, opts) {
   if(layout) add('当前叙事修订（优先于旧模板冲突条款）',extraEditorial(layout,opts.cast));
   add('最终输出要求',FINAL_OUTPUT_GUIDE);
   const system = parts.map((p) => p.text).join('\n\n');
-  const user = `请写这篇番外，篇幅大约 ${lenChars} 字（${lenLabel}篇）${lenChars >= 5000 ? '，要写足，不要提前收尾' : ''}。` + (request.trim() ? `\n这次的要求：${request.trim()}` : '') + (pov && scope !== 'char' ? `\n视角角色：${pov}` : '');
+  const user = `请写这篇番外，篇幅大约 ${lenChars} 字（${lenLabel}篇）${lenChars >= 5000 ? '，要写足，不要提前收尾' : ''}。` + (request.trim() ? `\n这次的要求：${request.trim()}` : '') + (pov && scope !== 'char' ? `\n视角角色：${pov}` : '') +
+    journalBookReminder([base, template?.text, story.world, ...modules.map(m => m.text)]);
   return {
     system,
     messages: [{ role: 'user', content: user }],

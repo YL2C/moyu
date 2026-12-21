@@ -2172,3 +2172,30 @@ test('整组与单条复制保留顺序和手动触发状态，改用副本只�
   await assert.rejects(copyRulesToStory(story.id,rows,{name:'另一份'}),/同名/);
   assert.deepEqual(await db.get('stories',story.id),single.saved);
 });
+
+test('食堂手账在指标名带括号、零宽字符、全角分隔符和旧式扁平列时仍显示三个刻度', async () => {
+  const { projectPlayStatus, statusViews } = await import('../js/views/play-status.js');
+  const { canteenJournal } = await import('./play-status-fixture.js');
+  const show = raw => root.replaceChildren(...statusViews(projectPlayStatus(raw), new Set([0])));
+  const plain = canteenJournal.replace('{{#好感度}}', '#好感度');
+  for (const raw of [
+    canteenJournal, plain, plain.replace('Bars|#', 'Bars|\u200b#'), plain.replaceAll('#','＃').replaceAll('|','｜'),
+    plain.replace('Bars|#','Bars|'), plain.replaceAll(' #',' |#'), plain.replace('[Bars|','[Bars]').replace('微升。）]', '微升。）'),
+    plain.replace(/\[Bars\|.+\]/, '[Bars]{{#好感度}}{{38}}{{过来吃饭。（提前到了。） #掌控欲}}{{76}}{{太吵。（维持。）#口是心非}}{{85}}{{谁撒谎了？（微升。）}}'),
+  ]) {
+    show(raw);
+    assert.deepEqual([...root.querySelectorAll('progress')].map(e => [e.getAttribute('aria-label'),e.value]),
+      [['好感度',38],['掌控欲',76],['口是心非',85]], raw);
+    assert.equal(root.querySelectorAll('.journal-reason').length, 3);
+    assert.match(root.querySelector('.journal-metrics').textContent,/过来吃饭。.*太吵。.*谁撒谎了？/);
+    assert.doesNotMatch(root.querySelector('.journal-metrics').textContent,/Bars|[#＃|｜]/);
+    assert.equal(root.querySelector('.journal-excerpt').textContent, '一日不见，如三月兮。');
+    assert.equal(root.querySelectorAll('.journal-saves li').length,3);
+  }
+  for (const text of ['意译：探讨艺术与数学之间的联系。','书籍简介：介绍全书结构。','原文待核实']) {
+    show(plain.replace('一日不见，如三月兮。', text));
+    assert.equal(root.querySelector('.journal-excerpt'),null);
+    assert.ok(root.textContent.includes(text));
+    assert.ok(root.textContent.includes('等人时才知道时间有多慢。'));
+  }
+});
