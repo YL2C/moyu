@@ -2122,3 +2122,53 @@ test('番外旧稿自动排版手账，切换版本和原文不串状态，续�
     assert.deepEqual(await db.get('nodes', nodes[1].id), nodes[1]);
   } finally { dispose(); }
 });
+
+test('三项手账指标按行显示角色原话与原因，不推算异常数字，不执行标签', async () => {
+  const { projectPlayStatus, statusViews } = await import('../js/views/play-status.js');
+  const { dynamicJournal } = await import('./play-status-fixture.js');
+  const show = raw => root.replaceChildren(...statusViews(projectPlayStatus(raw), new Set([0])));
+  show(dynamicJournal);
+  assert.deepEqual([...root.querySelectorAll('progress')].map(el => [el.getAttribute('aria-label'),el.value]),
+    [['好感度',35],['逗弄欲',70],['期待感',60]]);
+  assert.equal(root.querySelectorAll('.journal-reason').length, 3);
+  assert.equal(root.querySelector('.journal-words').textContent, '她竟然还记得我喜欢哪一本。');
+  assert.doesNotMatch(root.textContent, /今日账本|真心值|在意值|\{\{|[|#]/);
+  show('<cat>[Bars|#好感度|101|我还好。#不安|0|<img src=x>#期待|100|明天见！#未完|剩下的文字]</cat>');
+  assert.deepEqual([...root.querySelectorAll('progress')].map(el => el.value), [0,100]);
+  assert.equal(root.querySelector('img'), null);
+  assert.match(root.textContent, /101.*我还好.*<img src=x>.*剩下的文字/);
+});
+
+test('整组与单条复制保留顺序和手动触发状态，改用副本只替换已开启的项，编辑互不影响', async () => {
+  const { story } = await seedStory();
+  const { copyRulesToStory, saveRule } = await import('../js/rules.js');
+  const rows = [
+    {id:'a', pack:'p', name:'天气', mode:'keyword', keywords:'晴天', text:'天气原文\r\n第二行', note:'备注', order:10},
+    {id:'b', pack:'p', name:'开场', mode:'manual', text:'情境文字', defaultOn:false},
+    {id:'c', pack:'p', name:'收场', mode:'always', text:'关闭规则'},
+  ];
+  await saveModules(rows);
+  Object.assign(story,{modules:{a:true,b:true,c:false}, manualOn:{b:true}, stylePreset:'p'});
+  await db.put('stories',story);
+  const other = {...story,id:'other'};
+  await db.put('stories',other);
+  const { saved, copies } = await copyRulesToStory(story.id, rows, {name:'独立规则',kind:'preset',replaceEnabled:true});
+  assert.equal(new Set([...rows,...copies].map(m=>m.id)).size,6);
+  assert.equal(saved.stylePreset,saved.packs[0].id);
+  for (const [i,m] of copies.entries()) {
+    assert.deepEqual(m,{...rows[i],id:m.id,pack:saved.packs[0].id});
+    assert.equal(saved.modules[m.id],!!story.modules[rows[i].id]);
+    assert.equal(saved.modules[rows[i].id],false);
+  }
+  const ids = s => buildContext(s,[{role:'user',text:'晴天'}],{modules:rows}).info.moduleIds;
+  assert.deepEqual(ids(saved), copies.slice(0,2).map(m=>m.id));
+  await saveRule(copies[0],{text:'局部改动'}, story.id);
+  const single = await copyRulesToStory(story.id,rows.slice(0,1),{name:'另一份'});
+  assert.equal(single.saved.localModules[0].text,'局部改动');
+  assert.equal(single.saved.modules[single.copies[0].id],false);
+  assert.deepEqual(ids(single.saved),ids(saved));
+  assert.deepEqual(await getModules(),rows);
+  assert.deepEqual(await db.get('stories','other'),other);
+  await assert.rejects(copyRulesToStory(story.id,rows,{name:'另一份'}),/同名/);
+  assert.deepEqual(await db.get('stories',story.id),single.saved);
+});

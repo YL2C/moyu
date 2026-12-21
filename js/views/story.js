@@ -8,7 +8,7 @@ import { getPacks, deleteStoryPack, KIND_LABEL } from '../tavern.js';
 import { importFlow } from './packs-ui.js';
 import { rulePanel } from './rules-ui.js';
 import { openWordImport } from './word-import.js';
-import { deleteStoryRules, restoreRuleOrder, undoWordImport } from '../rules.js';
+import { copyRulesToStory, deleteStoryRules, restoreRuleOrder, undoWordImport } from '../rules.js';
 import { readStoryIndex, saveStoryIndexNotes, STORY_INDEX_LIMIT, STORY_INDEX_FIELDS, STORY_INDEX_FIELD_LIMIT } from '../deeptalk-story-index.js';
 
 function sw(checked, onchange) {
@@ -24,7 +24,7 @@ export async function render(root, { id, tab = 'setting' }) {
   story.modules = story.modules || {};
 
   let saveTimer = 0;
-  let entryEditor;
+  let entryEditor, copyDialog;
   const savedHint = el('span', { class: 'muted', style: { fontSize: '12px' } });
   // 详情编辑器单独提交规则。自动保存只写本页实际改过的字段，避免旧快照覆盖新正文。
   const dirty = new Set();
@@ -248,13 +248,64 @@ export async function render(root, { id, tab = 'setting' }) {
     const common = {
       enabled: story.modules, onChange: () => saveSoon('modules'), onOpen: editor => { entryEditor = editor; },
     };
-    const shared = rulePanel({ ...common, mods: all, packs: globalPacks, onDeleted: redraw });
+    function copyToStory(rules, pack, editor) {
+      if (copyDialog) return;
+      let busy = false;
+      const dialog = copyDialog = sheet({ title: '复制到本故事', canDismiss: () => !busy,
+        onClose: () => { copyDialog = null; } });
+      const source = rules.length === 1 ? rules[0].name : pack?.name || '未分组模块';
+      const base = source + ' · 副本';
+      let suggested = base;
+      const names = new Set(story.packs.map(p => p.name));
+      for (let n = 2; names.has(suggested); n++) suggested = base + ' ' + n;
+      const name = el('input', { type: 'text', 'aria-label': '副本组名', value: suggested });
+      const count = rules.filter(rule => story.modules[rule.id]).length;
+      const hint = el('div', { class: 'hint' });
+      const explain = useCopy => {
+        hint.textContent = useCopy
+          ? '只在本故事关闭对应原规则，改用副本。副本按本地规则的顺序发送。'
+          : '副本先关闭，原开关不变。' + (count ? '稍后手动启用副本时，请关闭对应原规则，避免重复发送。' : '');
+      };
+      explain(false);
+      const replace = sw(false, explain);
+      replace.firstChild.setAttribute('aria-label', '改用副本');
+      dialog.body.append(
+        el('div', { class: 'field' }, el('label', {}, '副本组名'), name,
+          el('div', { class: 'hint' }, '共 ' + rules.length + ' 条，放入「这个故事自己导入的」。' +
+            (editor ? '包含当前编辑内容，' : '') + '修改副本不会影响共用规则或其他故事。')),
+        count ? el('div', { class: 'switch-row' },
+          el('div', { class: 'lbl' }, '改用副本', el('small', {}, '开启后，仅将本故事已启用的 ' + count + ' 条换成副本。其余仍关闭。')), replace) : null,
+        hint);
+      const confirm = el('button', { class: 'btn primary', onclick: async () => {
+        if (busy) return;
+        const options = { name: name.value, kind: pack?.kind, replaceEnabled: replace.firstChild.checked };
+        busy = confirm.disabled = cancel.disabled = true;
+        try {
+          if (!await saveNow()) return;
+          const { saved, copies } = await copyRulesToStory(id, rules, options);
+          Object.assign(story, saved);
+          dialog.close();
+          editor?.close();
+          await redraw();
+          const row = body.querySelector('[data-rule-id="' + copies[0].id + '"]');
+          const group = row.closest('details');
+          group.open = true;
+          group.scrollIntoView({ block: 'start' });
+          if (copies.length === 1) row.querySelector('.rule-content').click();
+          toast(options.replaceEnabled ? '已复制，当前故事改用副本' : '已复制到本故事，副本暂未启用');
+        } catch (error) { toast(error.message || '复制失败'); }
+        finally { busy = confirm.disabled = cancel.disabled = false; }
+      } }, '确认复制');
+      const cancel = el('button', { class: 'btn ghost', onclick: dialog.close }, '取消');
+      dialog.foot.append(cancel, confirm);
+    }
+    const shared = rulePanel({ ...common, mods: all, packs: globalPacks, onDeleted: redraw, onCopy: copyToStory });
     body.append(custom,
       el('div', { class: 'story-rule-heading' }, el('h2', {}, '预设规则组'),
         el('button', { class: 'btn small ghost', onclick: async () => {
           if (await saveNow()) go('settings/modules');
         } }, '管理分组和批量删除')),
-      el('p', { class: 'hint' }, '点规则文字查看或编辑。开关只影响当前故事，情境规则还需在游玩页打开。'),
+      el('p', { class: 'hint' }, '展开可复制整组，勾选后可只复制本组所选。点文字查看或编辑，情境规则还需在游玩页打开。'),
       shared);
 
     const removePack = async (pack, members) => {
@@ -326,5 +377,5 @@ export async function render(root, { id, tab = 'setting' }) {
   }
   await redraw();
   const unwatch = watchStory(story, null, PLAY_KEYS);
-  return () => { entryEditor?.close(); unwatch(); void saveNow(); };
+  return () => { copyDialog?.close(); entryEditor?.close(); unwatch(); void saveNow(); };
 }

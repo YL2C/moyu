@@ -187,6 +187,50 @@ def audit(page, touch):
     }""") == [{"core": True, "long": False, "local": False}, [["local", "p"]], [["core", "shared"], ["long", "shared"]]]
 
 
+    # Whole group, a single editable draft and a checked subset use independent local IDs.
+    group = page.locator('[data-source="shared"] .rule-pack')
+    press(group.locator("summary"))
+    press(label(group, "复制整组到本故事"))
+    copy_sheet = page.get_by_role("dialog").last
+    fits(copy_sheet)
+    expect(copy_sheet.get_by_label("改用副本")).not_to_be_checked()
+    press(label(copy_sheet, "确认复制"))
+    copied = page.locator('.story-imports .rule-pack[open]')
+    expect(copied.locator('.rule-row')).to_have_count(2)
+    expect(copied.locator('.switch input:checked')).to_have_count(0)
+    expect(shared.locator('.switch input')).to_be_checked()
+    fits(copied)
+    press(group.locator("summary"))
+    press(shared.locator(".rule-content"))
+    dialog.get_by_label("规则正文（发给模型）", exact=True).fill("只留在这座旧城")
+    press(label(dialog, "复制到本故事"))
+    press(label(copy_sheet, "取消"))
+    expect(dialog.get_by_label("规则正文（发给模型）", exact=True)).to_have_value("只留在这座旧城")
+    press(label(dialog, "复制到本故事"))
+    press(copy_sheet.locator('.switch span'))
+    press(label(copy_sheet, "确认复制"))
+    expect(dialog.locator('.rule-source')).to_have_text("仅用于当前故事")
+    expect(dialog.get_by_label("规则正文（发给模型）", exact=True)).to_have_value("只留在这座旧城")
+    change("名字", "港口的核心")
+    expect(shared.locator(".switch input")).not_to_be_checked()
+    expect(copied.locator(".rule-row .switch input")).to_be_checked()
+    expect(copied).to_contain_text("港口的核心")
+    fits(page.locator(".story-settings .scroll"))
+    press(group.locator("summary"))
+    press(group.locator('[data-rule-id="long"] .rule-select'))
+    press(label(group, "复制本组所选 1 条到本故事"))
+    press(label(copy_sheet, "确认复制"))
+    expect(dialog.locator('.rule-source')).to_have_text("仅用于当前故事")
+    press(label(dialog, "取消"))
+    expect(copied.locator(".rule-row")).to_have_count(1)
+    assert page.evaluate("""async () => {
+      const {db}=await import('/js/db.js');
+      const s=await db.get('stories','s');
+      const global = await db.kvGet('modules');
+      return [global[0].text, s.localModules.map(m=>m.text), new Set(s.localModules.map(m=>m.id)).size];
+    }""") == ["最新的规则正文", ["灯塔旁", "最新的规则正文", "原有正文", "只留在这座旧城", "原有正文"], 5]
+
+
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=which("chromium"))
     for width in [390, 320, 375, 430, 1440]:

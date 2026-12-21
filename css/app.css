@@ -376,6 +376,10 @@ a { color: var(--accent); }
 .journal-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; padding: 3px 0; }
 .journal-meter { --meter: var(--accent); font-variant-numeric: tabular-nums; }
 .journal-meter + .journal-meter { --meter: #ba7371; }
+.journal-metrics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 3px 0; }
+.journal-metrics .journal-meter:nth-child(3n) { --meter: #638e83; }
+.journal-metrics .journal-meter p { margin: 6px 0 0; text-indent: 0; font: inherit; }
+.journal-metrics .journal-meter .journal-reason { margin-top: 2px; font-size: 12.5px; color: var(--text2); }
 .journal-meter > div { display: flex; align-items: baseline; gap: 4px; font-size: 13px; }
 .journal-meter b { min-width: 0; margin-left: auto; font-size: 16px; }
 .journal-meter small { flex: none; font-size: 11px; color: var(--text2); }
@@ -636,6 +640,9 @@ body:has(.play-tools-trigger[aria-expanded="true"]) #toast {
 .rule-pack-with-master > .switch { position: absolute; top: 13px; right: 13px; }
 .rule-pack-footer { padding: 8px 0; border-top: 1px solid var(--line); text-align: right; }
 .rule-group-controls { justify-content: space-between; gap: 6px; padding-block: 4px; font-size: 13px; }
+.btn.rule-copy { display: block; width: 100%; min-height: 42px; margin: 0 0 10px;
+  background: var(--accent-soft); color: var(--dialogue); border-color: transparent; }
+.rule-source .btn.rule-copy { margin: 10px 0 0; }
 .rule-group-all { margin-left: auto; gap: 6px; }
 .rule-manager label, .attachment-card label { display: inline-flex; align-items: center; gap: 6px; }
 .rule-manager .switch, .rule-row .switch { height: 44px; cursor: pointer; }

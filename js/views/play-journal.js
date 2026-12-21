@@ -3,6 +3,7 @@ import { el } from '../util.js';
 
 export function isJournal(name, rows) {
   if (name !== 'cat') return false;
+  if (rows.some(row => row.label?.toLowerCase() === 'bars' && row.records?.some(parts => parts.length === 3))) return true;
   const keys = new Set(rows.map(row => row.label?.toLowerCase()));
   const anchors = ['bars', 'money'].filter(key => keys.has(key)).length;
   const others = ['intro', 'appearance', 'thoughts', 'saves', 'book'].filter(key => keys.has(key)).length;
@@ -14,13 +15,23 @@ const block = (title, ...children) => el('div', { class: 'play-status-field jour
 const line = (label, value) => el('div', { class: 'journal-line' },
   el('span', { text: label }), el('span', { text: value }));
 
-function feelings(values) {
-  return block('', el('div', { class: 'journal-bars' }, ...values.map((value, i) => {
-    const label = i ? '真心值' : '在意值';
-    const valid = /^\d+(?:\.\d+)?$/.test(value) && Number(value) <= 100;
-    return el('div', { class: 'journal-meter' },
-      el('div', {}, label, el('b', { text: value }), valid && el('small', {}, '/ 100')),
-      valid && el('progress', { max: '100', value, 'aria-label': label, 'aria-valuetext': value + ' / 100' }));
+function meter(label, value, integer = false) {
+  const valid = (integer ? /^\d+$/ : /^\d+(?:\.\d+)?$/).test(value) && Number(value) <= 100;
+  return el('div', { class: 'journal-meter' },
+    el('div', {}, label, el('b', { text: value }), valid && el('small', {}, '/ 100')),
+    valid && el('progress', { max: '100', value, 'aria-label': label, 'aria-valuetext': value + ' / 100' }));
+}
+
+function metrics(records) {
+  return block('', el('div', { class: 'journal-metrics' }, ...records.map(parts => {
+    const [name, value, comment] = parts;
+    if (!name || !value || parts.length !== 3) return el('div', { text: parts.join(' · ') });
+    const reason = comment.match(/(?:（[^（）]*）|\([^()]*\))$/u);
+    const words = reason ? comment.slice(0, reason.index).trimEnd() : comment;
+    const row = meter(name, value, true);
+    if (words) row.append(el('p', { class: 'journal-words', text: words }));
+    if (reason) row.append(el('p', { class: 'journal-reason', text: reason[0] }));
+    return row;
   })));
 }
 
@@ -120,6 +131,7 @@ function saves(records, numbered) {
 export function journalField({ label, values, records, numbered }) {
   const key = label.toLowerCase();
   if (key === 'saves' && records) return saves(records, numbered);
+  if (key === 'bars' && records) return metrics(records);
   if (!values) return null;
   if (key === 'money') return ledger(values);
   if (key === 'book' && values.length === 3) {
@@ -130,7 +142,7 @@ export function journalField({ label, values, records, numbered }) {
   switch (key) {
     case 'intro': return block('此刻', el('div', { text: values.join('　') }));
     case 'appearance': return block('', line('着装', values[0]), line('姿态', values[1]));
-    case 'bars': return feelings(values);
+    case 'bars': return block('', el('div', { class: 'journal-bars' }, meter('在意值', values[0]), meter('真心值', values[1])));
     case 'thoughts': return block('心里话', ...values.map(text => el('div', { text })));
     default: return null;
   }

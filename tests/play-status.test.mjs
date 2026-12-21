@@ -175,3 +175,17 @@ test('线上消息只在正文原位置转成文字，不把时间、动态、�
     assert.equal(project(sample).mainText, sample);
   }
 });
+
+test('通用手账按名称解析指标，兼容混合花括号、全角竖线、分行与存档', async () => {
+  const { dynamicJournal } = await import('./play-status-fixture.js');
+  for (const raw of [dynamicJournal, dynamicJournal.replaceAll('|','｜').replaceAll('\n#','#')]) {
+    const { rows } = project(raw).blocks[0];
+    assert.deepEqual(rows.map(r => r.label), ['Intro','Appearance','Bars','Thoughts','Saves','Book']);
+    assert.deepEqual(rows[2].records.map(r => r.slice(0,2)), [['好感度','35'],['逗弄欲','70'],['期待感','60']]);
+    assert.match(rows[2].records[1][2], /我偏要问她.*他想逗她开口。\)$/);
+    assert.equal(rows[4].records.length, 3);
+  }
+  const raw = '<cat>[Bars|#{{好感度}}|{{0}}|{{记号#1|值}}#警惕|100|别靠近。]</cat>';
+  assert.deepEqual(project(raw).blocks[0].rows[0].records,[['好感度','0','记号#1|值'],['警惕','100','别靠近。']]);
+  assert.equal(project(raw.slice(0,-6),true).pending,true);
+});

@@ -14,7 +14,7 @@ function describeRule(rule) {
 }
 
 export function rulePanel({ mods, packs = [], enabled, storyId, onChange = () => {}, onDelete, onGroup,
-  onUndo, onDeletePack, onDeleted, beforeDelete, onOpen }) {
+  onUndo, onDeletePack, onDeleted, beforeDelete, onOpen, onCopy }) {
   const root = el('div', { class: 'rule-manager', 'data-source': storyId ? 'story' : 'shared' });
   const selected = new Set();
   const toolbar = el('div', { class: 'row batch-bar' });
@@ -101,6 +101,19 @@ export function rulePanel({ mods, packs = [], enabled, storyId, onChange = () =>
         .filter(Boolean).join(' · ');
     });
     details.append(title, controls);
+    if (onCopy) {
+      const selectedHere = () => members.filter(m => selected.has(m.id));
+      const copy = action('', () => {
+        const picked = selectedHere();
+        onCopy(picked.length ? picked : members, pack);
+      });
+      copy.classList.add('rule-copy');
+      updates.push(() => {
+        const n = selectedHere().length;
+        copy.textContent = n && n < ids.length ? '复制本组所选 ' + n + ' 条到本故事' : '复制整组到本故事';
+      });
+      details.append(copy);
+    }
     for (const m of members) {
       const name = el('span');
       const meta = el('small');
@@ -115,6 +128,7 @@ export function rulePanel({ mods, packs = [], enabled, storyId, onChange = () =>
       const open = event => {
         event.stopPropagation();
         const editor = editRuleModule(m, { storyId, beforeDelete, onDeleted,
+          onCopy: onCopy && (draft => onCopy([draft], pack, editor)),
           onSaved: () => { refresh(); sync(); } });
         onOpen?.(editor);
       };
@@ -160,7 +174,7 @@ export function editStoryRule(story, rule, refresh) {
   return editRuleModule(rule, { storyId, onSaved: refresh, onDeleted: refresh });
 }
 
-export function editRuleModule(existing, { storyId, onSaved, onDeleted, beforeDelete } = {}) {
+export function editRuleModule(existing, { storyId, onSaved, onDeleted, beforeDelete, onCopy } = {}) {
   const isNew = !existing;
   const m = existing || { id: uid(), name: '', text: '', note: '', mode: 'always', keywords: '' };
   const writable = canEditRule(existing);
@@ -196,6 +210,21 @@ export function editRuleModule(existing, { storyId, onSaved, onDeleted, beforeDe
       else field.readOnly = true;
     }
   }
+  function changesFromFields() {
+    if (!name.value.trim()) throw new Error('起个名字');
+    // 未改过的 textarea 保留原始换行符。
+    const changes = isNew ? { ...m } : {};
+    for (const [key, field] of Object.entries(fields)) {
+      if (isNew || field.value !== initial[key])
+        changes[key] = key === 'name' || key === 'keywords' ? field.value.trim() : field.value;
+    }
+    return changes;
+  }
+  if (onCopy) s.body.querySelector('.rule-source').append(el('button', {
+    class: 'btn small rule-copy', type: 'button', onclick: () => {
+      try { onCopy({ ...m, ...changesFromFields() }); } catch (error) { toast(error.message); }
+    },
+  }, '复制到本故事'));
   const close = el('button', { class: 'btn ghost', onclick: s.close }, writable ? '取消' : '关闭');
   if (!writable) { s.foot.append(close); return s; }
   function commit(work) {
@@ -225,13 +254,7 @@ export function editRuleModule(existing, { storyId, onSaved, onDeleted, beforeDe
     },
   }, '删除'));
   s.foot.append(close, el('button', { class: 'btn primary', onclick: commit(async () => {
-    if (!name.value.trim()) throw new Error('起个名字');
-    // 浏览器会将 textarea 中的 CRLF 转为 LF。按控件初值比较，未改过的原文逐字保留。
-    const changes = isNew ? { ...m } : {};
-    for (const [key, field] of Object.entries(fields)) {
-      if (isNew || field.value !== initial[key])
-        changes[key] = key === 'name' || key === 'keywords' ? field.value.trim() : field.value;
-    }
+    const changes = changesFromFields();
     if (!Object.keys(changes).length) return;
     const saved = await saveRule(existing, changes, storyId);
     if (existing) Object.assign(existing, saved);

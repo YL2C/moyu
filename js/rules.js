@@ -105,6 +105,53 @@ export async function groupModules(ids, name) {
   await db.kvSet('packs', [...packs, pack]);
 }
 
+// 只复制规则，不携带原包的角色卡、导入文件或撤销记录。开关和副本在同一事务内写入。
+export async function copyRulesToStory(storyId, rules, { name, kind, replaceEnabled = false }) {
+  if (!name.trim() || !rules.length) throw new Error('请填写组名并选择规则。');
+  const pack = { id: uid(), name: name.trim(), kind: kind || 'preset', importedAt: Date.now(), count: rules.length };
+  const sourcePack = rules[0].pack;
+  const sourceGroup = replaceEnabled && sourcePack
+    ? (await getModules()).filter(m => m.pack === sourcePack) : [];
+  const copies = structuredClone(rules);
+  for (const copy of copies) {
+    copy.id = uid();
+    copy.pack = pack.id;
+    delete copy.readOnly;
+    delete copy.readonly;
+    delete copy.editable;
+  }
+  const saved = await db.updateStory(storyId, current => {
+    if (!current) throw new Error('故事已经删除。');
+    if (current.packs?.some(p => p.name === pack.name)) throw new Error('这个故事已有同名规则组，请换个名字。');
+    const modules = { ...current.modules };
+    const manualOn = { ...current.manualOn };
+    const active = [];
+    copies.forEach((copy, i) => {
+      const from = rules[i].id;
+      const useCopy = replaceEnabled && !!modules[from];
+      modules[copy.id] = useCopy;
+      if (!useCopy) return;
+      modules[from] = false;
+      active.push(copy.id);
+      if (copy.mode === 'manual' && manualOn[from]) manualOn[copy.id] = true;
+    });
+    const next = { ...current, updatedAt: Date.now(), modules,
+      localModules: [...(current.localModules || []), ...copies], packs: [...(current.packs || []), pack] };
+    if (active.length) {
+      next.manualOn = manualOn;
+      if (pack.kind === 'preset') {
+        next.styleSelections = { ...current.styleSelections, [pack.id]: active };
+        if (sourcePack && !sourceGroup.some(m => modules[m.id])) {
+          next.styleSelections[sourcePack] = sourceGroup.filter(m => current.modules[m.id]).map(m => m.id);
+          if (current.stylePreset === sourcePack) next.stylePreset = pack.id;
+        }
+      }
+    }
+    return next;
+  });
+  return { saved, copies };
+}
+
 export async function deleteModules(ids) {
   const selected = new Set(ids), mods = await getModules();
   const removed = mods.filter(m => selected.has(m.id));

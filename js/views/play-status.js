@@ -74,11 +74,13 @@ function mustache(text, records) {
 const parts = text => text.split(/[|｜]/).map(value => value.trim());
 // 字段外的竖线切列，双花括号内的竖线属于字段值（例如同一天的多笔收入）。
 function pipeField(label, content) {
+  const metrics = label.toLowerCase() === 'bars' && content.startsWith('#');
   if (/^#\s*\{\{/.test(content)) {
     const records = mustache(content, true);
-    return records ? { label, records: records.map(parts) } : null;
+    if (records) return { label, records: records.map(parts) };
+    if (!metrics) return null;
   }
-  const numbered = /^#\d+\s*[|｜]/.test(content);
+  const numbered = !metrics && /^#\d+\s*[|｜]/.test(content);
   const records = [];
   let start = 0, values = [];
   function push(end) {
@@ -86,19 +88,20 @@ function pipeField(label, content) {
     const wrapped = raw.match(/^\{\{([\s\S]*?)\}\}$/);
     values.push(wrapped ? wrapped[1].trim() : raw);
   }
-  for (const token of content.matchAll(/\{\{[\s\S]*?\}\}|\{\{|\}\}|#(?=\d+\s*[|｜])|[|｜]/g)) {
+  for (const token of content.matchAll(/\{\{[\s\S]*?\}\}|\{\{|\}\}|#|[|｜]/g)) {
     if (token[0] === '{{' || token[0] === '}}') return null;
     if (token[0].startsWith('{{')) continue;
     if (token[0] === '#') {
-      if (!numbered) continue;
+      // 命名指标按 # 分条，普通编号存档仍只在 #01| 这类边界分条。
+      if (!metrics && !(numbered && /^\d+\s*[|｜]/.test(content.slice(token.index + 1)))) continue;
       if (token.index) { push(token.index); records.push(values); values = []; }
     } else push(token.index);
     start = token.index + 1;
   }
   push(content.length);
-  if (!numbered) return { label, values };
+  if (!numbered && !metrics) return { label, values };
   records.push(values);
-  return { label, records, numbered: true };
+  return metrics ? { label, records } : { label, records, numbered: true };
 }
 
 function field(line) {
