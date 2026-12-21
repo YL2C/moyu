@@ -8,6 +8,7 @@ import { inlineText } from '../inline.js';
 import { streamWithRetry, ApiError, guessFormat } from '../api.js';
 import { extraConnection, connectionSelect, personPicker, companionPicker, castSummary } from '../extra-options.js';
 import { documentLines, documentStatus } from './document-reader.js';
+import { projectPlayStatus, statusViews } from './play-status.js';
 import { renderExtraLayout } from '../extra-layout.js';
 import { recoverableOutput, stripReasoning } from '../reasoning.js';
 import { playbookOf, layoutOf, FIC_AXES } from '../extra-playbooks.js';
@@ -86,7 +87,8 @@ async function renderList(root, story, nodes) {
   wrap.append(list);
   function itemEl(x) {
     const v = curVersion(x);
-    const first = v?.text ? (extraBlocks(v.text).blocks[0] || '') : '';
+    const preview = v?.text && projectPlayStatus(stripReasoning(v.text, { streaming: true }), !!v.relayJob);
+    const first = preview ? extraBlocks(preview.mainText).blocks[0] : '';
     return el('div', { class: 'card story-card', onclick: () => go(`extra/${encodeURIComponent(story.id)}/${encodeURIComponent(x.id)}`) },
       el('div', { class: 't' }, el('span', { text: extraTitle(x) }),
         v?.relayJob ? el('span', { class: 'badge', text: '后台生成中' }) : (x.versions?.length || 0) > 1 ? el('span', { class: 'badge', text: `${x.versions.length} 个版本` }) : null),
@@ -259,6 +261,7 @@ async function renderReader(root, story, nodes, extraId) {
     v.error = { ...v.error, message: '旧版番外任务无法接回', hint: '这次任务没有保存后台任务编号，无法取回原任务。已有文字保留，可续写；没有内容时需重新生成一个版本。更新后的新任务支持自动接回。' };
   }
 
+  const expandedStatus = new WeakMap();
   const st = { streaming: null, recall: null, recallStatus: '', frame: 0, raw: null };
   let destroyed = false;
   const titleEl = el('div', { class: 'title' });
@@ -298,16 +301,32 @@ async function renderReader(root, story, nodes, extraId) {
     const g = el('div', { class: 'gm' });
     const live = !!st.streaming || jobs > 0;
     if (v?.text) {
-      const { title, blocks } = extraBlocks(v.text);
-      const raw = st.raw ?? !v.layoutVersion;
+      // 仅阅读时分离手账。未识别出协议的旧版仍默认原文，编辑和续写始终读 v.text。
+      const source = stripReasoning(v.text, { streaming: true });
+      const view = projectPlayStatus(source, live);
+      const raw = st.raw ?? (!v.layoutVersion && view.mainText === source);
       const toggle = el('div',{class:'extra-view-toggle','aria-label':'番外阅读方式'});
       for (const [label,value] of [['排版',false],['原文',true]]) toggle.append(el('button',{class:'btn small'+(raw===value?' primary':''),'aria-pressed':String(raw===value),onclick:()=>{st.raw=value;draw();}},label));
       content.append(toggle);
-      if (raw) g.append(el('div',{class:'extra-raw',text:stripReasoning(v.text,{streaming:true})}));
+      if (raw) g.append(el('div', { class: 'extra-raw', text: source }));
       else {
+        const { title, blocks } = extraBlocks(view.mainText);
+        const layout = v.layout || x.layout || layoutOf({ name: x.tplName });
+        const { emphasis, dialogueColor } = getPrefs();
         if (title) g.append(el('h2', { text: title, style: { marginTop: '14px' } }));
-        if (v.layout || x.layout || layoutOf({name:x.tplName}) || /【(?:论坛|聊天|报告|节目|同人|场景|便笺|备忘录)】/.test(v.text)) g.append(renderExtraLayout(v.text,{emphasis:getPrefs().emphasis!==false,dialogueColor:getPrefs().dialogueColor!==false,layout:v.layout || x.layout || layoutOf({name:x.tplName}),reportMode:(v.layout || x.layout || layoutOf({name:x.tplName}))==='report'}));
-        else blocks.forEach((b, i) => g.append(el('p', { class: [b.includes('\n') ? 'fw' : '', live && i === blocks.length - 1 ? 'cursor' : ''].filter(Boolean).join(' ') || null }, inlineText(b, getPrefs().emphasis !== false, getPrefs().dialogueColor !== false))));
+        if (layout || /【(?:论坛|聊天|报告|节目|同人|场景|便笺|备忘录)】/.test(view.mainText)) {
+          g.append(renderExtraLayout(view.mainText, {
+            emphasis: emphasis !== false, dialogueColor: dialogueColor !== false, layout, reportMode: layout === 'report',
+          }));
+        } else {
+          blocks.forEach((b, i) => g.append(el('p', {
+            class: [b.includes('\n') ? 'fw' : '', live && !view.pending && i === blocks.length - 1 ? 'cursor' : ''].filter(Boolean).join(' ') || null,
+          }, inlineText(b, emphasis !== false, dialogueColor !== false))));
+        }
+        if (view.blocks.length || view.pending || view.rawTail) {
+          if (!expandedStatus.has(v)) expandedStatus.set(v, new Set());
+          g.append(...statusViews(view, expandedStatus.get(v)));
+        }
       }
     } else if (live) {
       g.append(el('div', { class: 'thinking', style: { marginTop: '14px' }, text: st.streaming?.progress || (v?.thinking ? '模型思考中' : '正在构思') }));

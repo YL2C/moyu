@@ -23,7 +23,7 @@ def audit(page, width):
       window.fetch = (url, init) => {
         if (!String(url).startsWith('https://status.test/')) return realFetch(url,init);
         const body = JSON.parse(init.body);
-        if (!body.messages.some(m => m.role==='assistant' && m.content===text)) throw Error('历史原文改变');
+        if (!body.messages.some(m => m.role==='assistant' && m.content===(window.extraSource ?? text))) throw Error('历史原文改变');
         return new Response(new ReadableStream({start(controller) {
           window.sends++;
           const emit = s => controller.enqueue(new TextEncoder().encode('data: '+s+'\n\n'));
@@ -121,6 +121,54 @@ def audit(page, width):
     expect(next_turn).to_contain_text('<cat>\n[Intro]{{测试}}')
 
 
+def audit_extra(page, width):
+    page.evaluate(r"""async () => {
+      const { db } = await import('/js/db.js');
+      const { journal } = await import('/tests/play-status-fixture.js');
+      window.extraSource = '# 番外 · 夏夜\n\n门口只剩下路灯的光。\n\n' + journal
+        .replace('[Bars|{{72}}|{{41.25}}]', '[Bars|4|14]')
+        .replace('花园角街619号出租屋客厅', '花园角街619号37栋4楼102室次卧门口');
+      await db.put('extras', {id:'ex',storyId:'s',anchorId:'a',anchorNo:1,connectionId:'test',cur:0,
+        versions:[{text:extraSource, status:'done',layoutVersion:1}]});
+      location.hash='#/extra/s/ex';
+    }""")
+    reader = page.locator('.document-extra')
+    cards = reader.locator('.play-status')
+    expect(cards).to_have_count(1)
+    expect(reader.locator('.gm')).not_to_contain_text('<cat>')
+    expect(cards.locator('.play-status-body')).not_to_be_visible()
+    expect(cards.locator('summary')).to_contain_text('102室次卧门口')
+    cards.locator('summary').click()
+    expect(cards.get_by_role('progressbar', name='在意值')).to_have_attribute('value', '4')
+    expect(cards.get_by_role('progressbar', name='真心值')).to_have_attribute('value', '14')
+    assert reader.locator('.scroll, .play-status, .play-status-preview, .play-status-body').evaluate_all(
+        'els => els.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth)')
+    reader.get_by_role('button', name='原文', exact=True).click()
+    expect(cards).to_have_count(0)
+    assert reader.locator('.extra-raw').text_content() == page.evaluate('extraSource')
+    reader.get_by_role('button', name='排版', exact=True).click()
+    expect(cards.locator('.play-status-body')).to_be_visible()
+    if width != 390:
+        return
+    page.evaluate('window.sends = 0')
+    resume = reader.get_by_role('button', name='接着当前版本写', exact=True)
+    resume.click()
+    page.wait_for_function('sends === 1')
+    page.evaluate("piece('<cat>\\n[Intro]{{测试}}')")
+    expect(reader.locator('.play-status-wait')).to_be_visible()
+    expect(reader.locator('.gm')).not_to_contain_text('<cat>')
+    page.evaluate("piece('</cat>')")
+    expect(cards).to_have_count(2)
+    expect(cards.first.locator('.play-status-body')).to_be_visible()
+    expect(cards.last.locator('.play-status-body')).not_to_be_visible()
+    page.evaluate("piece('<cat>\\n[Intro]{{未写完}}')")
+    expect(reader.locator('.play-status-wait')).to_be_visible()
+    page.evaluate('finish()')
+    expect(resume).to_be_visible()
+    expect(reader.locator('.play-status-wait')).to_have_count(0)
+    expect(reader.locator('.gm')).to_contain_text('<cat>\n[Intro]{{未写完}}')
+
+
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=which('chromium'))
     for width in [390, 375, 320, 430, 1440]:
@@ -129,5 +177,6 @@ with sync_playwright() as pw:
             tab = context.new_page()
             tab.set_default_timeout(8000)
             audit(tab, width)
-            print(width, "px status card OK", flush=True)
+            audit_extra(tab, width)
+            print(width, "px play and extra status cards OK", flush=True)
     browser.close()

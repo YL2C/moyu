@@ -2079,3 +2079,46 @@ test('状态栏手账按字段显示刻度、收支和存档，歧义数据不�
     assert.equal(read('.play-status-label'), 'Bars');
   }
 });
+
+test('番外旧稿自动排版手账，切换版本和原文不串状态，续写使用原文且正史不变', async () => {
+  const { story, nodes } = await seedStory();
+  const { journal, cat } = await import('./play-status-fixture.js');
+  const first = '# 番外\n\n风停了。\n' + journal;
+  const second = '# 另一版\n【聊天】\n我｜许秋｜收到。\n【/】\n' + cat + '\n<status>地点：街角</status>';
+  const id = 'extra-cards';
+  await db.put('extras', { id, storyId: story.id, anchorId: 'a1', anchorNo: 1, connectionId: 'qa-conn', cur: 0,
+    versions: [{id:'v1', status:'done', text:first}, {id:'v2', status:'done', text:second, layoutVersion:1, layout:'chat'}] });
+  await extras.render(root, { id:story.id });
+  assert.doesNotMatch(root.querySelector('.story-card').textContent, /<cat>|Intro/);
+  root.replaceChildren();
+  const dispose = await extras.render(root, { id:story.id, extraId:id });
+  const card = () => root.querySelector('.play-status');
+  try {
+    assert.equal(card().open, false);
+    assert.match(card().querySelector('.journal-balance').textContent, /19,108/);
+    assert.doesNotMatch(root.textContent, /<cat>|\{\{/);
+    card().querySelector('summary').click();
+    root.querySelector('[aria-label="下一个版本"]').click();
+    await wait(() => root.querySelector('.ex-bubble'));
+    assert.equal(root.querySelectorAll('.play-status').length, 2);
+    assert.equal(card().open, false);
+    assert.match(root.querySelector('.ex-bubble').textContent, /收到/);
+    root.querySelector('[aria-label="上一个版本"]').click();
+    await wait(() => card()?.open);
+    button('原文').click();
+    assert.equal(card(), null);
+    assert.equal(root.querySelector('.extra-raw').textContent, first);
+    button('排版').click();
+    assert.equal(card().open, true);
+    assert.equal(requests.length, 0);
+    responses.push('天亮了。\n' + cat);
+    button('接着当前版本写').click();
+    await wait(() => !dispose.busy() && requests.length === 1);
+    assert.equal(requests[0].body.messages.find(m => m.role === 'assistant').content, first);
+    assert.equal(root.querySelectorAll('.play-status').length, 2);
+    const saved = await db.get('extras',id);
+    assert.equal(saved.versions[0].text, first + '天亮了。\n' + cat);
+    assert.equal(saved.versions[1].text, second);
+    assert.deepEqual(await db.get('nodes', nodes[1].id), nodes[1]);
+  } finally { dispose(); }
+});
